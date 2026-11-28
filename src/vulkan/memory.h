@@ -23,9 +23,7 @@ public:
     VulkanBuffer& operator=(const VulkanBuffer&) = delete;
 
     VkResult createBuffer(size_t size, MemoryUsage usage);
-    // wraps [base, base + size) of host memory (VK_EXT_external_memory_host) for copies; base and size aligned to
-    // DeviceContext::host_pointer_alignment. The host memory must outlive the buffer
-    VkResult importHostPointer(void* base, size_t size);
+    VkResult importHostPointer(void* ptr, size_t count);
 
     void* data() { return mappedData_; }
     size_t size() const { return size_; }
@@ -33,6 +31,8 @@ public:
     VkBuffer buffer() const { return buffer_; }
     uint64_t bufferAddress() const { return bufferAddress_; }
     bool deviceLocal() const { return deviceLocal_; }
+    bool imported() const { return imported_; }
+    uint64_t hostOffset() const { return hostOffset_; }
     DeviceContext* owner() const { return owner_; }
 
     void invalidate();
@@ -46,7 +46,6 @@ private:
 
     DeviceContext* owner_ = nullptr;
     VmaAllocation allocation_ = VK_NULL_HANDLE;
-    VkDeviceMemory importedMemory_ = VK_NULL_HANDLE;
     VmaAllocationInfo allocInfo_{};
     VkBuffer buffer_ = VK_NULL_HANDLE;
     size_t size_ = 0;
@@ -54,6 +53,8 @@ private:
     void* mappedData_ = nullptr;
     uint64_t bufferAddress_ = 0;
     bool deviceLocal_ = true;
+    bool imported_ = false;
+    uint64_t hostOffset_ = 0;
 };
 
 inline c10::DeleterFnPtr& storage_slice_deleter()

@@ -569,20 +569,32 @@ void VulkanContext::createDeviceWithExtensions()
             deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         }
 
-        // host memory imported as a buffer, so large copies skip the staging buffer and its memcpy; TORCHVULKAN_HOST_IMPORT=0
-        // keeps the staging path
-        const char* hostImport = std::getenv("TORCHVULKAN_HOST_IMPORT");
-        if (hasExt(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) && !(hostImport && std::strcmp(hostImport, "0") == 0))
+        // host memory imported as a buffer, so large copies skip the staging buffer and its memcpy
+        if (hasExt(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
         {
             VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+            VkPhysicalDeviceVulkan11Properties props11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
+            VkPhysicalDeviceVulkan13Properties props13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+            hostProps.pNext = &props11;
+            props11.pNext = &props13;
             VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
             props2.pNext = &hostProps;
             vkGetPhysicalDeviceProperties2(device->physicalDevice, &props2);
+
+            VkPhysicalDeviceExternalBufferInfo bufferInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+            bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bufferInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            VkExternalBufferProperties external{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+            vkGetPhysicalDeviceExternalBufferProperties(device->physicalDevice, &bufferInfo, &external);
+            VkExternalMemoryFeatureFlags features = external.externalMemoryProperties.externalMemoryFeatures;
+            bool importable = (features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) && !(features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+
             uint64_t alignment = hostProps.minImportedHostPointerAlignment;
-            if (alignment != 0 && (alignment & (alignment - 1)) == 0)
+            if (importable && alignment != 0 && (alignment & (alignment - 1)) == 0)
             {
                 device->support_external_memory_host = true;
                 device->host_pointer_alignment = alignment;
+                device->host_import_max_size = std::min<uint64_t>(props13.maxBufferSize, props11.maxMemoryAllocationSize);
                 deviceExtensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
             }
         }
