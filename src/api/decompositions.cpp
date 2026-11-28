@@ -832,6 +832,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm_vulkan(
     int64_t hw = HxW.guard_int(__FILE__, __LINE__);
     TORCH_CHECK(group > 0 && c % group == 0, "Expected number of channels in input to be divisible by num_groups, but got input of shape ",
         input.sizes(), " and num_groups=", group);
+    if (auto fused = torchvulkan::group_norm_shader(input, weight.has_value() ? *weight : at::Tensor(),
+            bias.has_value() ? *bias : at::Tensor(), n, c, hw, group, eps)) {
+        return *fused;
+    }
 
     at::ScalarType odt = input.scalar_type();
     bool low = is_low_prec(odt);
