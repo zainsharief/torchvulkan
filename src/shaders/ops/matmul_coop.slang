@@ -541,7 +541,7 @@ void coopMatmulDirect<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeti
 void matmul_coop_main<T : ITorchVulkan & ICoopElement, let VEC : int>(
     uint3 wg : SV_GroupID,
     uint ti : SV_GroupIndex,
-    uniform CoopPushConstants<T.Accum> pcs)
+    uniform CoopPushConstants<T.Accum> pcs) where T.Accum : __BuiltinArithmeticType
 {
     if (USE_SHARED_MEMORY == 1) coopMatmulStaged<T, T.Accum, T, VEC>(wg, ti, pcs);
     else coopMatmulDirect<T, T.Accum, T>(wg, ti, pcs);

@@ -92,7 +92,7 @@ at::Tensor apply_matmul_activation(
 
 c10::ScalarType matmul_accumulate_dtype(c10::ScalarType dtype)
 {
-    return (dtype == at::kHalf || dtype == at::kBFloat16) ? at::kFloat : dtype;
+    return is_low_prec(dtype) ? at::kFloat : dtype;
 }
 
 struct MatmulShape {
@@ -175,7 +175,11 @@ uint64_t matmul_tune_key(const MatmulOperands& ops, uint32_t M, uint32_t N, uint
 bool matmul_simd_fits(DeviceContext* device, c10::ScalarType compute_type, uint32_t tile_m, uint32_t subgroup, uint32_t M, uint32_t N)
 {
     const auto& limits = device->properties.limits;
-    uint64_t shared_bytes = c10::elementSize(compute_type) * ((tile_m * (MATMUL_TILE_K + 1)) + (MATMUL_TILE_K * MATMUL_TILE_N));
+    // emulated 8- and 16-bit integers accumulate in int32
+    bool emulated_int = at::isIntegralType(compute_type, /*includeBool=*/true) &&
+        device->dtype_mode[static_cast<size_t>(compute_type)] == torchvulkan::DtypeMode::EMULATED;
+    size_t element = emulated_int ? std::max<size_t>(4, c10::elementSize(compute_type)) : c10::elementSize(compute_type);
+    uint64_t shared_bytes = element * ((tile_m * (MATMUL_TILE_K + 1)) + (MATMUL_TILE_K * MATMUL_TILE_N));
     uint64_t max_m = uint64_t(1) << log2_ceil(M);
     uint64_t max_n = uint64_t(1) << log2_ceil(N);
     if (MATMUL_WG * MATMUL_WG > limits.maxComputeWorkGroupInvocations || shared_bytes > limits.maxComputeSharedMemorySize) return false;
@@ -265,7 +269,8 @@ at::Tensor dispatch_matmul_simd_shader(
     DeviceContext* device = get_device_context(self_);
     const auto& limits = device->properties.limits;
     c10::ScalarType result_dtype = at::result_type(shape.self, shape.other);
-    if (!is_dtype_supported(device, result_dtype) || MATMUL_WG * MATMUL_WG > limits.maxComputeWorkGroupInvocations) {
+    if (!can_dispatch(device, torchvulkan::Kernel::MATMUL_SIMD, result_dtype) ||
+        MATMUL_WG * MATMUL_WG > limits.maxComputeWorkGroupInvocations) {
         TORCHVULKAN_FALLBACK("A ", result_dtype, " matmul can't run on the Vulkan device. Falling back to CPU.");
         return cpu_fallback();
     }
@@ -386,7 +391,7 @@ at::Tensor dispatch_matmul_coop_shader(
     const auto& limits = device->properties.limits;
     c10::ScalarType promoted_type = at::result_type(self_, other_);
     if (at::isComplexType(promoted_type)) return complex_matmul(self_, other_, bias_, alpha, beta, promoted_type);
-    if (!is_dtype_supported(device, promoted_type)) return simd_fallback();
+    if (!can_dispatch(device, torchvulkan::Kernel::MATMUL_COOP, promoted_type)) return simd_fallback();
 
     c10::ScalarType accumulate_type = matmul_accumulate_dtype(promoted_type);
     std::vector<uint32_t> available_block_sizes = coop_block_sizes(device, promoted_type, accumulate_type);
@@ -749,6 +754,33 @@ at::Tensor scaled_mm_vulkan(const at::Tensor& mat1, const at::Tensor& mat2, cons
     return scaled_mm_out_vulkan(mat1, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum, out);
 }
 
+// _scaled_mm_v2 as the CPU runs it: one scale per operand, tensorwise or rowwise, nothing swizzled, then _scaled_mm
+at::Tensor& scaled_mm_v2_out_vulkan(const at::Tensor& mat_a, const at::Tensor& mat_b, const at::ITensorListRef& scale_a, at::IntArrayRef recipe_a,
+    at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b, at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b, const std::optional<at::Tensor>& bias,
+    std::optional<at::ScalarType> out_dtype, at::IntArrayRef contraction_dim, bool use_fast_accum, at::Tensor& out)
+{
+    TORCH_CHECK_VALUE(contraction_dim.empty() || (contraction_dim.size() == 2 && contraction_dim[0] == 1 && contraction_dim[1] == 0),
+        "torch._scaled_mm_v2 only supports contraction_dim=(1, 0)");
+    TORCH_CHECK_VALUE(scale_a.size() == 1 && scale_a.front().scalar_type() == at::kFloat, "scale_a must have 1 Float element");
+    TORCH_CHECK_VALUE(scale_b.size() == 1 && scale_b.front().scalar_type() == at::kFloat, "scale_b must have 1 Float element");
+    auto no_swizzle = [](at::IntArrayRef s) { return std::all_of(s.begin(), s.end(), [](int64_t v) { return v == 0; }); };
+    TORCH_CHECK_VALUE(no_swizzle(swizzle_a) && no_swizzle(swizzle_b), "Vulkan does not support swizzle.");
+    // ScalingType: TensorWise = 0, RowWise = 1
+    auto known = [](at::IntArrayRef r) { return r.size() == 1 && (r[0] == 0 || r[0] == 1); };
+    TORCH_CHECK_VALUE(known(recipe_a) && known(recipe_b), "Invalid scaling configuration for _scaled_mm_v2: unsupported recipe(s). Got mat_a.dtype=",
+        mat_a.scalar_type(), ", mat_b.dtype=", mat_b.scalar_type(), ", recipe_a.size()=", recipe_a.size(), ", recipe_b.size()=", recipe_b.size());
+    return scaled_mm_out_vulkan(mat_a, mat_b, scale_a.front(), scale_b.front(), bias, std::nullopt, out_dtype, use_fast_accum, out);
+}
+
+at::Tensor scaled_mm_v2_vulkan(const at::Tensor& mat_a, const at::Tensor& mat_b, const at::ITensorListRef& scale_a, at::IntArrayRef recipe_a,
+    at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b, at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b, const std::optional<at::Tensor>& bias,
+    std::optional<at::ScalarType> out_dtype, at::IntArrayRef contraction_dim, bool use_fast_accum)
+{
+    at::Tensor out = at::empty({0}, mat_a.options().dtype(out_dtype.value_or(mat_a.scalar_type())));
+    return scaled_mm_v2_out_vulkan(mat_a, mat_b, scale_a, recipe_a, swizzle_a, scale_b, recipe_b, swizzle_b, bias, out_dtype, contraction_dim,
+        use_fast_accum, out);
+}
+
 // int8 cooperative-matrix shapes with int32 accumulation, as {block (M = N), K}: NVIDIA offers 16x16x32 only
 void int8_coop_shapes(DeviceContext* device, std::vector<uint32_t>& blocks, std::vector<uint32_t>& block_ks)
 {
@@ -1054,7 +1086,7 @@ at::Tensor int_mm_scaled_vulkan(const at::Tensor& self, const at::Tensor& mat2, 
     if (has_bias) TORCH_CHECK(bias->device() == self.device(), "int_mm_scaled: expected the bias on ", self.device(), ", got ", bias->device());
 
     DeviceContext* device = get_device_context(self);
-    if (M == 0 || N == 0 || K == 0 || !is_dtype_supported(device, dtype)) {
+    if (M == 0 || N == 0 || K == 0 || !can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED_COOP, dtype)) {
         return int_mm_scaled_reference(self, mat2, scale_a, scale_b, bias, out_dtype);
     }
     at::Tensor out = at::empty({M, N}, self.options().dtype(dtype));
@@ -1104,7 +1136,8 @@ std::tuple<at::Tensor, at::Tensor> quantize_per_row_vulkan(const at::Tensor& x, 
     const int64_t rows = x.size(0), cols = x.size(1);
     DeviceContext* device = get_device_context(x);
     const auto& limits = device->properties.limits;
-    if (rows == 0 || cols == 0 || !is_dtype_supported(device, x.scalar_type()) || !is_dtype_supported(device, at::kChar) ||
+    if (rows == 0 || cols == 0 || !can_dispatch(device, torchvulkan::Kernel::QUANTIZE_ROWS, x.scalar_type()) ||
+        !can_dispatch(device, torchvulkan::Kernel::INT_MM, at::kChar) ||
         cols > UINT32_MAX || rows > int64_t(limits.maxComputeWorkGroupCount[1]) * 32768) {
         return quantize_per_row_reference(x, qmax);
     }
@@ -1143,6 +1176,8 @@ std::tuple<at::Tensor, at::Tensor> quantize_per_row_vulkan(const at::Tensor& x, 
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("mm", &mm_vulkan);
+    m.impl("_scaled_mm_v2", &scaled_mm_v2_vulkan);
+    m.impl("_scaled_mm_v2.out", &scaled_mm_v2_out_vulkan);
     m.impl("_scaled_mm", &scaled_mm_vulkan);
     m.impl("_scaled_mm.out", &scaled_mm_out_vulkan);
     m.impl("bmm", &bmm_vulkan);
