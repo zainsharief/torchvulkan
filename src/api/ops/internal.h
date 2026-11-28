@@ -51,6 +51,8 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> batch_norm_backwar
     const at::Tensor& grad_out, const at::Tensor& input, const at::Tensor& weight, const at::Tensor& running_mean,
     const at::Tensor& running_var, const at::Tensor& save_mean, const at::Tensor& save_invstd, bool train, double eps,
     std::array<bool, 3> output_mask);
+// RMSNorm over the last dimension with a per-channel weight and bias; nullopt where the norm shader doesn't apply
+std::optional<at::Tensor> rms_norm_affine_shader(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias, double eps);
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> layer_norm_shader(
     const at::Tensor& input, size_t normalized_dims, const at::Tensor& weight, const at::Tensor& bias, double eps);
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> layer_norm_backward_shader(

@@ -287,6 +287,32 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::layer
     return std::make_tuple(args.y, args.mean, args.rstd);
 }
 
+std::optional<at::Tensor> torchvulkan::rms_norm_affine_shader(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    double eps)
+{
+    // RMSNorm over the last dimension with a per-channel weight and bias (an adaLN modulation: 1 + scale, shift)
+    if (!can_use_norm_shader(input) || input.size(-1) == 0) return std::nullopt;
+    if (weight.device() != input.device() || bias.device() != input.device()) return std::nullopt;
+    at::ScalarType dtype = input.scalar_type();
+    at::ScalarType compute = reduce_accumulate_dtype(dtype);
+    NormArgs args;
+    args.x = input.contiguous();
+    args.weight = as_dtype(weight, dtype);
+    args.bias = as_dtype(bias, dtype);
+    args.channels = static_cast<uint32_t>(input.size(-1));
+    args.outer = static_cast<uint32_t>(input.numel() / args.channels);
+    args.eps = eps;
+    args.rms = true;
+    args.stats_accum = compute != dtype;
+    args.y = at::empty(input.sizes(), args.x.options());
+    args.rstd = at::empty({int64_t(args.outer)}, args.x.options().dtype(compute));
+    dispatch_norm_shader(NormMode::ROW_FORWARD, args, args.outer);
+    return args.y;
+}
+
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::layer_norm_backward_shader(
     const at::Tensor& grad_out,
     const at::Tensor& input,

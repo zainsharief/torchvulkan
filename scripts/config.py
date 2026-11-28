@@ -266,6 +266,15 @@ KERNELS = [
     Kernel('quantize_rows', 'ops/quantize_rows.slang', [
         Entry('quantize_rows_main', [F32, F16, BF16]),
     ]),
+    Kernel('rotate_quantize_rows', 'ops/rotate_quantize_rows.slang', [
+        Entry('rotate_quantize_rows_main', [F32, F16, BF16] + EMULATED_FLOATS),
+    ]),
+    Kernel('unpack_int4', 'ops/unpack_int4.slang', [
+        Entry('unpack_int4_main', [I8]),
+    ]),
+    Kernel('rms_norm_rope', 'ops/rms_norm_rope.slang', [
+        Entry('rms_norm_rope_main', [F32, F16, BF16] + EMULATED_FLOATS),
+    ]),
     Kernel('int_mm_scaled_coop', 'ops/matmul_coop.slang', [
         Entry('int_mm_scaled_coop_main', [F32, F16, BF16]),
     ], coop_dims=(18, 1009, 22, 1013)),
