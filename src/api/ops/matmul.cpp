@@ -1086,6 +1086,12 @@ at::Tensor int_mm_scaled_vulkan(const at::Tensor& self, const at::Tensor& mat2, 
     if (has_bias) TORCH_CHECK(bias->device() == self.device(), "int_mm_scaled: expected the bias on ", self.device(), ", got ", bias->device());
 
     DeviceContext* device = get_device_context(self);
+    // a 16-bit result the epilogue isn't built for here (bfloat16 emulated on RDNA3): the float32 epilogue and one cast,
+    // rather than _int_mm and the elementwise chain
+    if (M > 0 && N > 0 && K > 0 && dtype != at::kFloat && !can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED_COOP, dtype) &&
+        can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED_COOP, at::kFloat)) {
+        return int_mm_scaled_vulkan(self, mat2, scale_a, scale_b, bias, at::kFloat).to(dtype);
+    }
     if (M == 0 || N == 0 || K == 0 || !can_dispatch(device, torchvulkan::Kernel::INT_MM_SCALED_COOP, dtype)) {
         return int_mm_scaled_reference(self, mat2, scale_a, scale_b, bias, out_dtype);
     }
@@ -1136,6 +1142,11 @@ std::tuple<at::Tensor, at::Tensor> quantize_per_row_vulkan(const at::Tensor& x, 
     const int64_t rows = x.size(0), cols = x.size(1);
     DeviceContext* device = get_device_context(x);
     const auto& limits = device->properties.limits;
+    // a 16-bit input the kernel isn't built for here (bfloat16 emulated): one cast to float32 rather than the six passes
+    if (rows > 0 && cols > 0 && x.scalar_type() != at::kFloat && !can_dispatch(device, torchvulkan::Kernel::QUANTIZE_ROWS, x.scalar_type()) &&
+        can_dispatch(device, torchvulkan::Kernel::QUANTIZE_ROWS, at::kFloat)) {
+        return quantize_per_row_vulkan(x.to(at::kFloat), qmax);
+    }
     if (rows == 0 || cols == 0 || !can_dispatch(device, torchvulkan::Kernel::QUANTIZE_ROWS, x.scalar_type()) ||
         !can_dispatch(device, torchvulkan::Kernel::INT_MM, at::kChar) ||
         cols > UINT32_MAX || rows > int64_t(limits.maxComputeWorkGroupCount[1]) * 32768) {
