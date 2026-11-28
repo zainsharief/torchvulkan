@@ -32,6 +32,7 @@ static const uint COOP_DIM = 1009;
 
 // keeps shared-memory rows 16-byte aligned for cooperative-matrix loads
 static const uint PAD = 8;
+static const uint MAX_ACC_LEN = 16;
 
 typealias Accumulator<U : __BuiltinArithmeticType> =
     linalg::CoopMat<U, MemoryScope.Subgroup, COOP_DIM, COOP_DIM, linalg::CoopMatMatrixUse.MatrixAccumulator>;
@@ -104,6 +105,12 @@ void attentionWarp<T : ITorchVulkan & ICoopElement>(uint3 wg, uint t, AttentionP
     for (uint i = t; i < BLOCK_SIZE * BLOCK_SIZE; i += WG) SharedA<A>.smem[idx_off + i] = A.castFromU64(uint64_t(i / BLOCK_SIZE));
     GroupMemoryBarrierWithGroupSync();
     Accumulator<A> rowOf = Accumulator<A>.Load<linalg::CoopMatMatrixLayout.RowMajor>(SharedA<A>.smem, idx_off, BLOCK_SIZE);
+    // an accumulator element's row depends only on its position, the same in every fragment: convert once
+    // (at most MAX_ACC_LEN elements per lane: a 16 x 16 accumulator over a subgroup of at least 16)
+    uint acc_len = rowOf.GetLength();
+    uint rowIdx[MAX_ACC_LEN];
+    [unroll] for (uint i = 0; i < MAX_ACC_LEN; i++) rowIdx[i] = 0;
+    for (uint i = 0; i < acc_len; i++) rowIdx[i] = uint(castValue<A, float>(rowOf[i]) + 0.5f);
 
     // the subgroup's query rows as A fragments, BLOCK_SIZE columns at a time through its own T block
     FragmentA<T> fq[Q_FRAGS];
@@ -203,13 +210,14 @@ void attentionWarp<T : ITorchVulkan & ICoopElement>(uint3 wg, uint t, AttentionP
         if (sj == 0) SharedA<A>.smem[stat_off + sr] = alpha;
         GroupMemoryBarrierWithWaveSync();
 
-        // O = O * alpha[row] + P V
-        [unroll] for (uint vb = 0; vb < O_FRAGS; vb++)
+        // O = O * alpha[row] + P V; once the row maxima settle every alpha is 1 and the rescale is skipped
+        if (!WaveActiveAllTrue(A.ext_eq(alpha, A.ext_one())))
         {
-            for (uint i = 0; i < o[vb].GetLength(); i++)
+            A rowAlpha[MAX_ACC_LEN];
+            [unroll] for (uint i = 0; i < MAX_ACC_LEN; i++) rowAlpha[i] = SharedA<A>.smem[stat_off + rowIdx[i]];
+            [unroll] for (uint vb = 0; vb < O_FRAGS; vb++)
             {
-                uint r = uint(castValue<A, float>(rowOf[i]) + 0.5f);
-                o[vb][i] = o[vb][i] * SharedA<A>.smem[stat_off + r];
+                for (uint i = 0; i < acc_len; i++) o[vb][i] = o[vb][i] * rowAlpha[i];
             }
         }
         [unroll] for (uint ks = 0; ks < BC / BLOCK_SIZE; ks++)
@@ -237,11 +245,7 @@ void attentionWarp<T : ITorchVulkan & ICoopElement>(uint3 wg, uint t, AttentionP
     [unroll] for (uint vb = 0; vb < O_FRAGS; vb++)
     {
         Accumulator<A> value = o[vb];
-        for (uint i = 0; i < value.GetLength(); i++)
-        {
-            uint r = uint(castValue<A, float>(rowOf[i]) + 0.5f);
-            value[i] = value[i] * SharedA<A>.smem[stat_off + r];
-        }
+        for (uint i = 0; i < acc_len; i++) value[i] = value[i] * SharedA<A>.smem[stat_off + rowIdx[i]];
         // through the subgroup's score block, so rows past L and columns past DV stay unwritten
         value.Store<linalg::CoopMatMatrixLayout.RowMajor>(SharedA<A>.smem, s_off, PW);
         GroupMemoryBarrierWithWaveSync();
