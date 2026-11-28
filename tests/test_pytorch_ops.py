@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 import os
 import re
@@ -236,10 +237,13 @@ class TestVulkanOps(TestCase):
                 upcast = lambda x: x.float() if isinstance(x, torch.Tensor) and x.is_floating_point() else x
                 cpu_input, cpu_args = upcast(cpu_input), tuple(upcast(a) for a in cpu_args)
 
+            # the CPU's _scaled_mm takes oneDNN on CPUs with AMX, which CI's ONEDNN_MAX_CPU_ISA=AVX2 then can't run:
+            # without mkldnn every CPU takes torch's emulated path
+            mkldnn = torch.backends.mkldnn.flags(enabled=False) if "_scaled_mm" in op.name else contextlib.nullcontext()
             detector = SeededOpDetector()
             cpu_error = None
             try:
-                with detector:
+                with detector, mkldnn:
                     expected = op(cpu_input, *cpu_args, **cpu_kwargs)
             except Exception as e:
                 cpu_error = e
