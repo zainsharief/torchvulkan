@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 import os
 import re
@@ -19,9 +20,9 @@ from torch.utils._pytree import tree_flatten, tree_map
 # all the datatypes we guarantee to be supported by torchvk
 VULKAN_DTYPES = [
     torch.float64, torch.uint64, torch.int64,
-    torch.float32, torch.uint32, torch.int32,
+    torch.complex32, torch.float32, torch.uint32, torch.int32,
     torch.float16, torch.bfloat16, torch.uint16, torch.int16,
-    torch.uint8, torch.int8,
+    torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz, torch.float8_e8m0fnu, torch.uint8, torch.int8,
     torch.bool,
 ]
 
@@ -236,10 +237,13 @@ class TestVulkanOps(TestCase):
                 upcast = lambda x: x.float() if isinstance(x, torch.Tensor) and x.is_floating_point() else x
                 cpu_input, cpu_args = upcast(cpu_input), tuple(upcast(a) for a in cpu_args)
 
+            # the CPU's _scaled_mm takes oneDNN on CPUs with AMX, which CI's ONEDNN_MAX_CPU_ISA=AVX2 then can't run:
+            # without mkldnn every CPU takes torch's emulated path
+            mkldnn = torch.backends.mkldnn.flags(enabled=False) if "_scaled_mm" in op.name else contextlib.nullcontext()
             detector = SeededOpDetector()
             cpu_error = None
             try:
-                with detector:
+                with detector, mkldnn:
                     expected = op(cpu_input, *cpu_args, **cpu_kwargs)
             except Exception as e:
                 cpu_error = e
