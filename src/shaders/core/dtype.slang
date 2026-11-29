@@ -9,23 +9,43 @@ A kernel takes `T : ITorchVulkan` and gets:
     castValue<T, U>(v)                                     conversion to any dtype
     T.Accum, v.toAccum(), T.fromAccum(acc)                 the type to accumulate in
 
-The ops (IDtypeOps) are written once per family: builtin floats, builtin
-integers and bfloat16. Each dtype also has a short ITorchVulkan conformance
-that sets its Accum and conversions.
+The ops (IDtypeOps) are written once per family: float32 and float64, builtin
+integers, float16 and bfloat16. Each dtype also has a short ITorchVulkan
+conformance that sets its Accum and conversions.
 
 Integers implement the float-only ops through float32, so a kernel needs only
 one entry point. The host promotes integers to float before those ops.
 
 SPIR-V has no 64-bit exp/log/sin/pow, so float64 computes those ops in float32.
 
-To add a dtype, give it an IDtypeOps and an ITorchVulkan conformance.
+Each dtype has a file in src/shaders/dtype/ with its conformance, load and store.
+Kernels only reach memory through T.load, T.store and T.storeVec, so a dtype the
+device can't run natively runs as an emulated type of its own (dtype/emulated.slang):
+it computes in float32 or int32 and keeps its elements in whole 32-bit words.
+
+To add a dtype, give it a file there with an IDtypeOps and an ITorchVulkan
+conformance, or a codec for EmulatedFloat or EmulatedInt.
 */
 
 public interface ITorchVulkan : IDtypeOps, ICastable
 {
-    associatedtype Accum : __BuiltinArithmeticType & ITorchVulkan;
+    associatedtype Accum : IArithmetic & ITorchVulkan;
     Accum toAccum();
     static This fromAccum(Accum v);
+    // v already holds a value of this dtype (a load widened to Accum): converts without rounding
+    static This fromAccumExact(Accum v);
+
+    // How a scalar of this dtype travels in push constants (PushConstantBuilder::push_scalar).
+    // 8- and 16-bit types widen to 32 bits: storagePushConstant8/16 are optional features, and
+    // AMD's Windows driver for RDNA2 has neither, so a T-typed push constant fails to build there.
+    associatedtype PushScalar;
+    static This fromPushScalar(PushScalar v);
+
+    // a tensor's elements, which kernels only reach through these, so an emulated dtype can keep its own layout
+    static This load(uint64_t address, uint64_t index);
+    static void store(uint64_t address, uint64_t index, This value);
+    // the first `count` of `values` to index, index + 1, ...
+    static void storeVec<let N : int>(uint64_t address, uint64_t index, This values[N], uint count);
 }
 
 public interface IDtypeOps
@@ -112,179 +132,9 @@ public interface IDtypeOps
     static This ext_gelu_tanh_backward(This grad, This self);
 }
 
-public extension int64_t : ITorchVulkan
-{
-    public typealias Accum = int64_t;
-    public int64_t toAccum() { return this; }
-    public static int64_t fromAccum(int64_t v) { return v; }
-
-    public typealias Wide = int64_t;
-    public int64_t widen() { return this; }
-    public static int64_t castFromI64(int64_t v) { return v; }
-    public static int64_t castFromU64(uint64_t v) { return int64_t(v); }
-    public static int64_t castFromF32(float v) { return int64_t(v); }
-    public static int64_t castFromF64(double v) { return int64_t(v); }
-}
-
-public extension int32_t : ITorchVulkan
-{
-    public typealias Accum = int32_t;
-    public int32_t toAccum() { return this; }
-    public static int32_t fromAccum(int32_t v) { return v; }
-
-    public typealias Wide = int64_t;
-    public int64_t widen() { return int64_t(this); }
-    public static int32_t castFromI64(int64_t v) { return int32_t(v); }
-    public static int32_t castFromU64(uint64_t v) { return int32_t(v); }
-    public static int32_t castFromF32(float v) { return int32_t(v); }
-    public static int32_t castFromF64(double v) { return int32_t(v); }
-}
-
-public extension int16_t : ITorchVulkan
-{
-    public typealias Accum = int16_t;
-    public int16_t toAccum() { return this; }
-    public static int16_t fromAccum(int16_t v) { return v; }
-
-    public typealias Wide = int64_t;
-    public int64_t widen() { return int64_t(this); }
-    public static int16_t castFromI64(int64_t v) { return int16_t(v); }
-    public static int16_t castFromU64(uint64_t v) { return int16_t(v); }
-    public static int16_t castFromF32(float v) { return int16_t(v); }
-    public static int16_t castFromF64(double v) { return int16_t(v); }
-}
-
-public extension int8_t : ITorchVulkan
-{
-    public typealias Accum = int8_t;
-    public int8_t toAccum() { return this; }
-    public static int8_t fromAccum(int8_t v) { return v; }
-
-    public typealias Wide = int64_t;
-    public int64_t widen() { return int64_t(this); }
-    public static int8_t castFromI64(int64_t v) { return int8_t(v); }
-    public static int8_t castFromU64(uint64_t v) { return int8_t(v); }
-    public static int8_t castFromF32(float v) { return int8_t(v); }
-    public static int8_t castFromF64(double v) { return int8_t(v); }
-}
-
-public extension uint64_t : ITorchVulkan
-{
-    public typealias Accum = uint64_t;
-    public uint64_t toAccum() { return this; }
-    public static uint64_t fromAccum(uint64_t v) { return v; }
-
-    public typealias Wide = uint64_t;
-    public uint64_t widen() { return this; }
-    public static uint64_t castFromI64(int64_t v) { return uint64_t(v); }
-    public static uint64_t castFromU64(uint64_t v) { return v; }
-    public static uint64_t castFromF32(float v) { return uint64_t(v); }
-    public static uint64_t castFromF64(double v) { return uint64_t(v); }
-}
-
-public extension uint32_t : ITorchVulkan
-{
-    public typealias Accum = uint32_t;
-    public uint32_t toAccum() { return this; }
-    public static uint32_t fromAccum(uint32_t v) { return v; }
-
-    public typealias Wide = uint64_t;
-    public uint64_t widen() { return uint64_t(this); }
-    public static uint32_t castFromI64(int64_t v) { return uint32_t(v); }
-    public static uint32_t castFromU64(uint64_t v) { return uint32_t(v); }
-    public static uint32_t castFromF32(float v) { return uint32_t(v); }
-    public static uint32_t castFromF64(double v) { return uint32_t(v); }
-}
-
-public extension uint16_t : ITorchVulkan
-{
-    public typealias Accum = uint16_t;
-    public uint16_t toAccum() { return this; }
-    public static uint16_t fromAccum(uint16_t v) { return v; }
-
-    public typealias Wide = uint64_t;
-    public uint64_t widen() { return uint64_t(this); }
-    public static uint16_t castFromI64(int64_t v) { return uint16_t(v); }
-    public static uint16_t castFromU64(uint64_t v) { return uint16_t(v); }
-    public static uint16_t castFromF32(float v) { return uint16_t(v); }
-    public static uint16_t castFromF64(double v) { return uint16_t(v); }
-}
-
-public extension uint8_t : ITorchVulkan
-{
-    public typealias Accum = uint8_t;
-    public uint8_t toAccum() { return this; }
-    public static uint8_t fromAccum(uint8_t v) { return v; }
-
-    public typealias Wide = uint64_t;
-    public uint64_t widen() { return uint64_t(this); }
-    public static uint8_t castFromI64(int64_t v) { return uint8_t(v); }
-    public static uint8_t castFromU64(uint64_t v) { return uint8_t(v); }
-    public static uint8_t castFromF32(float v) { return uint8_t(v); }
-    public static uint8_t castFromF64(double v) { return uint8_t(v); }
-}
-
-public extension double : ITorchVulkan
-{
-    public typealias Accum = double;
-    public double toAccum() { return this; }
-    public static double fromAccum(double v) { return v; }
-
-    public typealias Wide = double;
-    public double widen() { return this; }
-    public static double castFromI64(int64_t v) { return double(v); }
-    public static double castFromU64(uint64_t v) { return double(v); }
-    public static double castFromF32(float v) { return double(v); }
-    public static double castFromF64(double v) { return v; }
-}
-
-public extension float : ITorchVulkan
-{
-    public typealias Accum = float;
-    public float toAccum() { return this; }
-    public static float fromAccum(float v) { return v; }
-
-    public typealias Wide = float;
-    public float widen() { return this; }
-    public static float castFromI64(int64_t v) { return float(v); }
-    public static float castFromU64(uint64_t v) { return float(v); }
-    public static float castFromF32(float v) { return v; }
-    public static float castFromF64(double v) { return float(v); }
-}
-
-public extension half : ITorchVulkan
-{
-    // accumulate in float32
-    public typealias Accum = float;
-    public float toAccum() { return float(this); }
-    public static half fromAccum(float v) { return half(v); }
-
-    public typealias Wide = float;
-    public float widen() { return float(this); }
-    public static half castFromI64(int64_t v) { return half(v); }
-    public static half castFromU64(uint64_t v) { return half(v); }
-    public static half castFromF32(float v) { return half(v); }
-    public static half castFromF64(double v) { return half(v); }
-}
-
-public extension BFloat16 : ITorchVulkan
-{
-    public typealias Accum = float;
-    public float toAccum() { return float(this); }
-    public static BFloat16 fromAccum(float v) { return BFloat16(v); }
-
-    // bfloat16 converts natively only to and from float32, so everything else goes through it
-    public typealias Wide = float;
-    public float widen() { return float(this); }
-    public static BFloat16 castFromI64(int64_t v) { return BFloat16(float(v)); }
-    public static BFloat16 castFromU64(uint64_t v) { return BFloat16(float(v)); }
-    public static BFloat16 castFromF32(float v) { return BFloat16(v); }
-    public static BFloat16 castFromF64(double v) { return BFloat16(float(v)); }
-}
-
 public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
 {
-    // half and double have no native pow, so both route through float32
+    // double has no native pow, so it routes through float32
     public static T _safe_pow(T base, T exp)
     {
         if (sizeof(T) != 4) return T(pow(base.toFloat(), exp.toFloat()));
@@ -351,7 +201,6 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // so every subtraction is exact (Sterbenz). a - b * trunc(a / b) rounds once the quotient is large
     public static T ext_fmod(T a, T b)
     {
-        if (sizeof(T) < 4) return T(float.ext_fmod(a.toFloat(), b.toFloat()));
         if (isnan(a) || isnan(b) || isinf(a) || b == T(0)) return T(0.0) / T(0.0);  // NaN
 
         T x = abs(a);
@@ -380,7 +229,6 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // with a zero quotient keeping the sign of a / b
     public static T ext_floor_divide(T a, T b)
     {
-        if (sizeof(T) < 4) return T(float.ext_floor_divide(a.toFloat(), b.toFloat()));
         if (b == T(0)) return a / b;
 
         T mod = ext_fmod(a, b);
@@ -404,7 +252,13 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     public static bool ext_le(T a, T b) { return a <= b; }
     public static bool ext_gt(T a, T b) { return a > b; }
     public static bool ext_ge(T a, T b) { return a >= b; }
-    public static bool ext_nonzero(T a) { return a != T(0); }
+    // by its bits: GPUs that flush subnormals (Apple's) would read them as zero, which torch doesn't
+    public static bool ext_nonzero(T a)
+    {
+        if (sizeof(T) == 8) return (bit_cast<uint64_t>(a) & 0x7FFFFFFFFFFFFFFFull) != 0;
+        if (sizeof(T) == 2) return (bit_cast<uint16_t>(a) & uint16_t(0x7FFF)) != 0;
+        return (bit_cast<uint>(a) & 0x7FFFFFFFu) != 0;
+    }
     public static bool ext_isnan(T a) { return isnan(a); }
 
     public static T ext_atan2(T a, T b)
@@ -434,7 +288,22 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     public static T ext_atan(T a) { if (sizeof(T) == 8) return T(atan(a.toFloat())); return atan(a); }
     public static T ext_sinh(T a) { if (sizeof(T) == 8) return T(sinh(a.toFloat())); return sinh(a); }
     public static T ext_cosh(T a) { if (sizeof(T) == 8) return T(cosh(a.toFloat())); return cosh(a); }
-    public static T ext_tanh(T a) { if (sizeof(T) == 8) return T(tanh(a.toFloat())); return tanh(a); }
+    // Vulkan defines tanh's precision through (e^x - e^-x) / (e^x + e^-x), so drivers may overflow to
+    // inf / inf = NaN for large |x| (AMD's does from about 89). tanh rounds to exactly +-1 in float32
+    // beyond |x| ~ 9, so return the sign there (NaN still propagates: the comparison is false). Near
+    // zero that formula also loses relative accuracy (Intel Gen9's tanh(1e-4) is 0.1 % off), so below
+    // 1/16 use the series x - x^3/3 + 2x^5/15, whose next term is under 4e-9 relative there.
+    public static T ext_tanh(T a)
+    {
+        if (sizeof(T) == 8) return T(float.ext_tanh(a.toFloat()));
+        if (abs(a) > T(15)) return a > T(0) ? T(1) : T(-1);
+        if (abs(a) < T(0.0625))
+        {
+            T a2 = a * a;
+            return a + a * a2 * (T(-1.0 / 3.0) + a2 * T(2.0 / 15.0));
+        }
+        return tanh(a);
+    }
     public static T ext_exp2(T a) { if (sizeof(T) == 8) return T(exp2(a.toFloat())); return exp2(a); }
 
     public static T ext_log2(T a)
@@ -456,7 +325,6 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // a Taylor series near zero, where exp(a) - 1 cancels to nothing
     public static T ext_expm1(T a)
     {
-        if (sizeof(T) < 4) return T(float.ext_expm1(a.toFloat()));
         if (abs(a) >= T(0.5)) return ext_exp(a) - T(1);
         T p = T(1.0 / 362880.0);
         p = T(1.0 / 40320.0) + a * p;
@@ -473,7 +341,6 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // log1p(a) = 2 atanh(s) with s = a / (2 + a), a short odd series near zero, where log(1 + a) loses a
     public static T ext_log1p(T a)
     {
-        if (sizeof(T) < 4) return T(float.ext_log1p(a.toFloat()));
         if (a < T(-0.25) || a > T(0.4)) return ext_log(T(1) + a);
         T s = a / (T(2) + a);
         T s2 = s * s;
@@ -491,7 +358,15 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     public static T ext_sigmoid(T a) { return T(1) / (T(1) + ext_exp(-a)); }
     public static T ext_asinh(T a) { if (sizeof(T) == 8) return T(asinh(a.toFloat())); return asinh(a); }
     public static T ext_acosh(T a) { if (sizeof(T) == 8) return T(acosh(a.toFloat())); return acosh(a); }
-    public static T ext_atanh(T a) { if (sizeof(T) == 8) return T(atanh(a.toFloat())); return atanh(a); }
+    // Vulkan leaves atanh undefined for |x| >= 1, and AMD's returns +-1.7e38 at +-1 instead of +-inf.
+    // The infinity and NaN are built from their bits: Vulkan doesn't define division by zero either.
+    public static T ext_atanh(T a)
+    {
+        if (abs(a) == T(1)) return T(asfloat(a > T(0) ? 0x7f800000u : 0xff800000u));
+        if (abs(a) > T(1)) return T(asfloat(0x7fc00000u));
+        if (sizeof(T) == 8) return T(atanh(a.toFloat()));
+        return atanh(a);
+    }
     // multiplied out: radians()/degrees() have no 64-bit form in SPIR-V
     public static T ext_deg2rad(T a) { return a * T(0.017453292519943295); }
     public static T ext_rad2deg(T a) { return a * T(57.29577951308232); }
@@ -717,7 +592,6 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // scaled, so x * x + y * y can't overflow or underflow; infinity wins even over NaN, as in std::hypot
     public static T ext_hypot(T a, T b)
     {
-        if (sizeof(T) < 4) return T(float.ext_hypot(a.toFloat(), b.toFloat()));
         T x = abs(a);
         T y = abs(b);
         if (isinf(x) || isinf(y)) return T(1.0) / T(0.0);
@@ -897,89 +771,26 @@ public extension<T : __BuiltinIntegerType> T : IDtypeOps
     public static T ext_gelu_tanh_backward(T grad, T a) { return _from_f32(float.ext_gelu_tanh_backward(_to_f32(grad), _to_f32(a))); }
 }
 
-public extension BFloat16 : IDtypeOps
-{
-    public static BFloat16 ext_pow(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_pow(float(a), float(b))); }
-    public static BFloat16 ext_max(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_max(float(a), float(b))); }
-    public static BFloat16 ext_min(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_min(float(a), float(b))); }
-    public static BFloat16 ext_zero() { return BFloat16(0.0f); }
-    public static BFloat16 ext_one() { return BFloat16(1.0f); }
-    public static BFloat16 ext_lowest() { return BFloat16(float.ext_lowest()); }
-    public static BFloat16 ext_highest() { return BFloat16(float.ext_highest()); }
-    public static BFloat16 ext_neg(BFloat16 a) { return BFloat16(-float(a)); }
-    public static BFloat16 ext_threshold_backward(BFloat16 grad, BFloat16 self, BFloat16 threshold) { return BFloat16(float.ext_threshold_backward(float(grad), float(self), float(threshold))); }
-    public static BFloat16 ext_add(BFloat16 a, BFloat16 b) { return BFloat16(float(a) + float(b)); }
-    public static BFloat16 ext_sub(BFloat16 a, BFloat16 b) { return BFloat16(float(a) - float(b)); }
-    public static BFloat16 ext_mul(BFloat16 a, BFloat16 b) { return BFloat16(float(a) * float(b)); }
-    public static BFloat16 ext_div(BFloat16 a, BFloat16 b) { return BFloat16(float(a) / float(b)); }
-    public static BFloat16 ext_floor(BFloat16 a) { return BFloat16(floor(float(a))); }
-    public static BFloat16 ext_ceil(BFloat16 a) { return BFloat16(ceil(float(a))); }
-    public static BFloat16 ext_trunc(BFloat16 a) { return BFloat16(trunc(float(a))); }
-    public static BFloat16 ext_round(BFloat16 a) { return BFloat16(float.ext_round(float(a))); }
-    public static BFloat16 ext_frac(BFloat16 a) { return BFloat16(float.ext_frac(float(a))); }
-    public static BFloat16 ext_abs(BFloat16 a) { return BFloat16(abs(float(a))); }
-    public static BFloat16 ext_sign(BFloat16 a) { return BFloat16(float.ext_sign(float(a))); }
-    public static BFloat16 ext_fmax(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_fmax(float(a), float(b))); }
-    public static BFloat16 ext_fmin(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_fmin(float(a), float(b))); }
-    public static BFloat16 ext_fmod(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_fmod(float(a), float(b))); }
-    public static BFloat16 ext_remainder(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_remainder(float(a), float(b))); }
-    public static BFloat16 ext_floor_divide(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_floor_divide(float(a), float(b))); }
-    public static bool ext_eq(BFloat16 a, BFloat16 b) { return float(a) == float(b); }
-    public static bool ext_ne(BFloat16 a, BFloat16 b) { return float(a) != float(b); }
-    public static bool ext_lt(BFloat16 a, BFloat16 b) { return float(a) < float(b); }
-    public static bool ext_le(BFloat16 a, BFloat16 b) { return float(a) <= float(b); }
-    public static bool ext_gt(BFloat16 a, BFloat16 b) { return float(a) > float(b); }
-    public static bool ext_ge(BFloat16 a, BFloat16 b) { return float(a) >= float(b); }
-    public static bool ext_nonzero(BFloat16 a) { return float(a) != 0.0f; }
-    public static bool ext_isnan(BFloat16 a) { return isnan(float(a)); }
-    public static BFloat16 ext_atan2(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_atan2(float(a), float(b))); }
-    public static BFloat16 ext_exp(BFloat16 a) { return BFloat16(float.ext_exp(float(a))); }
-    public static BFloat16 ext_log(BFloat16 a) { return BFloat16(float.ext_log(float(a))); }
-    public static BFloat16 ext_sqrt(BFloat16 a) { return BFloat16(float.ext_sqrt(float(a))); }
-    public static BFloat16 ext_reciprocal(BFloat16 a) { return BFloat16(float.ext_reciprocal(float(a))); }
-    public static BFloat16 ext_sin(BFloat16 a) { return BFloat16(float.ext_sin(float(a))); }
-    public static BFloat16 ext_cos(BFloat16 a) { return BFloat16(float.ext_cos(float(a))); }
-    public static BFloat16 ext_tan(BFloat16 a) { return BFloat16(float.ext_tan(float(a))); }
-    public static BFloat16 ext_asin(BFloat16 a) { return BFloat16(float.ext_asin(float(a))); }
-    public static BFloat16 ext_acos(BFloat16 a) { return BFloat16(float.ext_acos(float(a))); }
-    public static BFloat16 ext_atan(BFloat16 a) { return BFloat16(float.ext_atan(float(a))); }
-    public static BFloat16 ext_sinh(BFloat16 a) { return BFloat16(float.ext_sinh(float(a))); }
-    public static BFloat16 ext_cosh(BFloat16 a) { return BFloat16(float.ext_cosh(float(a))); }
-    public static BFloat16 ext_tanh(BFloat16 a) { return BFloat16(float.ext_tanh(float(a))); }
-    public static BFloat16 ext_exp2(BFloat16 a) { return BFloat16(float.ext_exp2(float(a))); }
-    public static BFloat16 ext_log2(BFloat16 a) { return BFloat16(float.ext_log2(float(a))); }
-    public static BFloat16 ext_log10(BFloat16 a) { return BFloat16(float.ext_log10(float(a))); }
-    public static BFloat16 ext_expm1(BFloat16 a) { return BFloat16(float.ext_expm1(float(a))); }
-    public static BFloat16 ext_log1p(BFloat16 a) { return BFloat16(float.ext_log1p(float(a))); }
-    public static BFloat16 ext_rsqrt(BFloat16 a) { return BFloat16(float.ext_rsqrt(float(a))); }
-    public static BFloat16 ext_sigmoid(BFloat16 a) { return BFloat16(float.ext_sigmoid(float(a))); }
-    public static BFloat16 ext_asinh(BFloat16 a) { return BFloat16(float.ext_asinh(float(a))); }
-    public static BFloat16 ext_acosh(BFloat16 a) { return BFloat16(float.ext_acosh(float(a))); }
-    public static BFloat16 ext_atanh(BFloat16 a) { return BFloat16(float.ext_atanh(float(a))); }
-    public static BFloat16 ext_deg2rad(BFloat16 a) { return BFloat16(float.ext_deg2rad(float(a))); }
-    public static BFloat16 ext_rad2deg(BFloat16 a) { return BFloat16(float.ext_rad2deg(float(a))); }
-    public static BFloat16 ext_erf(BFloat16 a) { return BFloat16(float.ext_erf(float(a))); }
-    public static BFloat16 ext_erfc(BFloat16 a) { return BFloat16(float.ext_erfc(float(a))); }
-    public static BFloat16 ext_erfcx(BFloat16 a) { return BFloat16(float.ext_erfcx(float(a))); }
-    public static BFloat16 ext_log_ndtr(BFloat16 a) { return BFloat16(float.ext_log_ndtr(float(a))); }
-    public static BFloat16 ext_erfinv(BFloat16 a) { return BFloat16(float.ext_erfinv(float(a))); }
-    public static BFloat16 ext_sinc(BFloat16 a) { return BFloat16(float.ext_sinc(float(a))); }
-    public static BFloat16 ext_entr(BFloat16 a) { return BFloat16(float.ext_entr(float(a))); }
-    public static BFloat16 ext_lgamma(BFloat16 a) { return BFloat16(float.ext_lgamma(float(a))); }
-    public static BFloat16 ext_digamma(BFloat16 a) { return BFloat16(float.ext_digamma(float(a))); }
-    public static BFloat16 ext_i0(BFloat16 a) { return BFloat16(float.ext_i0(float(a))); }
-    public static BFloat16 ext_i1(BFloat16 a) { return BFloat16(float.ext_i1(float(a))); }
-    public static BFloat16 ext_i0e(BFloat16 a) { return BFloat16(float.ext_i0e(float(a))); }
-    public static BFloat16 ext_i1e(BFloat16 a) { return BFloat16(float.ext_i1e(float(a))); }
-    public static BFloat16 ext_hypot(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_hypot(float(a), float(b))); }
-    public static BFloat16 ext_xlogy(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_xlogy(float(a), float(b))); }
-    public static BFloat16 ext_logaddexp(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_logaddexp(float(a), float(b))); }
-    public static BFloat16 ext_logaddexp2(BFloat16 a, BFloat16 b) { return BFloat16(float.ext_logaddexp2(float(a), float(b))); }
-    public static BFloat16 ext_gelu(BFloat16 a) { return BFloat16(float.ext_gelu(float(a))); }
-    public static BFloat16 ext_gelu_tanh(BFloat16 a) { return BFloat16(float.ext_gelu_tanh(float(a))); }
-    public static BFloat16 ext_gelu_backward(BFloat16 grad, BFloat16 a) { return BFloat16(float.ext_gelu_backward(float(grad), float(a))); }
-    public static BFloat16 ext_gelu_tanh_backward(BFloat16 grad, BFloat16 a) { return BFloat16(float.ext_gelu_tanh_backward(float(grad), float(a))); }
-}
+// each dtype's conformance, load and store
+__include "../dtype/int64.slang";
+__include "../dtype/int32.slang";
+__include "../dtype/int16.slang";
+__include "../dtype/int8.slang";
+__include "../dtype/uint64.slang";
+__include "../dtype/uint32.slang";
+__include "../dtype/uint16.slang";
+__include "../dtype/uint8.slang";
+__include "../dtype/bool.slang";
+__include "../dtype/float64.slang";
+__include "../dtype/float32.slang";
+__include "../dtype/float16.slang";
+__include "../dtype/bfloat16.slang";
+__include "../dtype/float8_e4m3fn.slang";
+__include "../dtype/float8_e5m2.slang";
+__include "../dtype/float8_e4m3fnuz.slang";
+__include "../dtype/float8_e5m2fnuz.slang";
+__include "../dtype/float8_e8m0fnu.slang";
+__include "../dtype/emulated.slang";
 
 // conversion between any two dtypes
 __include "cast.slang";

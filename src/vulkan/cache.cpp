@@ -13,6 +13,12 @@
 #include <fstream>
 #include <iterator>
 
+VulkanCache::VulkanCache()
+{
+    const char* env = std::getenv("TORCHVULKAN_STAGING_CACHE_MB");
+    stagingCacheCap_ = (env && env[0] ? static_cast<size_t>(std::strtoull(env, nullptr, 10)) : size_t(256)) << 20;
+}
+
 VkCommandBuffer VulkanCache::allocateCommandBuffer()
 {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -88,12 +94,22 @@ size_t VulkanCache::roundBufferSize(size_t size)
 
 VulkanCache::BufferPool& VulkanCache::poolFor(MemoryUsage usage)
 {
-    return usage == MemoryUsage::DEVICE_ONLY ? deviceBufferPool : stagingBufferPool;
+    switch (usage) {
+        case MemoryUsage::DEVICE_ONLY: return deviceBufferPool;
+        case MemoryUsage::HOST_TO_DEVICE: return uploadBufferPool;
+        default: return downloadBufferPool;
+    }
 }
 
 void VulkanCache::countCached(const VulkanBuffer* buffer, bool added)
 {
-    if (buffer->usage() != MemoryUsage::DEVICE_ONLY) return;
+    if (buffer->usage() != MemoryUsage::DEVICE_ONLY) 
+    {
+        BufferPool& pool = poolFor(buffer->usage());
+        if (added) pool.bytes += buffer->size();
+        else pool.bytes -= buffer->size();
+        return;
+    }
     if (added) cached_device_bytes.fetch_add(buffer->size());
     else cached_device_bytes.fetch_sub(buffer->size());
 }
@@ -120,17 +136,26 @@ VulkanBuffer* VulkanCache::allocateBuffer(size_t size, MemoryUsage usage)
 
 void VulkanCache::deleteBuffer(VulkanBuffer* buffer)
 {
+    TORCH_INTERNAL_ASSERT(!buffer->imported(), "torchvulkan [ERROR]: an imported host buffer can't be cached");
     std::lock_guard<std::mutex> lock(mutex_);
     BufferPool& pool = poolFor(buffer->usage());
     pool.lru.push_back(buffer);
     pool.by_size[buffer->size()].push_back(std::prev(pool.lru.end()));
     countCached(buffer, true);
+
+    if (&pool != &deviceBufferPool) {
+        while (pool.bytes > stagingCacheCap_ && releaseOldestLocked(pool)) {}
+    }
 }
 
 bool VulkanCache::releaseOldestBuffer(MemoryUsage usage)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    BufferPool& pool = poolFor(usage);
+    return releaseOldestLocked(poolFor(usage));
+}
+
+bool VulkanCache::releaseOldestLocked(BufferPool& pool)
+{
     if (pool.lru.empty()) return false;
 
     VulkanBuffer* buffer = pool.lru.front();
@@ -148,7 +173,7 @@ bool VulkanCache::releaseOldestBuffer(MemoryUsage usage)
 void VulkanCache::releaseBuffers()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (BufferPool* pool : {&deviceBufferPool, &stagingBufferPool}) {
+    for (BufferPool* pool : {&deviceBufferPool, &uploadBufferPool, &downloadBufferPool}) {
         for (VulkanBuffer* buffer : pool->lru) 
         {
             countCached(buffer, false);
@@ -196,8 +221,10 @@ std::string VulkanCache::cachePath(const char* kind, const char* extension) cons
     // the driver checks the cache header too; the name keeps one file per device and driver
     char uuid[2 * VK_UUID_SIZE + 1] = {0};
     for (int i = 0; i < VK_UUID_SIZE; i++) std::snprintf(uuid + 2 * i, 3, "%02x", owner_->properties.pipelineCacheUUID[i]);
+    uint32_t info_hash = 2166136261u;  // FNV-1a
+    for (unsigned char c : owner_->driver_info) info_hash = (info_hash ^ c) * 16777619u;
     char name[128];
-    std::snprintf(name, sizeof(name), "%s-%04x-%04x-%s.%s", kind, owner_->properties.vendorID, owner_->properties.deviceID, uuid, extension);
+    std::snprintf(name, sizeof(name), "%s-%04x-%04x-%s-%08x.%s", kind, owner_->properties.vendorID, owner_->properties.deviceID, uuid, info_hash, extension);
     return (dir / name).string();
 }
 

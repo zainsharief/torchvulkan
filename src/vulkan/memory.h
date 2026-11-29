@@ -23,6 +23,7 @@ public:
     VulkanBuffer& operator=(const VulkanBuffer&) = delete;
 
     VkResult createBuffer(size_t size, MemoryUsage usage);
+    VkResult importHostPointer(void* ptr, size_t count);
 
     void* data() { return mappedData_; }
     size_t size() const { return size_; }
@@ -30,12 +31,19 @@ public:
     VkBuffer buffer() const { return buffer_; }
     uint64_t bufferAddress() const { return bufferAddress_; }
     bool deviceLocal() const { return deviceLocal_; }
+    bool imported() const { return imported_; }
+    uint64_t hostOffset() const { return hostOffset_; }
     DeviceContext* owner() const { return owner_; }
 
     void invalidate();
     void flush();
+    void release();
 
 private:
+    friend struct DeviceContext;
+    VulkanBuffer* live_prev_ = nullptr;
+    VulkanBuffer* live_next_ = nullptr;
+
     DeviceContext* owner_ = nullptr;
     VmaAllocation allocation_ = VK_NULL_HANDLE;
     VmaAllocationInfo allocInfo_{};
@@ -45,6 +53,8 @@ private:
     void* mappedData_ = nullptr;
     uint64_t bufferAddress_ = 0;
     bool deviceLocal_ = true;
+    bool imported_ = false;
+    uint64_t hostOffset_ = 0;
 };
 
 inline c10::DeleterFnPtr& storage_slice_deleter()

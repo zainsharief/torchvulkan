@@ -1,3 +1,4 @@
+import contextlib
 import dataclasses
 import os
 import re
@@ -19,9 +20,9 @@ from torch.utils._pytree import tree_flatten, tree_map
 # all the datatypes we guarantee to be supported by torchvk
 VULKAN_DTYPES = [
     torch.float64, torch.uint64, torch.int64,
-    torch.float32, torch.uint32, torch.int32,
+    torch.complex32, torch.float32, torch.uint32, torch.int32,
     torch.float16, torch.bfloat16, torch.uint16, torch.int16,
-    torch.uint8, torch.int8,
+    torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz, torch.float8_e8m0fnu, torch.uint8, torch.int8,
     torch.bool,
 ]
 
@@ -102,6 +103,10 @@ CONV_OPS = ("nn.functional.conv1d", "nn.functional.conv2d", "nn.functional.conv3
 # GPU computes in (matrix_exp's half and bfloat16 powers overflow to nan), so they are compared against a float32
 # reference instead
 FLOAT32_REFERENCE_OPS = ("grid_sampler_2d", "grid_sampler_3d", "nn.functional.grid_sample", "matrix_exp")
+
+# the CPU's low-precision transposed convolutions are far less accurate too, but a device without the dtype falls
+# back to them, so only one that runs the dtype is compared against float32
+TRANSPOSED_CONV_OPS = ("nn.functional.conv_transpose1d", "nn.functional.conv_transpose2d", "nn.functional.conv_transpose3d")
 
 # decompositions and solvers whose float32 results depend on the order of their eliminations
 LINALG_OPS = ("lu", "lu_solve", "lu_unpack", "ormqr", "cholesky_solve", "cholesky_inverse", "triangular_solve",
@@ -192,6 +197,8 @@ class TestVulkanOps(TestCase):
                 self.skipTest(f"Sample generation for '{op.name}' needs an unimplemented Vulkan op ({reason}).")
             raise
 
+        float32_reference = dtype in (torch.float16, torch.bfloat16) and (op.name in FLOAT32_REFERENCE_OPS
+            or (op.name in TRANSPOSED_CONV_OPS and dtype in torchvk.get_amp_supported_dtype()))
         compared = 0
         skipped_reason = None
 
@@ -226,14 +233,17 @@ class TestVulkanOps(TestCase):
             if getattr(options, "acc_policy", None) == "auto" and dtype in (torch.float16, torch.bfloat16):
                 cpu_kwargs = {**cpu_kwargs, "options": dataclasses.replace(options, acc_policy="compact")}
 
-            if op.name in FLOAT32_REFERENCE_OPS and dtype in (torch.float16, torch.bfloat16):
+            if float32_reference:
                 upcast = lambda x: x.float() if isinstance(x, torch.Tensor) and x.is_floating_point() else x
                 cpu_input, cpu_args = upcast(cpu_input), tuple(upcast(a) for a in cpu_args)
 
+            # the CPU's _scaled_mm takes oneDNN on CPUs with AMX, which CI's ONEDNN_MAX_CPU_ISA=AVX2 then can't run:
+            # without mkldnn every CPU takes torch's emulated path
+            mkldnn = torch.backends.mkldnn.flags(enabled=False) if "_scaled_mm" in op.name else contextlib.nullcontext()
             detector = SeededOpDetector()
             cpu_error = None
             try:
-                with detector:
+                with detector, mkldnn:
                     expected = op(cpu_input, *cpu_args, **cpu_kwargs)
             except Exception as e:
                 cpu_error = e
@@ -306,7 +316,7 @@ class TestVulkanOps(TestCase):
                 self.assertEqual(actual, expected, atol=1, rtol=0)
                 continue
 
-            elif op.name in FLOAT32_REFERENCE_OPS and dtype in (torch.float16, torch.bfloat16):
+            elif float32_reference:
                 rounded = tree_map(lambda x: x.to(dtype) if isinstance(x, torch.Tensor) and x.is_floating_point() else x, expected)
                 self.assertEqual(actual, rounded, atol=1e-2, rtol=1e-2)
                 continue

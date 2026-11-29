@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef __APPLE__
@@ -86,8 +87,34 @@ static c10::ScalarType coop_component_to_scalar(VkComponentTypeKHR type)
     }
 }
 
+// A dtype the device can't run natively runs as its emulated type. TORCHVULKAN_EMULATE=1 emulates every dtype that
+// has one, to test those paths on devices that run them all natively. float64 has none: without shaderFloat64 no
+// variant matches, so it falls back to the CPU.
+static void chooseModes(DeviceContext& device)
+{
+    using Mode = torchvulkan::DtypeMode;
+    bool force = isEnvSet("TORCHVULKAN_EMULATE");
+    auto set = [&](c10::ScalarType dtype, bool native) { device.dtype_mode[static_cast<size_t>(dtype)] = native && !force ? Mode::NATIVE : Mode::EMULATED; };
+
+    device.dtype_mode.fill(Mode::NATIVE);
+    device.dtype_mode[static_cast<size_t>(c10::ScalarType::Double)] = device.support_float64 ? Mode::NATIVE : Mode::EMULATED;
+    set(c10::ScalarType::Half, device.support_float16);
+    set(c10::ScalarType::BFloat16, device.support_bfloat16);
+    for (c10::ScalarType f8 : {c10::ScalarType::Float8_e4m3fn, c10::ScalarType::Float8_e5m2, c10::ScalarType::Float8_e4m3fnuz,
+                               c10::ScalarType::Float8_e5m2fnuz, c10::ScalarType::Float8_e8m0fnu}) {
+        set(f8, false);
+    }
+    set(c10::ScalarType::Short, device.support_int16);
+    set(c10::ScalarType::UInt16, device.support_int16);
+    set(c10::ScalarType::Char, device.support_int8);
+    set(c10::ScalarType::Byte, device.support_int8);
+    set(c10::ScalarType::Bool, device.support_int8);
+}
+
 static std::atomic<bool> contextInitialized{false};
 static std::atomic<bool> inBadFork{false};
+static std::atomic<bool> contextShutDown{false};
+static std::atomic<VulkanContext*> contextInstance{nullptr};
 static std::atomic<uint64_t> validationErrors{0};
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL validationCallback(
@@ -119,21 +146,38 @@ static int deviceTypeRank(VkPhysicalDeviceType type)
 #ifndef _WIN32
 // a forked child shares the parent's driver state, which is not valid in the child
 static void markForkedChild() { inBadFork = contextInitialized.load(); }
+
+// destroys the devices and the instance at process exit
+void VulkanContext::ShutdownAtExit()
+{
+    if (inBadFork) return;
+    VulkanContext* context = contextInstance.exchange(nullptr);
+    if (context == nullptr) return;
+    contextShutDown = true;
+    context->destroy();
+}
 #endif
 
-VulkanContext& VulkanContext::Instance() 
+VulkanContext& VulkanContext::Instance()
 {
-    TORCH_CHECK(!inBadFork, 
+    TORCH_CHECK(!inBadFork,
         "torchvulkan [ERROR]: Cannot use Vulkan in a forked subprocess after the parent process initialised it. "
         "Use the 'spawn' start method (e.g. multiprocessing_context='spawn' for a DataLoader)."
     );
+    TORCH_CHECK(!contextShutDown, "torchvulkan [ERROR]: Vulkan was used after the process began shutting down.");
 
     static VulkanContext* vulkanContextInstance = []() {
 #ifndef _WIN32
         pthread_atfork(nullptr, nullptr, markForkedChild);
 #endif
         VulkanContext* context = new VulkanContext();
+        contextInstance = context;
         contextInitialized = true;
+#ifndef _WIN32
+        // not on Windows: there atexit in a DLL runs during DLL unload, where calling into the
+        // driver is unsafe, and the driver does not crash at exit
+        std::atexit(ShutdownAtExit);
+#endif
         return context;
     }();
     return *vulkanContextInstance;
@@ -319,6 +363,7 @@ void VulkanContext::createDeviceContexts()
 
         context->properties = props2.properties;
         context->driver_id = props12.driverID;
+        context->driver_info = props12.driverInfo;
 
         // pipelines are pinned to the largest subgroup size unless they require another (see createPipeline); without control, kernels get the driver's default.
         // a pinned size caps a workgroup at size * maxComputeWorkgroupSubgroups, so devices where that is below the workgroups
@@ -433,8 +478,6 @@ void VulkanContext::createDeviceWithExtensions()
             continue;
         }
 
-        device->support_float32 = true;
-        device->support_int32 = true;
         device->support_float64 = supportedFeatures2.features.shaderFloat64;
         device->support_int64 = true;
         device->support_float16 = supported12.shaderFloat16 && enable11.storageBuffer16BitAccess;
@@ -461,6 +504,8 @@ void VulkanContext::createDeviceWithExtensions()
             enable12.pNext = &enableBfloat16;
             deviceExtensions.push_back(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
         }
+
+        chooseModes(*device);
 
         if (hasExt(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) && supportedCoopMat.cooperativeMatrix)
         {
@@ -522,6 +567,36 @@ void VulkanContext::createDeviceWithExtensions()
         {
             device->support_memory_budget = true;
             deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        }
+
+        // host memory imported as a buffer, so large copies skip the staging buffer and its memcpy
+        if (hasExt(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+        {
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+            VkPhysicalDeviceVulkan11Properties props11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
+            VkPhysicalDeviceVulkan13Properties props13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+            hostProps.pNext = &props11;
+            props11.pNext = &props13;
+            VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            props2.pNext = &hostProps;
+            vkGetPhysicalDeviceProperties2(device->physicalDevice, &props2);
+
+            VkPhysicalDeviceExternalBufferInfo bufferInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+            bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bufferInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            VkExternalBufferProperties external{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+            vkGetPhysicalDeviceExternalBufferProperties(device->physicalDevice, &bufferInfo, &external);
+            VkExternalMemoryFeatureFlags features = external.externalMemoryProperties.externalMemoryFeatures;
+            bool importable = (features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) && !(features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+
+            uint64_t alignment = hostProps.minImportedHostPointerAlignment;
+            if (importable && alignment != 0 && (alignment & (alignment - 1)) == 0)
+            {
+                device->support_external_memory_host = true;
+                device->host_pointer_alignment = alignment;
+                device->host_import_max_size = std::min<uint64_t>(props13.maxBufferSize, props11.maxMemoryAllocationSize);
+                deviceExtensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            }
         }
 
         #ifdef __APPLE__
@@ -640,9 +715,24 @@ bool VulkanContext::IsInBadFork()
     return inBadFork;
 }
 
+bool VulkanContext::IsShutDown()
+{
+    return contextShutDown;
+}
+
 bool VulkanContext::IsInitialized()
 {
     return contextInitialized;
+}
+
+// re-registers so teardown runs before layers' own exit handlers
+void VulkanContext::Shutdown()
+{
+#ifndef _WIN32
+    static bool scheduled = false;
+    if (!scheduled) std::atexit(ShutdownAtExit);
+    scheduled = true;
+#endif
 }
 
 void VulkanContext::createGenerators()
@@ -651,9 +741,17 @@ void VulkanContext::createGenerators()
     for (size_t i = 0; i < devices.size(); i++) devices[i]->generator = std::move(generators[i]);
 }
 
-VulkanContext::~VulkanContext() 
+void VulkanContext::destroy()
 {
-    for (const DeviceContext* device : devices) delete device;
+    for (DeviceContext* device : devices) device->destroy();
     if (debugMessenger != VK_NULL_HANDLE) vkDestroyDebugUtilsMessengerEXT(instance, debugMessenger, nullptr);
+    debugMessenger = VK_NULL_HANDLE;
     if (instance != VK_NULL_HANDLE) vkDestroyInstance(instance, nullptr);
+    instance = VK_NULL_HANDLE;
+}
+
+VulkanContext::~VulkanContext()
+{
+    destroy();
+    for (const DeviceContext* device : devices) delete device;
 }

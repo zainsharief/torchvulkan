@@ -18,15 +18,15 @@ public struct Metadata
     public uint64_t strides_out;
 }
 
-public struct BinaryPushConstants<T>
+public struct BinaryPushConstants<T : ITorchVulkan>
 {
     public uint64_t tensor_a;
     public uint64_t tensor_b;
     public uint64_t tensor_out;
     public uint64_t metadata;
     public uint64_t numel;
-    public T alpha;
-    public T scalar_value;
+    public T.PushScalar alpha;
+    public T.PushScalar scalar_value;
 }
 
 public interface IBinaryOp<T>
@@ -160,35 +160,30 @@ public void baseBinaryKernel<T : ITorchVulkan, Op : IBinaryOp<T>, let VEC_SIZE :
     {
         if (idx * VEC_SIZE >= numel) return;
 
-        T* tensor_a = (T*)address_a;
-        T* tensor_out = (T*)address_out;
 
         T va[VEC_SIZE];
-        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) va[k] = tensor_a[idx * VEC_SIZE + k];
+        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) va[k] = T.load(address_a, idx * VEC_SIZE + k);
 
         T vb[VEC_SIZE];
         [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) vb[k] = scalar_value;
 
         if (USE_SCALAR == 0)
         {
-            T* tensor_b = (T*)address_b;
-            [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) vb[k] = tensor_b[idx * VEC_SIZE + k];
+            [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) vb[k] = T.load(address_b, idx * VEC_SIZE + k);
         }
 
         T res[VEC_SIZE];
         [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) res[k] = Op.eval(va[k], vb[k], alpha);
 
         uint64_t remainder = numel - (idx * VEC_SIZE);
-        uint64_t count = (remainder >= VEC_SIZE) ? VEC_SIZE : remainder;
-        for (uint i = 0; i < count; i++) tensor_out[idx * VEC_SIZE + i] = res[i];
+        uint count = (remainder >= VEC_SIZE) ? VEC_SIZE : uint(remainder);
+        T.storeVec<VEC_SIZE>(address_out, idx * VEC_SIZE, res, count);
 
         return;
     }
 
     if (idx >= numel) return;
 
-    T* tensor_a = (T*)address_a;
-    T* tensor_out = (T*)address_out;
 
     Metadata md = *(Metadata*)address_metadata;
     uint* strides_a = (uint*)md.strides_a;
@@ -208,44 +203,45 @@ public void baseBinaryKernel<T : ITorchVulkan, Op : IBinaryOp<T>, let VEC_SIZE :
         idx_out += coord * strides_out[i];
     }
 
-    T v1 = tensor_a[idx_a];
+    T v1 = T.load(address_a, idx_a);
     T v2 = scalar_value;
     if (USE_SCALAR == 0)
     {
-        T* tensor_b = (T*)address_b;
-        v2 = tensor_b[idx_b];
+        v2 = T.load(address_b, idx_b);
     }
 
-    tensor_out[idx_out] = Op.eval(v1, v2, alpha);
+    T.store(address_out, idx_out, Op.eval(v1, v2, alpha));
 }
 
 public void dispatchBinary<T : ITorchVulkan, let VEC_SIZE : int>(
     uint3 gi, BinaryPushConstants<T> pcs)
 {
+    T alpha = T.fromPushScalar(pcs.alpha);
+    T scalar_value = T.fromPushScalar(pcs.scalar_value);
     switch (OP_TYPE)
     {
-    case 0:  baseBinaryKernel<T, AddOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 1:  baseBinaryKernel<T, SubOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 2:  baseBinaryKernel<T, RSubOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 3:  baseBinaryKernel<T, MulOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 4:  baseBinaryKernel<T, DivOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 5:  baseBinaryKernel<T, MaxOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 6:  baseBinaryKernel<T, MinOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 7:  baseBinaryKernel<T, PowOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 8:  baseBinaryKernel<T, RPowOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 9:  baseBinaryKernel<T, Atan2Op<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 10: baseBinaryKernel<T, ThresholdBackwardOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 11: baseBinaryKernel<T, FmaxOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 12: baseBinaryKernel<T, FminOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 13: baseBinaryKernel<T, FmodOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 14: baseBinaryKernel<T, RemainderOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 15: baseBinaryKernel<T, HypotOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 16: baseBinaryKernel<T, XlogyOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 17: baseBinaryKernel<T, LogaddexpOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 18: baseBinaryKernel<T, Logaddexp2Op<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 19: baseBinaryKernel<T, FloorDivideOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 20: baseBinaryKernel<T, GeluBackwardOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
-    case 21: baseBinaryKernel<T, GeluTanhBackwardOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, pcs.alpha, pcs.scalar_value); break;
+    case 0:  baseBinaryKernel<T, AddOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 1:  baseBinaryKernel<T, SubOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 2:  baseBinaryKernel<T, RSubOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 3:  baseBinaryKernel<T, MulOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 4:  baseBinaryKernel<T, DivOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 5:  baseBinaryKernel<T, MaxOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 6:  baseBinaryKernel<T, MinOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 7:  baseBinaryKernel<T, PowOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 8:  baseBinaryKernel<T, RPowOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 9:  baseBinaryKernel<T, Atan2Op<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 10: baseBinaryKernel<T, ThresholdBackwardOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 11: baseBinaryKernel<T, FmaxOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 12: baseBinaryKernel<T, FminOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 13: baseBinaryKernel<T, FmodOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 14: baseBinaryKernel<T, RemainderOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 15: baseBinaryKernel<T, HypotOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 16: baseBinaryKernel<T, XlogyOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 17: baseBinaryKernel<T, LogaddexpOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 18: baseBinaryKernel<T, Logaddexp2Op<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 19: baseBinaryKernel<T, FloorDivideOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 20: baseBinaryKernel<T, GeluBackwardOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 21: baseBinaryKernel<T, GeluTanhBackwardOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
     default: break;
     }
 }
