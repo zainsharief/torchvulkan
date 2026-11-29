@@ -51,9 +51,13 @@ at::Tensor dispatch_reduce_shader(
 
     DeviceContext* device = get_device_context(self);
     at::ScalarType stype = self.scalar_type();
-    bool dtype_needs_extended = c10::elementSize(stype) != 4;
+    // BF16 extrema load/store through the dtype abstraction and reduce in F32.
+    // Their subgroup arithmetic does not require extended 16-bit types.
+    bool bf16_extrema = stype == at::kBFloat16 &&
+        (operation == ReduceOp::AMAX || operation == ReduceOp::AMIN);
+    bool dtype_needs_extended = c10::elementSize(stype) != 4 && !bf16_extrema;
     bool dtype_supported_subgroup =
-        at::isFloatingType(stype) && stype != at::kBFloat16 && can_dispatch(device, torchvulkan::Kernel::REDUCE_SUBGROUP, stype) &&
+        at::isFloatingType(stype) && (stype != at::kBFloat16 || bf16_extrema) && can_dispatch(device, torchvulkan::Kernel::REDUCE_SUBGROUP, stype) &&
         c10::elementSize(stype) <= 4 &&
         (!dtype_needs_extended || device->support_subgroup_extended_types);
 
@@ -62,6 +66,8 @@ at::Tensor dispatch_reduce_shader(
         device->support_subgroup_arithmetic &&
         device->default_subgroup_size > 0 &&
         dtype_supported_subgroup &&
+        // BF16's new path coalesces input loads along a contiguous reduction axis.
+        (stype != at::kBFloat16 || self.stride(dim) == 1) &&
         reduce_size >= static_cast<int64_t>(device->default_subgroup_size) &&
         numel_out <= static_cast<uint64_t>(device->properties.limits.maxComputeWorkGroupCount[0]);
 
