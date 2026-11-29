@@ -343,9 +343,11 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
             uint a[D2_TM_MAX];
             [ForceUnroll] for (int i = 0; i < D2_TM_MAX; i += 4)
             {
-                if (i >= TM) break;
-                uint4 a4 = d2A[stage * D2_STAGE_A + (kp * D2_ROW_A + row0 + i) / 4];
-                a[i] = a4.x; a[i + 1] = a4.y; a[i + 2] = a4.z; a[i + 3] = a4.w;
+                if (i < TM)
+                {
+                    uint4 a4 = d2A[stage * D2_STAGE_A + (kp * D2_ROW_A + row0 + i) / 4];
+                    a[i] = a4.x; a[i + 1] = a4.y; a[i + 2] = a4.z; a[i + 3] = a4.w;
+                }
             }
             uint b[D2_TN];
             [ForceUnroll] for (int j = 0; j < D2_TN; j += 4)
@@ -356,8 +358,10 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
 
             [ForceUnroll] for (int i = 0; i < D2_TM_MAX; i++)
             {
-                if (i >= TM) break;
-                [ForceUnroll] for (int j = 0; j < D2_TN; j++) acc[i][j] = D.acc(a[i], b[j], acc[i][j]);
+                if (i < TM)
+                {
+                    [ForceUnroll] for (int j = 0; j < D2_TN; j++) acc[i][j] = D.acc(a[i], b[j], acc[i][j]);
+                }
             }
         }
 
@@ -369,23 +373,24 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
 
     [ForceUnroll] for (int i = 0; i < D2_TM_MAX; i++)
     {
-        if (i >= TM) break;
         uint row = m0 + row0 + i;
-        if (row >= pcs.M) continue;
-        // the row's bias is read before any of it is stored, so its 16 loads are in flight together (stores may alias
-        // the bias, so the compiler otherwise waits on each load in turn); columns past N read column N - 1
-        float bv[D2_TN];
-        [ForceUnroll] for (int j = 0; j < D2_TN; j++)
+        if (i < TM && row < pcs.M)
         {
-            uint col = n0 + col0 + 32 * (j / 4) + j % 4;
-            bv[j] = HAS_BIAS == 1 ? bias.load(batch, row, min(col, pcs.N - 1)) : 0.0;
-        }
-        [ForceUnroll] for (int j = 0; j < D2_TN; j++)
-        {
-            uint col = n0 + col0 + 32 * (j / 4) + j % 4;
-            float value = acc[i][j] * pcs.alpha;
-            if (HAS_BIAS == 1) value = value + bv[j] * pcs.beta;
-            if (col < pcs.N) out.store(batch, row, col, Activation<float>.eval(value));
+            // the row's bias is read before any of it is stored, so its 16 loads are in flight together (stores may
+            // alias the bias, so the compiler otherwise waits on each load in turn); columns past N read column N - 1
+            float bv[D2_TN];
+            [ForceUnroll] for (int j = 0; j < D2_TN; j++)
+            {
+                uint col = n0 + col0 + 32 * (j / 4) + j % 4;
+                bv[j] = HAS_BIAS == 1 ? bias.load(batch, row, min(col, pcs.N - 1)) : 0.0;
+            }
+            [ForceUnroll] for (int j = 0; j < D2_TN; j++)
+            {
+                uint col = n0 + col0 + 32 * (j / 4) + j % 4;
+                float value = acc[i][j] * pcs.alpha;
+                if (HAS_BIAS == 1) value = value + bv[j] * pcs.beta;
+                if (col < pcs.N) out.store(batch, row, col, Activation<float>.eval(value));
+            }
         }
     }
 }
