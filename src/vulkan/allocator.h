@@ -6,6 +6,8 @@
 #include "vulkan_context.h"
 #include "memory.h"
 
+constexpr size_t HOST_IMPORT_MIN_BYTES = 4ull << 20;
+
 class VulkanAllocator : public c10::DeviceAllocator {
 public:
     bool initialized() override;
