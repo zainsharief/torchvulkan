@@ -204,7 +204,7 @@ KERNELS = [
         Entry('resample_main', [F64, F32]),
     ]),
     Kernel('int_mm', 'ops/int_mm.slang', [
-        Entry('int_mm_main', [I8]),
+        Entry('int_mm_main', [I8, I8_EMULATED]),
     ]),
     Kernel('resample_u8', 'ops/resample_u8.slang', [
         Entry('resample_u8_main', [U8, U8_EMULATED], dtypes2=[I16, I16_EMULATED]),
