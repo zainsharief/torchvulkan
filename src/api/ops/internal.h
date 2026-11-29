@@ -57,6 +57,9 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> layer_norm_backwar
     const at::Tensor& grad_out, const at::Tensor& input, size_t normalized_dims, const at::Tensor& mean,
     const at::Tensor& rstd, const at::Tensor& weight, const at::Tensor& bias, std::array<bool, 3> output_mask);
 
+// ops/softmax.cpp
+std::optional<at::Tensor> softmax_shader(const at::Tensor& self, int64_t dim, bool half_to_float, bool log);
+
 // ops/reduce.cpp
 at::Tensor sum_vulkan(const at::Tensor& self, c10::optional<at::ScalarType> dtype);
 
