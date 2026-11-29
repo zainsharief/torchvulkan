@@ -155,6 +155,7 @@ bool fits_matmul_indexing(const MatmulOperands& ops, const at::Tensor& out)
 
 const uint32_t MATMUL_TILE_N = 128;
 const uint32_t MATMUL_TILE_K = 16;
+const uint32_t MATMUL_MAX_TILE_M = 128;
 const uint32_t MATMUL_WG = 16;
 
 void strides_of(const at::Tensor& t, uint32_t (&strides)[4])
@@ -217,6 +218,7 @@ TuneDispatch matmul_simd_dispatch(
     strides_of(out, strides_c);
     if (has_bias) strides_of(ops.bias_b, strides_bias);
 
+    TORCH_INTERNAL_ASSERT(tile_m <= MATMUL_MAX_TILE_M, "SIMD matmul tile_m ", tile_m, " is over ", MATMUL_MAX_TILE_M);
     TuneDispatch d;
     d.key = ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype};
     d.subgroupSize = subgroup;
