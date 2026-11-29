@@ -2,6 +2,7 @@
 #include "shader.h"
 
 #include <cstring>
+#include <memory>
 
 VulkanAllocator globalVulkanAllocator;
 REGISTER_ALLOCATOR(c10::DeviceType::PrivateUse1, &globalVulkanAllocator);
@@ -98,6 +99,22 @@ void VulkanAllocator::copy_host_to_device(void* dest, uint64_t dest_offset, cons
     VulkanBuffer* dstBuffer = static_cast<VulkanBuffer*>(dest);
     DeviceContext* device = dstBuffer->owner();
 
+    if (device->support_external_memory_host && count >= HOST_IMPORT_MIN_BYTES) 
+    {
+        auto host = std::make_unique<VulkanBuffer>(device);
+        if (host->importHostPointer(const_cast<void*>(src), count) == VK_SUCCESS) 
+        {
+            try {
+                device->shader_manager->dispatchCopy(host.get(), host->hostOffset(), dstBuffer, dest_offset, count);
+                device->flush();
+            } catch (...) {
+                host.release();
+                throw;
+            }
+            return;
+        }
+    }
+
     VulkanBuffer* stagingBuffer = allocateBuffer(device, count, MemoryUsage::HOST_TO_DEVICE);
     std::memcpy(stagingBuffer->data(), src, count);
     stagingBuffer->flush();
@@ -113,15 +130,25 @@ void VulkanAllocator::copy_device_to_host(void* dest, const void* src, uint64_t 
     VulkanBuffer* srcBuffer = static_cast<VulkanBuffer*>(const_cast<void*>(src));
     DeviceContext* device = srcBuffer->owner();
 
+    if (device->support_external_memory_host && count >= HOST_IMPORT_MIN_BYTES) 
+    {
+        auto host = std::make_unique<VulkanBuffer>(device);
+        if (host->importHostPointer(dest, count) == VK_SUCCESS) 
+        {
+            try {
+                device->shader_manager->dispatchCopy(srcBuffer, src_offset, host.get(), host->hostOffset(), count);
+                device->flush();
+            } catch (...) {
+                host.release();
+                throw;
+            }
+            return;
+        }
+    }
+
     VulkanBuffer* stagingBuffer = allocateBuffer(device, count, MemoryUsage::DEVICE_TO_HOST);
     device->shader_manager->dispatchCopy(srcBuffer, src_offset, stagingBuffer, /* dstOffset = */ 0, count);
-
-    try {
-        device->flush();
-    } catch (...) {
-        device->cache.deleteBuffer(stagingBuffer);
-        throw;
-    }
+    device->flush();
 
     stagingBuffer->invalidate();
     std::memcpy(dest, stagingBuffer->data(), count);
@@ -146,10 +173,11 @@ void VulkanAllocator::copy_device_to_device(void* dest, uint64_t dest_offset, co
 
     // TODO: upgrade this to VK_EXT_external_memory_host if supported by the device
     VulkanBuffer* download = allocateBuffer(srcDevice, count, MemoryUsage::DEVICE_TO_HOST);
+    srcDevice->shader_manager->dispatchCopy(srcBuffer, src_offset, download, /* dstOffset = */ 0, count);
+    srcDevice->flush();
+
     VulkanBuffer* upload = nullptr;
     try {
-        srcDevice->shader_manager->dispatchCopy(srcBuffer, src_offset, download, /* dstOffset = */ 0, count);
-        srcDevice->flush();
         download->invalidate();
 
         upload = allocateBuffer(dstDevice, count, MemoryUsage::HOST_TO_DEVICE);
@@ -159,8 +187,8 @@ void VulkanAllocator::copy_device_to_device(void* dest, uint64_t dest_offset, co
         srcDevice->cache.deleteBuffer(download);
         throw;
     }
-    srcDevice->cache.deleteBuffer(download);
 
+    srcDevice->cache.deleteBuffer(download);
     dstDevice->shader_manager->dispatchCopy(upload, /* srcOffset = */ 0, dstBuffer, dest_offset, count, /* release_after = */ upload);
 }
 
