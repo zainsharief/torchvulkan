@@ -136,6 +136,7 @@ VulkanBuffer* VulkanCache::allocateBuffer(size_t size, MemoryUsage usage)
 
 void VulkanCache::deleteBuffer(VulkanBuffer* buffer)
 {
+    TORCH_INTERNAL_ASSERT(!buffer->imported(), "torchvulkan [ERROR]: an imported host buffer can't be cached");
     std::lock_guard<std::mutex> lock(mutex_);
     BufferPool& pool = poolFor(buffer->usage());
     pool.lru.push_back(buffer);
