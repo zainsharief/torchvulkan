@@ -764,6 +764,8 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
         "_int_mm: expected int8 inputs, got ", self.scalar_type(), " and ", mat2.scalar_type());
     TORCH_CHECK(self.size(1) == mat2.size(0), "_int_mm: self.size(1) (", self.size(1), ") must match mat2.size(0) (", mat2.size(0), ")");
     TORCH_CHECK(out.scalar_type() == at::kInt, "_int_mm: out must be int32, got ", out.scalar_type());
+    TORCH_CHECK(mat2.device() == self.device() && out.device() == self.device(),
+        "_int_mm: expected all tensors on ", self.device(), ", but got mat2 on ", mat2.device(), " and out on ", out.device());
     const int64_t M = self.size(0), K = self.size(1), N = mat2.size(1);
     TORCH_CHECK(M <= UINT32_MAX && N <= UINT32_MAX && K <= UINT32_MAX, "_int_mm: dimensions too large");
     at::native::resize_output(out, {M, N});
@@ -774,32 +776,46 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
     at::Tensor result = out.is_contiguous() ? out : at::empty({M, N}, out.options());
     DeviceContext* device = get_device_context(self);
     materialize_cow(result);
+    const auto& limits = device->properties.limits;
 
-    auto scalar_dispatch = [&]() {
+    // the scalar grid is one workgroup per 64x64 tile, so a large output goes in chunks of the device's limits
+    const int64_t chunk_m = int64_t(limits.maxComputeWorkGroupCount[1]) * 64;
+    const int64_t chunk_n = int64_t(limits.maxComputeWorkGroupCount[0]) * 64;
+    auto scalar_dispatch = [&](int64_t m0, int64_t n0) {
+        int64_t rows = std::min(chunk_m, M - m0), cols = std::min(chunk_n, N - n0);
+        at::Tensor a = self.narrow(0, m0, rows), b = mat2.narrow(1, n0, cols), c = result.narrow(0, m0, rows).narrow(1, n0, cols);
         TuneDispatch d;
         d.key = ShaderKey{torchvulkan::Kernel::INT_MM, at::kChar};
         d.subgroupSize = device->default_subgroup_size;
-        d.pcs.push(get_tensor_address(self))
-             .push(get_tensor_address(mat2))
-             .push(get_tensor_address(result))
-             .push(self.stride(0))
-             .push(self.stride(1))
-             .push(mat2.stride(0))
-             .push(mat2.stride(1))
-             .push(result.stride(0))
-             .push(static_cast<uint32_t>(M))
-             .push(static_cast<uint32_t>(N))
+        d.pcs.push(get_tensor_address(a))
+             .push(get_tensor_address(b))
+             .push(get_tensor_address(c))
+             .push(a.stride(0))
+             .push(a.stride(1))
+             .push(b.stride(0))
+             .push(b.stride(1))
+             .push(c.stride(0))
+             .push(static_cast<uint32_t>(rows))
+             .push(static_cast<uint32_t>(cols))
              .push(static_cast<uint32_t>(K));
-        d.read = {self, mat2};
-        d.write = {result};
-        d.groupX = static_cast<uint32_t>(ceil_div(N, 64));
-        d.groupY = static_cast<uint32_t>(ceil_div(M, 64));
+        d.read = {a, b};
+        d.write = {c};
+        d.groupX = static_cast<uint32_t>(ceil_div(cols, 64));
+        d.groupY = static_cast<uint32_t>(ceil_div(rows, 64));
         return d;
     };
+    auto run_scalar = [&]() -> at::Tensor& {
+        for (int64_t m0 = 0; m0 < M; m0 += chunk_m)
+            for (int64_t n0 = 0; n0 < N; n0 += chunk_n)
+                dispatch_tuned_shader(device, scalar_dispatch(m0, n0));
+        if (!result.is_same(out)) out.copy_(result);
+        return out;
+    };
 
-    // int8 cooperative-matrix shapes with int32 accumulation, as {block (M = N), K}: NVIDIA offers 16x16x32 only
+    // int8 cooperative-matrix shapes with int32 accumulation, as {block (M = N), K}: NVIDIA offers 16x16x32 only.
+    // An emulated int8 runs the scalar kernel only
     std::vector<uint32_t> blocks, block_ks;
-    if (device->support_coopmat) {
+    if (device->support_coopmat && device->dtype_mode[static_cast<size_t>(at::kChar)] == torchvulkan::DtypeMode::NATIVE) {
         for (const CoopMatShape& s : device->coopmat_shapes) {
             if (s.a != at::kChar || s.b != at::kChar || s.c != at::kInt || s.result != at::kInt || s.m != s.n) continue;
             bool listed = false; // drivers list each shape again with saturating accumulation
@@ -810,11 +826,7 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
         }
     }
     auto coop_loadable = [](const at::Tensor& t) { return t.stride(-1) == 1 || t.stride(-2) == 1; };
-    if (blocks.empty() || !coop_loadable(self) || !coop_loadable(mat2) || !fits_32bit_indexing({self, mat2, result})) {
-        dispatch_tuned_shader(device, scalar_dispatch());
-        if (!result.is_same(out)) out.copy_(result);
-        return out;
-    }
+    if (blocks.empty() || !coop_loadable(self) || !coop_loadable(mat2) || !fits_32bit_indexing({self, mat2, result})) return run_scalar();
 
     // the coop kernel takes [batch, rows, cols] strides
     at::Tensor a = self.unsqueeze(0), b = mat2.unsqueeze(0), c = result.unsqueeze(0);
@@ -838,7 +850,7 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
 
     // params: shape (index into blocks), warps_m, warps_n, frags_m, frags_n, bk, shared, subgroup, pad, kernel
     auto make_dispatch = [&](const TuneConfig& config) {
-        if (config[9] == 0) return scalar_dispatch();
+        if (config[9] == 0) return scalar_dispatch(0, 0);
         CoopTiling t{blocks[config[0]], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
         uint32_t block_k = block_ks[config[0]];
         uint32_t tile_m = coop_tile_m(t);
@@ -894,7 +906,6 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
 
     std::vector<uint32_t> shape_indices(blocks.size());
     for (uint32_t i = 0; i < blocks.size(); i++) shape_indices[i] = i;
-    const auto& limits = device->properties.limits;
     uint64_t max_m = uint64_t(1) << log2_ceil(M);
     uint64_t max_n = uint64_t(1) << log2_ceil(N);
     TuneSpace space;
@@ -930,6 +941,10 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
         uint64_t stage_b = b_transposed ? tile_n * (t.bk + pad) : t.bk * (tile_n + pad);
         uint64_t staged = t.shared ? 2 * (stage_a + stage_b) : tile_m * t.bk + t.bk * tile_n;
         uint64_t shared_bytes = staged + sizeof(int32_t) * subgroups * t.block * t.block;
+        // the padded staged rows must stay 16-byte aligned, which an 8-wide int8 tile can miss
+        uint64_t row_a = a_transposed ? tile_m + pad : t.bk + pad;
+        uint64_t row_b = b_transposed ? t.bk + pad : tile_n + pad;
+        if (t.shared && (row_a % 16 != 0 || row_b % 16 != 0)) return false;
 
         if (t.bk % block_k != 0 || shared_bytes > limits.maxComputeSharedMemorySize) return false;
         // a transposed A staged one fragment step deep gives wrong results on the RX 6800 XT (AMD's Windows driver
@@ -945,7 +960,8 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
     uint64_t key = a_transposed | (b_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) |
         (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46);
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, key, space, make_dispatch);
-    dispatch_tuned_shader(device, config.empty() ? scalar_dispatch() : make_dispatch(config));
+    if (config.empty() || config[9] == 0) return run_scalar();
+    dispatch_tuned_shader(device, make_dispatch(config));
     if (!result.is_same(out)) out.copy_(result);
     return out;
 }

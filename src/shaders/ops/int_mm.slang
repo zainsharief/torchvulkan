@@ -37,8 +37,6 @@ void int_mm_main<T : ITorchVulkan>(
     uint3 wg : SV_GroupID,
     uniform IntMMPushConstants pcs)
 {
-    T* A = (T*)pcs.a;
-    T* B = (T*)pcs.b;
     int32_t* C = (int32_t*)pcs.out;
     uint tid = li.y * 16 + li.x;
     uint m0 = wg.y * TM;
@@ -49,8 +47,11 @@ void int_mm_main<T : ITorchVulkan>(
         [unroll] for (uint j = 0; j < 4; j++)
             acc[i][j] = 0;
 
-    for (uint k0 = 0; k0 < pcs.K; k0 += TK)
+    // counting tiles, as k0 += TK wraps to 0 for K within TK of UINT32_MAX
+    uint k_tiles = pcs.K / TK + (pcs.K % TK != 0 ? 1 : 0);
+    for (uint kt = 0; kt < k_tiles; kt++)
     {
+        uint k0 = kt * TK;
         for (uint e = tid; e < TM * TK; e += THREADS)
         {
             uint r, c;  // r: row in the tile (m), c: column (k)
@@ -58,7 +59,7 @@ void int_mm_main<T : ITorchVulkan>(
             uint m = m0 + r, k = k0 + c;
             int v = 0;
             if (m < pcs.M && k < pcs.K)
-                v = castValue<T, int32_t>(A[int64_t(m) * pcs.a_stride_m + int64_t(k) * pcs.a_stride_k]);
+                v = castValue<T, int32_t>(T.load(pcs.a, uint64_t(int64_t(m) * pcs.a_stride_m + int64_t(k) * pcs.a_stride_k)));
             tileA[c * (TM + 1) + r] = v;
         }
         for (uint e = tid; e < TK * TN; e += THREADS)
@@ -68,7 +69,7 @@ void int_mm_main<T : ITorchVulkan>(
             uint k = k0 + r, n = n0 + c;
             int v = 0;
             if (k < pcs.K && n < pcs.N)
-                v = castValue<T, int32_t>(B[int64_t(k) * pcs.b_stride_k + int64_t(n) * pcs.b_stride_n]);
+                v = castValue<T, int32_t>(T.load(pcs.b, uint64_t(int64_t(k) * pcs.b_stride_k + int64_t(n) * pcs.b_stride_n)));
             tileB[r * (TN + 1) + c] = v;
         }
         GroupMemoryBarrierWithGroupSync();
