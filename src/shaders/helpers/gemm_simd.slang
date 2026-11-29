@@ -128,8 +128,10 @@ public void matmulTile<
     vector<T, VEC> accum[THREAD_SIZE_M_MAX][THREAD_SIZE_N / VEC];
     [ForceUnroll] for (int i = 0; i < THREAD_SIZE_M_MAX; ++i)
     {
-        if (i >= THREAD_SIZE_M) break;
-        [unroll] for (int j = 0; j < THREAD_SIZE_N / VEC; ++j) accum[i][j] = vector<T, VEC>(T(0));
+        if (i < THREAD_SIZE_M)
+        {
+            [unroll] for (int j = 0; j < THREAD_SIZE_N / VEC; ++j) accum[i][j] = vector<T, VEC>(T(0));
+        }
     }
 
     uint thread_idx = li.y * WG_x + li.x;
@@ -230,12 +232,14 @@ public void matmulTile<
 
             [ForceUnroll] for (int i = 0; i < THREAD_SIZE_M_MAX; ++i)
             {
-                if (i >= THREAD_SIZE_M) break;
-                T a_val = smemA[(thread_row_start + i) * (TILE_K + 1) + k];
-
-                [unroll] for (int j = 0; j < THREAD_SIZE_N / VEC; ++j)
+                if (i < THREAD_SIZE_M)
                 {
-                    accum[i][j] += b_frag[j] * a_val;
+                    T a_val = smemA[(thread_row_start + i) * (TILE_K + 1) + k];
+
+                    [unroll] for (int j = 0; j < THREAD_SIZE_N / VEC; ++j)
+                    {
+                        accum[i][j] += b_frag[j] * a_val;
+                    }
                 }
             }
         }
@@ -249,33 +253,35 @@ public void matmulTile<
     // write the results back to global memory
     [ForceUnroll] for (int i = 0; i < THREAD_SIZE_M_MAX; ++i)
     {
-        if (i >= THREAD_SIZE_M) break;
-        uint g_row = global_row_start + i;
-
-        [unroll] for (int j_vec = 0; j_vec < VECTORS_PER_THREAD_ROW_M; ++j_vec)
+        if (i < THREAD_SIZE_M)
         {
-            uint g_col_base = global_col_start + (j_vec * VEC);
-            vector<T, VEC> result_vec = accum[i][j_vec];
+            uint g_row = global_row_start + i;
 
-            if (IS_ALIGNED == 1)
+            [unroll] for (int j_vec = 0; j_vec < VECTORS_PER_THREAD_ROW_M; ++j_vec)
             {
-                if (g_row < M && g_col_base < N)
+                uint g_col_base = global_col_start + (j_vec * VEC);
+                vector<T, VEC> result_vec = accum[i][j_vec];
+
+                if (IS_ALIGNED == 1)
+                {
+                    if (g_row < M && g_col_base < N)
+                    {
+                        [unroll] for (int v = 0; v < VEC; ++v)
+                        {
+                            uint g_col = g_col_base + v;
+                            out.store(batch, g_row, g_col, epilogue.apply(batch, g_row, g_col, result_vec[v]));
+                        }
+                    }
+                }
+                else
                 {
                     [unroll] for (int v = 0; v < VEC; ++v)
                     {
                         uint g_col = g_col_base + v;
-                        out.store(batch, g_row, g_col, epilogue.apply(batch, g_row, g_col, result_vec[v]));
-                    }
-                }
-            }
-            else
-            {
-                [unroll] for (int v = 0; v < VEC; ++v)
-                {
-                    uint g_col = g_col_base + v;
-                    if (g_row < M && g_col < N)
-                    {
-                        out.store(batch, g_row, g_col, epilogue.apply(batch, g_row, g_col, result_vec[v]));
+                        if (g_row < M && g_col < N)
+                        {
+                            out.store(batch, g_row, g_col, epilogue.apply(batch, g_row, g_col, result_vec[v]));
+                        }
                     }
                 }
             }

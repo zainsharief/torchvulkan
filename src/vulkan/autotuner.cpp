@@ -29,8 +29,7 @@ constexpr double FULL_TIMING_TARGET_NS = 250e6;
 
 // only configs probing within this factor of the best full timing are timed in full
 constexpr double FULL_TIMING_FACTOR = 4.0;
-// a kernel still over HOPELESS_FACTOR after this many configs is abandoned; also the compile batch size. Looser than
-// FULL_TIMING_FACTOR: an emulated coop kernel's configs can differ 10x, so its first samples can all be poor
+// a kernel still over HOPELESS_FACTOR after this many configs is abandoned; also the compile batch size
 constexpr size_t HOPELESS_AFTER = 4;
 constexpr double HOPELESS_FACTOR = 8.0;
 // a kernel whose first config probes this far over the best is skipped
