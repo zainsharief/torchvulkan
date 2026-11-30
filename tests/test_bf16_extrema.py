@@ -75,6 +75,10 @@ def test_bf16_extrema_empty_dimension_errors(op):
 @pytest.mark.parametrize("op", [torch.amax, torch.amin, torch.sum])
 def test_existing_subgroup_dtypes(dtype, op):
     x = torch.randn(67, 4097, generator=torch.Generator().manual_seed(31)).to(dtype)
+    if op is torch.sum:
+        # Exact binary fractions isolate dtype routing from cancellation and
+        # platform-dependent reduction order in the unchanged float32 sum.
+        x = torch.randint(-16, 17, x.shape, generator=torch.Generator().manual_seed(31)).to(dtype) / 16
     got = op(x.to("vulkan"), -1).cpu()
     want = op(x, -1)
     tol = 2e-3 if dtype == torch.float16 else 2e-5
