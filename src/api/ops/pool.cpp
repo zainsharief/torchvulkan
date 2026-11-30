@@ -48,6 +48,7 @@ void dispatch_pool_shader(
     uint64_t count)
 {
     if (count == 0) return;
+    TORCH_CHECK(fits_32bit_indexing({input, output, indices, samples}), "torchvulkan [ERROR]: these tensors are too large for one pooling dispatch.");
     DeviceContext* device = get_device_context(output);
     at::ScalarType dtype = output.scalar_type();
     uint32_t workgroupSizeX = get_dtype_workgroup_size(dtype, 1, device);
@@ -65,15 +66,24 @@ void dispatch_pool_shader(
     params[19] = static_cast<uint32_t>(g.divisor_override);
     params[20] = static_cast<uint32_t>(g.sample_dims);
 
+    bool reads_indices = mode == PoolMode::MAX_BACKWARD || mode == PoolMode::ADAPTIVE_MAX_BACKWARD;
+    bool backward = reads_indices || mode == PoolMode::AVG_BACKWARD || mode == PoolMode::ADAPTIVE_AVG_BACKWARD;
+    const std::array<int64_t, 3>& grid = backward ? g.in : g.out;
+    IntDivider sizes;
+    sizes.set(0, static_cast<uint32_t>(grid[2]));
+    sizes.set(1, static_cast<uint32_t>(grid[1]));
+    sizes.set(2, static_cast<uint32_t>(grid[0]));
+    sizes.set(3, static_cast<uint32_t>(count / (grid[0] * grid[1] * grid[2])));
+
     MetadataBuilder metadataBuilder{};
     metadataBuilder.push_array(params, 21);
+    metadataBuilder.push(sizes, 4);
     Metadata metadata = metadataBuilder.build();
 
     SpecializationBuilder spd{};
     spd.push(static_cast<uint32_t>(mode))
        .push(workgroupSizeX);
 
-    bool reads_indices = mode == PoolMode::MAX_BACKWARD || mode == PoolMode::ADAPTIVE_MAX_BACKWARD;
     PushConstantBuilder pcs{};
     materialize_cow(output);
     if (!reads_indices) materialize_cow(indices);

@@ -9,6 +9,8 @@ import core.indexing;
 public struct Metadata
 {
     public uint64_t params;
+    // the grid the threads cover (outputs forward, inputs backward): w, h, d, then planes
+    public uint64_t sizes;
 }
 
 public struct PoolPushConstants
@@ -89,17 +91,9 @@ void maxWindow<T : ITorchVulkan>(uint64_t input, int64_t base, int lo[3], int hi
     }
 }
 
-void poolForward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry g)
+void poolForward<T : ITorchVulkan>(uint idx, uint plane, int o[3], PoolPushConstants pcs, Geometry g)
 {
-    int64_t outputs = int64_t(g.out[0]) * g.out[1] * g.out[2];
-    int64_t plane = int64_t(idx) / outputs;
-    int64_t rest = int64_t(idx) % outputs;
-    int o[3];
-    o[0] = int(rest / (int64_t(g.out[1]) * g.out[2]));
-    o[1] = int((rest / g.out[2]) % g.out[1]);
-    o[2] = int(rest % g.out[2]);
-
-    int64_t base = plane * int64_t(g.in[0]) * g.in[1] * g.in[2];
+    int64_t base = int64_t(plane) * g.in[0] * g.in[1] * g.in[2];
 
     int lo[3];
     int hi[3];
@@ -126,7 +120,7 @@ void poolForward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry
             else
             {
                 int k = (g.sample_dims == 2) ? (a == 2 ? 0 : 1) : a;
-                lo[a] = fractionalStart<T>(o[a], T.load(pcs.samples, plane * g.sample_dims + k), g.in[a], g.out[a], g.kernel[a]);
+                lo[a] = fractionalStart<T>(o[a], T.load(pcs.samples, int64_t(plane) * g.sample_dims + k), g.in[a], g.out[a], g.kernel[a]);
             }
             hi[a] = lo[a] + g.kernel[a];
             step[a] = 1;
@@ -186,17 +180,9 @@ void poolForward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry
 }
 
 // summed in output order, as the CPU's loop
-void poolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry g)
+void poolBackward<T : ITorchVulkan>(uint idx, uint plane, int i[3], PoolPushConstants pcs, Geometry g)
 {
-    int64_t inputs = int64_t(g.in[0]) * g.in[1] * g.in[2];
-    int64_t plane = int64_t(idx) / inputs;
-    int64_t rest = int64_t(idx) % inputs;
-    int i[3];
-    i[0] = int(rest / (int64_t(g.in[1]) * g.in[2]));
-    i[1] = int((rest / g.in[2]) % g.in[1]);
-    i[2] = int(rest % g.in[2]);
-
-    int64_t base = plane * int64_t(g.out[0]) * g.out[1] * g.out[2];
+    int64_t base = int64_t(plane) * g.out[0] * g.out[1] * g.out[2];
 
     int lo[3];
     int hi[3];
@@ -270,17 +256,10 @@ void poolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometr
 }
 
 // gathered from the windows that can hold the input, in output order as the CPU's scatter loop
-void maxPoolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry g)
+void maxPoolBackward<T : ITorchVulkan>(uint idx, uint plane, int i[3], PoolPushConstants pcs, Geometry g)
 {
-    int64_t inputs = int64_t(g.in[0]) * g.in[1] * g.in[2];
-    int64_t plane = int64_t(idx) / inputs;
-    int64_t position = int64_t(idx) % inputs;
-    int i[3];
-    i[0] = int(position / (int64_t(g.in[1]) * g.in[2]));
-    i[1] = int((position / g.in[2]) % g.in[1]);
-    i[2] = int(position % g.in[2]);
-
-    int64_t base = plane * int64_t(g.out[0]) * g.out[1] * g.out[2];
+    int64_t position = int64_t(i[0]) * g.in[1] * g.in[2] + int64_t(i[1]) * g.in[2] + i[2];
+    int64_t base = int64_t(plane) * g.out[0] * g.out[1] * g.out[2];
 
     int lo[3];
     int hi[3];
@@ -316,12 +295,18 @@ void maxPoolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geom
 
 void poolKernel<T : ITorchVulkan>(uint3 gi, PoolPushConstants pcs)
 {
-    uint64_t idx = uint64_t(flat_thread(gi, WG_x));
+    uint idx = flat_thread(gi, WG_x);
     if (idx >= pcs.count) return;
     Geometry g = loadGeometry(pcs.metadata);
-    if (MODE == 5 || MODE == 6) poolBackward<T>(idx, pcs, g);
-    else if (MODE == 7 || MODE == 8) maxPoolBackward<T>(idx, pcs, g);
-    else poolForward<T>(idx, pcs, g);
+
+    var walker = IndexWalker((*(Metadata*)pcs.metadata).sizes, 4, idx);
+    int at[3];
+    for (uint i = 0; i < 3; i++) at[2 - i] = int(walker.next(i));
+    uint plane = walker.next(3);
+
+    if (MODE == 5 || MODE == 6) poolBackward<T>(idx, plane, at, pcs, g);
+    else if (MODE == 7 || MODE == 8) maxPoolBackward<T>(idx, plane, at, pcs, g);
+    else poolForward<T>(idx, plane, at, pcs, g);
 }
 
 [shader("compute")]
