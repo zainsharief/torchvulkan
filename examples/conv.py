@@ -44,6 +44,55 @@ class ResNet(nn.Module):
         return self.head(F.adaptive_avg_pool2d(x, 1).flatten(1))
 
 
+class Bottleneck(nn.Module):
+    def __init__(self, in_channels: int, channels: int, stride: int):
+        super().__init__()
+        self.conv1 = nn.Conv2d(in_channels, channels, 1, bias=False)
+        self.bn1 = nn.BatchNorm2d(channels)
+        self.conv2 = nn.Conv2d(channels, channels, 3, stride=stride, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(channels)
+        self.conv3 = nn.Conv2d(channels, 4 * channels, 1, bias=False)
+        self.bn3 = nn.BatchNorm2d(4 * channels)
+        self.shortcut = nn.Identity()
+        if stride != 1 or in_channels != 4 * channels:
+            self.shortcut = nn.Sequential(nn.Conv2d(in_channels, 4 * channels, 1, stride=stride, bias=False), nn.BatchNorm2d(4 * channels))
+
+    def forward(self, x):
+        out = F.relu(self.bn1(self.conv1(x)))
+        out = F.relu(self.bn2(self.conv2(out)))
+        out = self.bn3(self.conv3(out))
+        return F.relu(out + self.shortcut(x))
+
+
+class ImageNetResNet(nn.Module):
+    """The standard ImageNet ResNet (18, 34, 50 or 101 layers) for 224x224 images: a 7x7 stride-2 stem and
+    max pool, then four stages at 64, 128, 256 and 512 channels (times 4 for the bottleneck depths).
+
+    ``depth`` picks the layout; ``benchmark/benchmark.py resnet`` sweeps it to scale the model up.
+    """
+
+    LAYOUTS = {18: (BasicBlock, (2, 2, 2, 2)), 34: (BasicBlock, (3, 4, 6, 3)), 50: (Bottleneck, (3, 4, 6, 3)), 101: (Bottleneck, (3, 4, 23, 3))}
+
+    def __init__(self, depth: int = 50, classes: int = 1000):
+        super().__init__()
+        block, counts = self.LAYOUTS[depth]
+        expansion = 4 if block is Bottleneck else 1
+        self.stem = nn.Sequential(
+            nn.Conv2d(3, 64, 7, stride=2, padding=3, bias=False), nn.BatchNorm2d(64), nn.ReLU(), nn.MaxPool2d(3, stride=2, padding=1)
+        )
+        layers, in_channels = [], 64
+        for stage, (channels, count) in enumerate(zip((64, 128, 256, 512), counts)):
+            for i in range(count):
+                layers.append(block(in_channels, channels, 2 if stage > 0 and i == 0 else 1))
+                in_channels = channels * expansion
+        self.layers = nn.Sequential(*layers)
+        self.head = nn.Linear(in_channels, classes)
+
+    def forward(self, x):
+        x = self.layers(self.stem(x))
+        return self.head(F.adaptive_avg_pool2d(x, 1).flatten(1))
+
+
 def main():
     from torch.utils.data import DataLoader
     from torchvision import datasets, transforms
