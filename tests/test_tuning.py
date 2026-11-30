@@ -32,7 +32,7 @@ SCRIPT = textwrap.dedent("""
 def run(mode, cache_dir):
     env = dict(os.environ, TORCHVULKAN_CACHE_DIR=str(cache_dir), TORCHVULKAN_TUNE_LOG="1")
     env.pop("TORCHVULKAN_RETUNE", None)
-    p = subprocess.run([sys.executable, "-c", SCRIPT, mode], env=env, capture_output=True, text=True, timeout=600)
+    p = subprocess.run([sys.executable, "-c", SCRIPT, mode], env=env, cwd=cache_dir, capture_output=True, text=True, timeout=600)
     assert p.returncode == 0, p.stderr[-2000:]
     return p.stdout, p.stderr
 
