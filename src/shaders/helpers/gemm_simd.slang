@@ -107,7 +107,7 @@ public void matmulTile<
     uint3 li,
     uint3 wg,
     uint batch,
-    __ref T smemA[TILE_M * (TILE_K + 1)],
+    __ref vector<T, 4> smemA[TILE_K * (TILE_M / 4 + 1)],
     __ref vector<T, VEC> smemB[TILE_K * (TILE_N / VEC)],
     A a,
     B b,
@@ -122,6 +122,8 @@ public void matmulTile<
     const int VECTORS_PER_TILE_ROW_N = TILE_N / VEC;
     const int VECTORS_PER_TILE_ROW_K = TILE_K / VEC;
     const int VECTORS_PER_THREAD_ROW_M = THREAD_SIZE_N / VEC;
+    // A's tile is stored k-major in groups of 4 rows, so a thread reads its rows 4 at a time
+    const uint A_ROW = TILE_M / 4 + 1;
 
     // 2D: Slang can't emit an array size that multiplies the TILE_M spec constant by VEC
     // sized by the largest TILE_M, with constant loop bounds: LLPC keeps an array sized by a spec constant in scratch
@@ -164,7 +166,7 @@ public void matmulTile<
                     [unroll] for (int v = 0; v < VEC; ++v) loaded_vec[v] = a.load(batch, global_row, global_col + v);
                 }
 
-                [unroll] for (int v = 0; v < VEC; ++v) smemA[row_A * (TILE_K + 1) + col_A + v] = loaded_vec[v];
+                [unroll] for (int v = 0; v < VEC; ++v) smemA[(col_A + v) * A_ROW + row_A / 4][row_A % 4] = loaded_vec[v];
             }
             else
             {
@@ -173,11 +175,11 @@ public void matmulTile<
                 {
                     if (global_row < M && (global_col + v) < K)
                     {
-                        smemA[row_A * (TILE_K + 1) + col_A + v] = a.load(batch, global_row, global_col + v);
+                        smemA[(col_A + v) * A_ROW + row_A / 4][row_A % 4] = a.load(batch, global_row, global_col + v);
                     }
                     else
                     {
-                        smemA[row_A * (TILE_K + 1) + col_A + v] = T(0);
+                        smemA[(col_A + v) * A_ROW + row_A / 4][row_A % 4] = T(0);
                     }
                 }
             }
@@ -230,11 +232,17 @@ public void matmulTile<
                 b_frag[j] = smemB[k * VECTORS_PER_TILE_ROW_N + base_vec_col];
             }
 
+            vector<T, 4> a_frag[THREAD_SIZE_M_MAX / 4];
+            [ForceUnroll] for (int q = 0; q < THREAD_SIZE_M_MAX / 4; ++q)
+            {
+                if (q < THREAD_SIZE_M / 4) a_frag[q] = smemA[k * A_ROW + thread_row_start / 4 + q];
+            }
+
             [ForceUnroll] for (int i = 0; i < THREAD_SIZE_M_MAX; ++i)
             {
                 if (i < THREAD_SIZE_M)
                 {
-                    T a_val = smemA[(thread_row_start + i) * (TILE_K + 1) + k];
+                    T a_val = a_frag[i / 4][i % 4];
 
                     [unroll] for (int j = 0; j < THREAD_SIZE_N / VEC; ++j)
                     {

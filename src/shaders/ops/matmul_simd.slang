@@ -30,7 +30,7 @@ void matmul_simd_main<T : ITorchVulkan, let VEC : int>(
     typealias Acc = T.Accum;
     typealias Epilogue = LinearEpilogue<Acc, Activation<Acc>, AccumMatrix<T>>;
 
-    static groupshared Acc smemA[TILE_M * (TILE_K + 1)];
+    static groupshared vector<Acc, 4> smemA[TILE_K * (TILE_M / 4 + 1)];
     static groupshared vector<Acc, VEC> smemB[TILE_K * (TILE_N / VEC)];
 
     AccumMatrix<T> a = AccumMatrix<T>(pcs.tensor_a, pcs.strides_A);

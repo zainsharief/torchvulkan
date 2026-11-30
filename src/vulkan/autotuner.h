@@ -8,9 +8,13 @@
 
 struct DeviceContext;
 
+// a dispatch tuned slower than this is split, so no submission runs long enough to trip a GPU watchdog
+constexpr double MAX_DISPATCH_NS = 250e6;
+
 struct TuneConfig
 {
     std::vector<uint32_t> values;
+    double ns = 0; // one dispatch at the tuned size; 0 when unknown (an entry cached before it was recorded)
     uint32_t operator[](size_t i) const { return values[i]; }
     bool empty() const { return values.empty(); }
 };
@@ -39,6 +43,7 @@ struct TuneDispatch
     std::vector<at::Tensor> read;
     std::vector<at::Tensor> write;
     uint32_t groupX = 1, groupY = 1, groupZ = 1;
+    uint32_t baseX = 0; // first workgroup along x, for a slice of a larger grid
     double extra_ns = 0; // work the config adds outside this dispatch, added to its time
 };
 
@@ -69,6 +74,7 @@ private:
     void load();
     void save(uint64_t hash, uint64_t tuned_id, const TuneConfig& config);
 
+    double first_look(const TuneDispatch& d);
     TuneConfig fastest(const TuneSpace& space, const std::function<TuneDispatch(const TuneConfig&)>& build);
     void compile(const std::vector<TuneConfig>& configs, const std::function<TuneDispatch(const TuneConfig&)>& build);
 };
