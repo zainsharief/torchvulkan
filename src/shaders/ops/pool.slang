@@ -269,12 +269,58 @@ void poolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometr
     T.store(pcs.output, idx, acc);
 }
 
+// gathered from the windows that can hold the input, in output order as the CPU's scatter loop
+void maxPoolBackward<T : ITorchVulkan>(uint64_t idx, PoolPushConstants pcs, Geometry g)
+{
+    int64_t inputs = int64_t(g.in[0]) * g.in[1] * g.in[2];
+    int64_t plane = int64_t(idx) / inputs;
+    int64_t position = int64_t(idx) % inputs;
+    int i[3];
+    i[0] = int(position / (int64_t(g.in[1]) * g.in[2]));
+    i[1] = int((position / g.in[2]) % g.in[1]);
+    i[2] = int(position % g.in[2]);
+
+    int64_t base = plane * int64_t(g.out[0]) * g.out[1] * g.out[2];
+
+    int lo[3];
+    int hi[3];
+    [ForceUnroll] for (int a = 0; a < 3; a++)
+    {
+        if (MODE == 7)
+        {
+            int first = i[a] + g.pad[a] - (g.kernel[a] - 1) * g.dilation[a];
+            lo[a] = first <= 0 ? 0 : (first + g.stride[a] - 1) / g.stride[a];
+            hi[a] = min(g.out[a], (i[a] + g.pad[a]) / g.stride[a] + 1);
+        }
+        else
+        {
+            lo[a] = max(0, int((int64_t(i[a]) * g.out[a]) / g.in[a]) - 1);
+            hi[a] = min(g.out[a], int((int64_t(i[a] + 1) * g.out[a] + g.in[a] - 1) / g.in[a]) + 1);
+        }
+    }
+
+    T acc = T.ext_zero();
+    for (int d = lo[0]; d < hi[0]; d++)
+    {
+        for (int h = lo[1]; h < hi[1]; h++)
+        {
+            for (int w = lo[2]; w < hi[2]; w++)
+            {
+                int64_t o = base + int64_t(d) * g.out[1] * g.out[2] + int64_t(h) * g.out[2] + w;
+                if (((int64_t*)pcs.indices)[o] == position) acc = T.ext_add(acc, T.load(pcs.input, uint64_t(o)));
+            }
+        }
+    }
+    T.store(pcs.output, idx, acc);
+}
+
 void poolKernel<T : ITorchVulkan>(uint3 gi, PoolPushConstants pcs)
 {
     uint64_t idx = uint64_t(flat_thread(gi, WG_x));
     if (idx >= pcs.count) return;
     Geometry g = loadGeometry(pcs.metadata);
     if (MODE == 5 || MODE == 6) poolBackward<T>(idx, pcs, g);
+    else if (MODE == 7 || MODE == 8) maxPoolBackward<T>(idx, pcs, g);
     else poolForward<T>(idx, pcs, g);
 }
 
