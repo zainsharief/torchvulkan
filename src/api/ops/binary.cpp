@@ -39,7 +39,8 @@ enum class BinaryOp {
     LOGADDEXP2 = 18,
     FLOOR_DIVIDE = 19,
     GELU_BACKWARD = 20,
-    GELU_TANH_BACKWARD = 21
+    GELU_TANH_BACKWARD = 21,
+    CLAMP = 22
 };
 
 // at::native::alpha_check
@@ -519,6 +520,18 @@ at::Tensor clamp_scalar_vulkan(const at::Tensor& self, const c10::optional<at::S
     at::ScalarType dtype = self.scalar_type();
     if (min.has_value()) dtype = at::promote_types(dtype, at::result_type(self, *min));
     if (max.has_value()) dtype = at::promote_types(dtype, at::result_type(self, *max));
+    // Both scalar bounds fit in the existing binary push constants: alpha is
+    // the lower bound and scalar_value the upper bound. One dispatch also lets
+    // out=/in-place callers keep their output target through the whole clamp.
+    if (min.has_value() && max.has_value() && dtype != at::kBool && !at::isComplexType(dtype) &&
+        (!is_low_prec(dtype) || (fits_dtype(*min, dtype) && fits_dtype(*max, dtype)))) {
+        auto lower = clamp_bound(dtype, *min, /*lower=*/true);
+        auto upper = clamp_bound(dtype, *max, /*lower=*/false);
+        if (lower.has_value() && upper.has_value()) {
+            auto out = dispatch_binary_shader(self, at::Tensor(), *upper, *lower, BinaryOp::CLAMP, dtype);
+            if (out.has_value()) return *out;
+        }
+    }
     at::Tensor result = self.to(dtype);
     if (min.has_value()) result = clamp_min_scalar_vulkan(result, *min);
     if (max.has_value()) result = clamp_max_scalar_vulkan(result, *max);
