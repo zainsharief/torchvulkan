@@ -287,4 +287,10 @@ KERNELS = [
     Kernel('distribution', 'ops/distribution.slang', [
         Entry('distribution_main', ALL_FLOATS),
     ]),
+    Kernel('mul_promote', 'ops/mul_mixed.slang', [
+        Entry('mul_promote_main', [I32, F16, BF16] + EMULATED_FLOATS, ('vec',)),
+    ]),
+    Kernel('mul_store', 'ops/mul_mixed.slang', [
+        Entry('mul_store_main', [F16, BF16] + EMULATED_FLOATS, ('vec',)),
+    ]),
 ]

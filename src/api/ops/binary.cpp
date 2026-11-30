@@ -57,6 +57,51 @@ bool is_cpu_scalar(const at::Tensor& t)
     return t.unsafeGetTensorImpl()->is_wrapped_number() || (t.dim() == 0 && t.device().is_cpu());
 }
 
+// FP32 multiplication can convert at the loads/stores instead of allocating
+// full-size promoted inputs or an FP32 temporary for a low-precision out=.
+std::optional<at::Tensor> dispatch_mixed_multiply(const at::Tensor& self, const at::Tensor& other, at::Tensor* requested = nullptr)
+{
+    if (!self.is_privateuseone() || self.device() != other.device()) return std::nullopt;
+    at::Tensor a = self, b = other;
+    bool store = requested && is_low_prec(requested->scalar_type());
+    at::ScalarType variant;
+    if (store) {
+        if (a.scalar_type() != at::kFloat || b.scalar_type() != at::kFloat || requested->device() != a.device()) return std::nullopt;
+        variant = requested->scalar_type();
+    } else {
+        if (a.scalar_type() == at::kFloat) std::swap(a, b);
+        variant = a.scalar_type();
+        if (b.scalar_type() != at::kFloat || (variant != at::kInt && variant != at::kHalf && variant != at::kBFloat16)) return std::nullopt;
+    }
+    DeviceContext* device = get_device_context(a);
+    auto kernel = store ? torchvulkan::Kernel::MUL_STORE : torchvulkan::Kernel::MUL_PROMOTE;
+    if (!can_dispatch(device, kernel, variant)) return std::nullopt;
+    auto shape = at::infer_size(a.sizes(), b.sizes());
+    at::Tensor out = requested ? *requested : OutputTarget::take(at::kFloat, shape, {a, b});
+    if (!out.defined()) out = at::empty({0}, a.options().dtype(at::kFloat));
+    resize_output_like(out, shape, {a, b});
+    at::TensorIterator iter = at::TensorIteratorConfig().set_check_mem_overlap(true)
+        .check_all_same_dtype(false).add_output(out).add_const_input(a).add_const_input(b).build();
+    if (iter.ndim() > MAX_DIMS || !fits_32bit_indexing(iter)) return std::nullopt;
+    uint64_t numel = iter.numel();
+    if (numel == 0) return out;
+    materialize_cow(out);
+    uint32_t vec = get_dtype_vec_size(variant);
+    uint32_t wg = get_dtype_workgroup_size(at::kFloat, vec, device);
+    uint32_t contiguous = iter.is_contiguous();
+    auto builder = get_iter_metadata(iter, {1, 2, 0});
+    Metadata metadata = builder.build();
+    SpecializationBuilder spd{};
+    spd.push(static_cast<uint32_t>(iter.ndim())).push(wg).push(contiguous);
+    PushConstantBuilder pcs{};
+    pcs.push(get_tensor_address(a)).push(get_tensor_address(b)).push(get_output_address(out))
+       .push_metadata(contiguous ? nullptr : &metadata).push(numel);
+    uint64_t threads = contiguous ? (numel + vec - 1) / vec : numel;
+    device->shader_manager->dispatchShader(ShaderKey{kernel, variant}, device->default_subgroup_size,
+        spd.build(), pcs.build(), {a, b}, {out}, get_group_count(threads, wg), 1, 1);
+    return out;
+}
+
 std::optional<at::Tensor> dispatch_binary_shader(
     const at::Tensor& self,
     const at::Tensor& other,
@@ -67,6 +112,10 @@ std::optional<at::Tensor> dispatch_binary_shader(
 {
     DeviceContext* device = get_device_context(self);
     if (!can_dispatch(device, torchvulkan::Kernel::BINARY, promoted_type)) return std::nullopt;
+    if (operation == BinaryOp::MUL && promoted_type == at::kFloat && other.defined()) {
+        auto mixed = dispatch_mixed_multiply(self, other);
+        if (mixed.has_value()) return mixed;
+    }
 
     bool use_scalar = !other.defined();
     at::Tensor a = self.to(promoted_type);
@@ -574,6 +623,10 @@ at::Tensor& subtract_out_vulkan(const at::Tensor& self, const at::Tensor& other,
 
 at::Tensor& multiply_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
     check_inplace_broadcast(out, self, other);
+    if (is_low_prec(out.scalar_type())) {
+        auto mixed = dispatch_mixed_multiply(self, other, &out);
+        if (mixed.has_value()) return out;
+    }
     return fill_out(out, [&] { return torchvulkan::multiply_vulkan(self, other); });
 }
 
