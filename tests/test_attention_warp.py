@@ -95,3 +95,27 @@ def test_fully_masked_row_gives_zeros_like_cpu():
     got = F.scaled_dot_product_attention(q.to(DEVICE), k.to(DEVICE), v.to(DEVICE), attn_mask=mask.to(DEVICE))
     want = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
     torch.testing.assert_close(got.cpu(), want, rtol=1e-4, atol=1e-4, equal_nan=True)
+
+
+@pytest.mark.parametrize('length', [15, 16, 17, 63, 64, 65, 129])
+@pytest.mark.parametrize('layout', ['token_major', 'unaligned', 'padded'])
+@pytest.mark.parametrize('causal', [False, True])
+def test_token_major_tail_and_alignment(length, layout, causal):
+    g = torch.Generator().manual_seed(length)
+    cpu = [torch.randn(1, length, 2, 128, generator=g).half() for _ in range(3)]
+    gpu = []
+    for x in cpu:
+        if layout == 'unaligned':
+            buffer = torch.empty(x.numel() + 1, dtype=x.dtype, device=DEVICE)
+            y = buffer[1:].view(x.shape)
+            y.copy_(x)
+        elif layout == 'padded':
+            buffer = torch.empty(1, length, 2, 129, dtype=x.dtype, device=DEVICE)
+            y = buffer[..., :128]
+            y.copy_(x)
+        else:
+            y = x.to(DEVICE)
+        gpu.append(y.transpose(1, 2))
+    got = F.scaled_dot_product_attention(*gpu, is_causal=causal)
+    want = reference(*(x.transpose(1, 2) for x in cpu), is_causal=causal)
+    torch.testing.assert_close(got.cpu().double(), want, rtol=2e-3, atol=2e-3)
