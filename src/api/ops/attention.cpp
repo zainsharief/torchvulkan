@@ -229,6 +229,9 @@ AttentionTiling attention_tiling(const TuneConfig& config)
     if (config.values.size() > 7) t.lanes = config[7];
     if (config.values.size() > 8) t.vg = config[8];
     t.warp = config[0] == 2;
+    // A warp owns one block of query rows. Derive the row count so changing
+    // workgroup/subgroup size remains a valid coordinate-descent neighbour.
+    if (t.warp && t.br == 0) t.br = (t.wg / t.subgroup) * t.block;
     return t;
 }
 
@@ -377,7 +380,9 @@ uint64_t forward_tune_key(const Attention& a, const std::vector<uint32_t>& kerne
 {
     uint64_t key = attention_tune_key(a);
     if (kernels.size() == 1) key |= (uint64_t(kernels[0]) + 1) << 46;
-    if (std::find(kernels.begin(), kernels.end(), 2u) != kernels.end()) key |= uint64_t(1) << 48;
+    // Tag the derived-row search space so independent-row choices are retuned.
+    if (std::find(kernels.begin(), kernels.end(), 2u) != kernels.end())
+        key |= (uint64_t(1) << 48) | (uint64_t(1) << 51);
     return key;
 }
 
@@ -629,7 +634,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     space.params = {
         {"kernel", kernels},
         {"wg", {64, 128, 256}},
-        {"br", {8, 16, 32, 64, 128}},
+        {"br", {0, 8, 16, 32, 64, 128}},
         {"bc", {16, 32, 64, 128}},
         {"block", blocks},
         {"subgroup", subgroup_size_options(device)},
@@ -640,8 +645,10 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     space.kernel_param = 0;
     space.valid = [&](const TuneConfig& config) {
         AttentionTiling t = attention_tiling(config);
+        if ((config[2] == 0) != t.warp) return false;
         if (t.warp) {
             if (t.lanes != 2 || t.vg != 1 || t.bc > 64) return false;
+            if (t.br > 128) return false;
             // each subgroup owns `block` query rows; the softmax gives each row subgroup / block lanes
             if (t.wg > max_threads || t.wg % t.subgroup != 0 || t.subgroup % t.block != 0) return false;
             uint64_t subgroups = t.wg / t.subgroup;
