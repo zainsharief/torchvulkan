@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #define VOLK_IMPLEMENTATION
 #include "vulkan_context.h"
 #include "generator.h"
@@ -56,6 +65,8 @@ static bool isEnvSet(const char* name)
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
+static bool llpcSetTooLate = false;
+
 static VkResult loadVulkan()
 {
 #ifdef __APPLE__
@@ -74,6 +85,20 @@ static VkResult loadVulkan()
             }
             const char* error = dlerror();
             TORCH_WARN("torchvulkan: failed to load the bundled MoltenVK (", error ? error : "vkGetInstanceProcAddr not found", "); falling back to the system Vulkan loader.");
+        }
+    }
+#endif
+#ifdef _WIN32
+    // AMD's Windows driver compiles with LLPC instead of its default compiler when AMD_ENABLE_LLPC=1 is set as it loads;
+    // the default compiler miscompiles some of our shaders on RDNA1/2
+    const char* llpc = std::getenv("TORCHVULKAN_AMD_LLPC");
+    bool llpcOff = llpc != nullptr && llpc[0] == '0';
+    if (!llpcOff && std::getenv("AMD_ENABLE_LLPC") == nullptr) {
+        if (_putenv_s("AMD_ENABLE_LLPC", "1") != 0) {
+            TORCH_WARN("torchvulkan [WARNING]: could not set AMD_ENABLE_LLPC=1, so AMD's driver keeps its default shader compiler, which miscompiles some kernels on RDNA1/2 (#78).");
+        } else {
+            // the driver is also an implicit layer, so any Vulkan instance created earlier in the process has loaded it
+            llpcSetTooLate = GetModuleHandleW(L"amdvlk64.dll") != nullptr;
         }
     }
 #endif
@@ -378,6 +403,10 @@ void VulkanContext::createDeviceContexts()
         context->properties = props2.properties;
         context->driver_id = props12.driverID;
         context->driver_info = props12.driverInfo;
+        if (llpcSetTooLate && props12.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && context->driver_info.find("(LLPC)") == std::string::npos) {
+            TORCH_WARN("torchvulkan [WARNING]: '", props.deviceName, "' compiles shaders with AMD's default compiler, not LLPC: the Vulkan driver was loaded before torchvulkan set AMD_ENABLE_LLPC=1. "
+                       "That compiler sometimes miscompiles some kernels; import torchvulkan first, or set AMD_ENABLE_LLPC=1 before starting Python.");
+        }
 
         // pipelines are pinned to the largest subgroup size unless they require another (see createPipeline); without control, kernels get the driver's default.
         // a pinned size caps a workgroup at size * maxComputeWorkgroupSubgroups, so devices where that is below the workgroups
@@ -594,6 +623,36 @@ void VulkanContext::createDeviceWithExtensions()
         {
             device->support_memory_budget = true;
             deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        }
+
+        // host memory imported as a buffer, so large copies skip the staging buffer and its memcpy
+        if (hasExt(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+        {
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+            VkPhysicalDeviceVulkan11Properties props11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
+            VkPhysicalDeviceVulkan13Properties props13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+            hostProps.pNext = &props11;
+            props11.pNext = &props13;
+            VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            props2.pNext = &hostProps;
+            vkGetPhysicalDeviceProperties2(device->physicalDevice, &props2);
+
+            VkPhysicalDeviceExternalBufferInfo bufferInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO};
+            bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bufferInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            VkExternalBufferProperties external{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+            vkGetPhysicalDeviceExternalBufferProperties(device->physicalDevice, &bufferInfo, &external);
+            VkExternalMemoryFeatureFlags features = external.externalMemoryProperties.externalMemoryFeatures;
+            bool importable = (features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) && !(features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT);
+
+            uint64_t alignment = hostProps.minImportedHostPointerAlignment;
+            if (importable && alignment != 0 && (alignment & (alignment - 1)) == 0)
+            {
+                device->support_external_memory_host = true;
+                device->host_pointer_alignment = alignment;
+                device->host_import_max_size = std::min<uint64_t>(props13.maxBufferSize, props11.maxMemoryAllocationSize);
+                deviceExtensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            }
         }
 
         #ifdef __APPLE__
