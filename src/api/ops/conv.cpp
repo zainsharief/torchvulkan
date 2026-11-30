@@ -256,6 +256,7 @@ struct ConvProblem {
 
 const uint32_t CONV_TILE_N = 128;
 const uint32_t CONV_TILE_K = 16;
+const uint32_t CONV_MAX_TILE_M = 128;
 const uint32_t CONV_WG = 16;
 const int64_t CONV_DIRECT_ROWS = 8;
 const int64_t CONV_DIRECT_COLUMNS = 8;
@@ -456,6 +457,7 @@ TuneDispatch conv_simd_dispatch(
     int64_t columns = mode == ConvMode::GRAD_WEIGHT ? p.cx * taps : items * positions;
     uint32_t aligned = !subpixel.phases && (depth % vec == 0) && (columns % vec == 0);
 
+    TORCH_INTERNAL_ASSERT(launch.tile_m <= CONV_MAX_TILE_M, "SIMD conv tile_m ", launch.tile_m, " is over ", CONV_MAX_TILE_M);
     TuneDispatch d;
     d.key = ShaderKey{torchvulkan::Kernel::CONV_SIMD, dtype};
     d.subgroupSize = device->default_subgroup_size;

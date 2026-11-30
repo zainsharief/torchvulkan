@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #define VOLK_IMPLEMENTATION
 #include "vulkan_context.h"
 #include "generator.h"
@@ -42,6 +51,8 @@ static bool isEnvSet(const char* name)
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
+static bool llpcSetTooLate = false;
+
 static VkResult loadVulkan()
 {
 #ifdef __APPLE__
@@ -60,6 +71,20 @@ static VkResult loadVulkan()
             }
             const char* error = dlerror();
             TORCH_WARN("torchvulkan: failed to load the bundled MoltenVK (", error ? error : "vkGetInstanceProcAddr not found", "); falling back to the system Vulkan loader.");
+        }
+    }
+#endif
+#ifdef _WIN32
+    // AMD's Windows driver compiles with LLPC instead of its default compiler when AMD_ENABLE_LLPC=1 is set as it loads;
+    // the default compiler miscompiles some of our shaders on RDNA1/2
+    const char* llpc = std::getenv("TORCHVULKAN_AMD_LLPC");
+    bool llpcOff = llpc != nullptr && llpc[0] == '0';
+    if (!llpcOff && std::getenv("AMD_ENABLE_LLPC") == nullptr) {
+        if (_putenv_s("AMD_ENABLE_LLPC", "1") != 0) {
+            TORCH_WARN("torchvulkan [WARNING]: could not set AMD_ENABLE_LLPC=1, so AMD's driver keeps its default shader compiler, which miscompiles some kernels on RDNA1/2 (#78).");
+        } else {
+            // the driver is also an implicit layer, so any Vulkan instance created earlier in the process has loaded it
+            llpcSetTooLate = GetModuleHandleW(L"amdvlk64.dll") != nullptr;
         }
     }
 #endif
@@ -364,6 +389,10 @@ void VulkanContext::createDeviceContexts()
         context->properties = props2.properties;
         context->driver_id = props12.driverID;
         context->driver_info = props12.driverInfo;
+        if (llpcSetTooLate && props12.driverID == VK_DRIVER_ID_AMD_PROPRIETARY && context->driver_info.find("(LLPC)") == std::string::npos) {
+            TORCH_WARN("torchvulkan [WARNING]: '", props.deviceName, "' compiles shaders with AMD's default compiler, not LLPC: the Vulkan driver was loaded before torchvulkan set AMD_ENABLE_LLPC=1. "
+                       "That compiler sometimes miscompiles some kernels; import torchvulkan first, or set AMD_ENABLE_LLPC=1 before starting Python.");
+        }
 
         // pipelines are pinned to the largest subgroup size unless they require another (see createPipeline); without control, kernels get the driver's default.
         // a pinned size caps a workgroup at size * maxComputeWorkgroupSubgroups, so devices where that is below the workgroups

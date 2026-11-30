@@ -1,5 +1,6 @@
 #include <torch/extension.h>
 #include <c10/core/MemoryFormat.h>
+#include <ATen/native/Resize.h>
 #include <functional>
 #include "vulkan/memory.h"
 #include "vulkan/vulkan_context.h"
@@ -155,6 +156,7 @@ bool fits_matmul_indexing(const MatmulOperands& ops, const at::Tensor& out)
 
 const uint32_t MATMUL_TILE_N = 128;
 const uint32_t MATMUL_TILE_K = 16;
+const uint32_t MATMUL_MAX_TILE_M = 128;
 const uint32_t MATMUL_WG = 16;
 
 void strides_of(const at::Tensor& t, uint32_t (&strides)[4])
@@ -218,6 +220,7 @@ TuneDispatch matmul_simd_dispatch(
     strides_of(out, strides_c);
     if (has_bias) strides_of(ops.bias_b, strides_bias);
 
+    TORCH_INTERNAL_ASSERT(tile_m <= MATMUL_MAX_TILE_M, "SIMD matmul tile_m ", tile_m, " is over ", MATMUL_MAX_TILE_M);
     TuneDispatch d;
     d.key = ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype};
     d.subgroupSize = subgroup;
@@ -472,7 +475,9 @@ at::Tensor dispatch_matmul_coop_shader(
              .push(b_vec_aligned)
              .push(t.block)
              .push(t.shared)
-             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / vecSize, threads))); // LOADS_B
+             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / vecSize, threads))) // LOADS_B
+             .push(COOP_PAD)
+             .push(t.block); // BLOCK_K
 
         d.pcs.push(get_batch_address(ops.self_b, b0))
              .push(get_batch_address(ops.other_b, b0))
@@ -752,6 +757,223 @@ at::Tensor scaled_mm_vulkan(const at::Tensor& mat1, const at::Tensor& mat2, cons
     return scaled_mm_out_vulkan(mat1, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum, out);
 }
 
+// torch._int_mm: int8 [M, K] x int8 [K, N] -> int32 [M, N]
+at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& out)
+{
+    TORCH_CHECK(self.dim() == 2 && mat2.dim() == 2, "_int_mm: expected 2D tensors, got ", self.dim(), "D and ", mat2.dim(), "D");
+    TORCH_CHECK(self.scalar_type() == at::kChar && mat2.scalar_type() == at::kChar,
+        "_int_mm: expected int8 inputs, got ", self.scalar_type(), " and ", mat2.scalar_type());
+    TORCH_CHECK(self.size(1) == mat2.size(0), "_int_mm: self.size(1) (", self.size(1), ") must match mat2.size(0) (", mat2.size(0), ")");
+    TORCH_CHECK(out.scalar_type() == at::kInt, "_int_mm: out must be int32, got ", out.scalar_type());
+    TORCH_CHECK(mat2.device() == self.device() && out.device() == self.device(),
+        "_int_mm: expected all tensors on ", self.device(), ", but got mat2 on ", mat2.device(), " and out on ", out.device());
+    const int64_t M = self.size(0), K = self.size(1), N = mat2.size(1);
+    TORCH_CHECK(M <= UINT32_MAX && N <= UINT32_MAX && K <= UINT32_MAX, "_int_mm: dimensions too large");
+    at::native::resize_output(out, {M, N});
+    if (M == 0 || N == 0) return out;
+    if (K == 0) return out.zero_();
+
+    // the kernels write rows of a contiguous result
+    at::Tensor result = out.is_contiguous() ? out : at::empty({M, N}, out.options());
+    DeviceContext* device = get_device_context(self);
+    materialize_cow(result);
+    const auto& limits = device->properties.limits;
+
+    // the scalar grid is one workgroup per 64x64 tile, so a large output goes in chunks of the device's limits
+    const int64_t chunk_m = int64_t(limits.maxComputeWorkGroupCount[1]) * 64;
+    const int64_t chunk_n = int64_t(limits.maxComputeWorkGroupCount[0]) * 64;
+    auto scalar_dispatch = [&](int64_t m0, int64_t n0) {
+        int64_t rows = std::min(chunk_m, M - m0), cols = std::min(chunk_n, N - n0);
+        at::Tensor a = self.narrow(0, m0, rows), b = mat2.narrow(1, n0, cols), c = result.narrow(0, m0, rows).narrow(1, n0, cols);
+        TuneDispatch d;
+        d.key = ShaderKey{torchvulkan::Kernel::INT_MM, at::kChar};
+        d.subgroupSize = device->default_subgroup_size;
+        d.pcs.push(get_tensor_address(a))
+             .push(get_tensor_address(b))
+             .push(get_tensor_address(c))
+             .push(a.stride(0))
+             .push(a.stride(1))
+             .push(b.stride(0))
+             .push(b.stride(1))
+             .push(c.stride(0))
+             .push(static_cast<uint32_t>(rows))
+             .push(static_cast<uint32_t>(cols))
+             .push(static_cast<uint32_t>(K));
+        d.read = {a, b};
+        d.write = {c};
+        d.groupX = static_cast<uint32_t>(ceil_div(cols, 64));
+        d.groupY = static_cast<uint32_t>(ceil_div(rows, 64));
+        return d;
+    };
+    auto run_scalar = [&]() -> at::Tensor& {
+        for (int64_t m0 = 0; m0 < M; m0 += chunk_m)
+            for (int64_t n0 = 0; n0 < N; n0 += chunk_n)
+                dispatch_tuned_shader(device, scalar_dispatch(m0, n0));
+        if (!result.is_same(out)) out.copy_(result);
+        return out;
+    };
+
+    // int8 cooperative-matrix shapes with int32 accumulation, as {block (M = N), K}: NVIDIA offers 16x16x32 only.
+    // An emulated int8 runs the scalar kernel only
+    std::vector<uint32_t> blocks, block_ks;
+    if (device->support_coopmat && device->dtype_mode[static_cast<size_t>(at::kChar)] == torchvulkan::DtypeMode::NATIVE) {
+        for (const CoopMatShape& s : device->coopmat_shapes) {
+            if (s.a != at::kChar || s.b != at::kChar || s.c != at::kInt || s.result != at::kInt || s.m != s.n) continue;
+            bool listed = false; // drivers list each shape again with saturating accumulation
+            for (size_t i = 0; i < blocks.size(); i++) listed |= blocks[i] == s.m && block_ks[i] == s.k;
+            if (listed) continue;
+            blocks.push_back(s.m);
+            block_ks.push_back(s.k);
+        }
+    }
+    auto coop_loadable = [](const at::Tensor& t) { return t.stride(-1) == 1 || t.stride(-2) == 1; };
+    if (blocks.empty() || !coop_loadable(self) || !coop_loadable(mat2) || !fits_32bit_indexing({self, mat2, result})) return run_scalar();
+
+    // the coop kernel takes [batch, rows, cols] strides
+    at::Tensor a = self.unsqueeze(0), b = mat2.unsqueeze(0), c = result.unsqueeze(0);
+    uint32_t strides_a[4], strides_b[4], strides_out[4];
+    uint32_t strides_bias[4] = {0, 0, 0, 0};
+    strides_of(a, strides_a);
+    strides_of(b, strides_b);
+    strides_of(c, strides_out);
+    uint32_t a_transposed = coop_transposed(a) ? 1 : 0;
+    uint32_t b_transposed = coop_transposed(b) ? 1 : 0;
+    const uint32_t vecSize = get_dtype_vec_size(at::kChar);
+    auto vec_aligned = [&](const at::Tensor& t, uint32_t transposed, const uint32_t (&strides)[4]) {
+        uint32_t lead = transposed ? strides[2] : strides[1];
+        return get_tensor_address(t) % vecSize == 0 && lead % vecSize == 0;
+    };
+    uint32_t a_vec_aligned = vec_aligned(a, a_transposed, strides_a) ? 1 : 0;
+    uint32_t b_vec_aligned = vec_aligned(b, b_transposed, strides_b) ? 1 : 0;
+    uint64_t m_align = std::min<uint64_t>(std::countr_zero(static_cast<uint64_t>(M)), 5);
+    uint64_t n_align = std::min<uint64_t>(std::countr_zero(static_cast<uint64_t>(N)), 5);
+    bool direct_aligned = coop_aligned(a, a_transposed) && coop_aligned(b, b_transposed);
+
+    // params: shape (index into blocks), warps_m, warps_n, frags_m, frags_n, bk, shared, subgroup, pad, kernel
+    auto make_dispatch = [&](const TuneConfig& config) {
+        if (config[9] == 0) return scalar_dispatch(0, 0);
+        CoopTiling t{blocks[config[0]], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
+        uint32_t block_k = block_ks[config[0]];
+        uint32_t tile_m = coop_tile_m(t);
+        uint32_t tile_n = coop_tile_n(t);
+        uint32_t threads = coop_threads(t);
+
+        TuneDispatch d;
+        d.key = ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar};
+        d.subgroupSize = t.subgroup;
+        d.spd.push(threads)
+             .push(t.subgroup)
+             .push(t.warps_m)
+             .push(t.warps_n)
+             .push(t.frags_m)
+             .push(t.frags_n)
+             .push(t.bk)
+             .push(uint32_t(0)) // HAS_ALPHA
+             .push(uint32_t(0)) // ACTIVATION
+             .push(uint32_t(0)) // HAS_BIAS
+             .push(a_transposed)
+             .push(b_transposed)
+             .push(coop_aligned(c, false) ? uint32_t(1) : uint32_t(0))
+             .push(static_cast<uint32_t>(ceil_div(tile_m * t.bk / vecSize, threads))) // LOADS_A
+             .push(static_cast<uint32_t>(M % tile_m == 0))
+             .push(static_cast<uint32_t>(N % tile_n == 0))
+             .push(a_vec_aligned)
+             .push(b_vec_aligned)
+             .push(t.block)
+             .push(t.shared)
+             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / vecSize, threads))) // LOADS_B
+             .push(config[8]) // PAD
+             .push(block_k);
+        d.pcs.push(get_tensor_address(a))
+             .push(get_tensor_address(b))
+             .push(get_tensor_address(c))
+             .push(uint64_t(0))
+             .push_array(strides_a)
+             .push_array(strides_b)
+             .push_array(strides_out)
+             .push_array(strides_bias)
+             .push(static_cast<uint32_t>(M))
+             .push(static_cast<uint32_t>(N))
+             .push(static_cast<uint32_t>(K))
+             .push(uint32_t(0)) // padding
+             .push(int32_t(1))  // alpha
+             .push(int32_t(0)); // beta
+        d.read = {a, b};
+        d.write = {c};
+        d.groupX = static_cast<uint32_t>(ceil_div(N, tile_n));
+        d.groupY = static_cast<uint32_t>(ceil_div(M, tile_m));
+        return d;
+    };
+
+    std::vector<uint32_t> shape_indices(blocks.size());
+    for (uint32_t i = 0; i < blocks.size(); i++) shape_indices[i] = i;
+    uint64_t max_m = uint64_t(1) << log2_ceil(M);
+    uint64_t max_n = uint64_t(1) << log2_ceil(N);
+    TuneSpace space;
+    space.params = {
+        {"shape", shape_indices},
+        {"warps_m", {1, 2, 4, 8}},
+        {"warps_n", {1, 2, 4, 8}},
+        {"frags_m", {1, 2, 4}},
+        {"frags_n", {1, 2, 4}},
+        {"bk", {16, 32, 64, 128}},
+        {"shared", {0, 1}},
+        {"subgroup", subgroup_size_options(device)},
+        {"pad", {0, 16}}, // shared-memory rows stay 16-byte aligned, as coop loads require
+        {"kernel", {0, 1}},
+    };
+    space.kernel_param = 9;
+    space.valid = [&](const TuneConfig& config) {
+        // the scalar kernel takes only the first option of the coop params
+        if (config[9] == 0) {
+            for (size_t i = 0; i < 9; i++) if (config[i] != space.params[i].options.front()) return false;
+            return true;
+        }
+        CoopTiling t{blocks[config[0]], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
+        uint32_t block_k = block_ks[config[0]];
+        uint64_t pad = config[8];
+        if (!t.shared && pad != space.params[8].options.front()) return false;
+        uint64_t subgroups = t.warps_m * t.warps_n;
+        uint64_t tile_m = coop_tile_m(t);
+        uint64_t tile_n = coop_tile_n(t);
+
+        // must match Shared<T> and EpilogueShared in helpers/gemm_coop.slang (int8 operands, int32 epilogue)
+        uint64_t stage_a = a_transposed ? t.bk * (tile_m + pad) : tile_m * (t.bk + pad);
+        uint64_t stage_b = b_transposed ? tile_n * (t.bk + pad) : t.bk * (tile_n + pad);
+        uint64_t staged = t.shared ? 2 * (stage_a + stage_b) : tile_m * t.bk + t.bk * tile_n;
+        uint64_t shared_bytes = staged + sizeof(int32_t) * subgroups * t.block * t.block;
+        // the padded staged rows must stay 16-byte aligned, which an 8-wide int8 tile can miss
+        uint64_t row_a = a_transposed ? tile_m + pad : t.bk + pad;
+        uint64_t row_b = b_transposed ? t.bk + pad : tile_n + pad;
+        if (t.shared && (row_a % 16 != 0 || row_b % 16 != 0)) return false;
+
+        if (t.bk % block_k != 0 || shared_bytes > limits.maxComputeSharedMemorySize) return false;
+        // a transposed A staged one fragment step deep gives wrong results on the RX 6800 XT (AMD's Windows driver
+        // emulates int8 coop on RDNA2) once tiles reach 64 rows; float types and NVIDIA are fine
+        if (t.shared && a_transposed && t.bk == block_k) return false;
+        if (!t.shared && (!direct_aligned || (1u << m_align) % t.block != 0 || (1u << n_align) % t.block != 0)) return false;
+        if (subgroups > 8 || !fits_workgroup_size(device, coop_threads(t), t.subgroup)) return false;
+        if (tile_m > std::max<uint64_t>(2 * max_m, t.block) || tile_n > std::max<uint64_t>(2 * max_n, t.block)) return false;
+        if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[0] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[1]) return false;
+        return round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    };
+
+    uint64_t key = a_transposed | (b_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) |
+        (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46);
+    const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, key, space, make_dispatch);
+    if (config.empty() || config[9] == 0) return run_scalar();
+    dispatch_tuned_shader(device, make_dispatch(config));
+    if (!result.is_same(out)) out.copy_(result);
+    return out;
+}
+
+at::Tensor int_mm_vulkan(const at::Tensor& self, const at::Tensor& mat2)
+{
+    at::Tensor out = at::empty({0}, self.options().dtype(at::kInt));
+    int_mm_out_vulkan(self, mat2, out);
+    return out;
+}
+
 // _scaled_mm_v2 as the CPU runs it: one scale per operand, tensorwise or rowwise, nothing swizzled, then _scaled_mm
 at::Tensor& scaled_mm_v2_out_vulkan(const at::Tensor& mat_a, const at::Tensor& mat_b, const at::ITensorListRef& scale_a, at::IntArrayRef recipe_a,
     at::IntArrayRef swizzle_a, const at::ITensorListRef& scale_b, at::IntArrayRef recipe_b, at::IntArrayRef swizzle_b, const std::optional<at::Tensor>& bias,
@@ -795,4 +1017,6 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("addmm.out", &addmm_out_vulkan);
     m.impl("baddbmm.out", &baddbmm_out_vulkan);
     m.impl("_addmm_activation.out", &addmm_activation_out_vulkan);
+    m.impl("_int_mm", &int_mm_vulkan);
+    m.impl("_int_mm.out", &int_mm_out_vulkan);
 }
