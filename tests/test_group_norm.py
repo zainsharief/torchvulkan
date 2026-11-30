@@ -89,16 +89,16 @@ def test_backward_uses_the_saved_statistics():
         torch.testing.assert_close(got.grad.cpu().double(), want.grad, rtol=1e-4, atol=1e-4)
 
 
-def test_env_switch_runs_the_decomposition():
+def test_env_switch_runs_the_decomposition(tmp_path):
     # TORCHVULKAN_GROUP_NORM_SHADER=0 gives the old path; both agree
     code = ("import torch, torchvulkan, torch.nn.functional as F; torch.manual_seed(0); "
             "x = torch.randn(2, 16, 20, 20); w = torch.randn(16); b = torch.randn(16); "
             "torch.save(F.group_norm(x.to('vulkan'), 4, w.to('vulkan'), b.to('vulkan')).cpu(), sys.argv[1])")
     outs = []
     for flag in ("1", "0"):
-        path = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"gn_{flag}_{os.getpid()}.pt")
+        path = tmp_path / f"gn_{flag}.pt"
         env = dict(os.environ, TORCHVULKAN_GROUP_NORM_SHADER=flag)
-        subprocess.run([sys.executable, "-c", "import sys; " + code, path], check=True, env=env)
+        subprocess.run([sys.executable, "-c", "import sys; " + code, path], check=True, env=env, cwd=tmp_path)
         outs.append(torch.load(path))
         os.remove(path)
     torch.testing.assert_close(outs[0], outs[1], rtol=1e-5, atol=1e-5)
