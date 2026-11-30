@@ -268,7 +268,7 @@ uint32_t conv_tile_m(DeviceContext* device, at::ScalarType dtype)
 {
     size_t accum = c10::elementSize(reduce_accumulate_dtype(dtype));
     auto fits = [&](uint32_t m) {
-        return accum * (m * (CONV_TILE_K + 1) + CONV_TILE_K * CONV_TILE_N) <= device->properties.limits.maxComputeSharedMemorySize;
+        return accum * (CONV_TILE_K * (m + 4) + CONV_TILE_K * CONV_TILE_N) <= device->properties.limits.maxComputeSharedMemorySize;
     };
     uint32_t tile_m = c10::elementSize(dtype) < 8 ? 128 : 64;
     if (tile_m == 128 && !fits(128)) tile_m = 64;

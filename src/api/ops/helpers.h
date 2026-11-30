@@ -152,7 +152,8 @@ inline void dispatch_tuned_shader(DeviceContext* device, const TuneDispatch& d)
         d.pcs.build(),
         /* read = */ d.read,
         /* write = */ d.write,
-        d.groupX, d.groupY, d.groupZ
+        d.groupX, d.groupY, d.groupZ,
+        d.baseX
     );
 }
 

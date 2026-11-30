@@ -58,7 +58,7 @@ void directDot<T : __BuiltinArithmeticType, A : IMatmulLoader<T>, B : IMatmulLoa
 
 void runGemm<T : __BuiltinArithmeticType, let VEC : int,
     A : IMatmulLoader<T>, B : IMatmulLoader<T>, E : IMatmulEpilogue<T>, S : IMatmulStore<T>>(
-    uint3 li, uint3 wg, __ref T smemA[TILE_M * (TILE_K + 1)], __ref vector<T, VEC> smemB[TILE_K * (TILE_N / VEC)],
+    uint3 li, uint3 wg, __ref vector<T, 4> smemA[TILE_K * (TILE_M / 4 + 1)], __ref vector<T, VEC> smemB[TILE_K * (TILE_N / VEC)],
     A a, B b, E epilogue, S out, uint M, uint N, uint K)
 {
     if (DIRECT == 1)
@@ -84,7 +84,7 @@ void conv_simd_main<T : ITorchVulkan, let VEC : int>(
     uniform ConvPushConstants pcs) where T.Accum : __BuiltinArithmeticType
 {
     typealias Acc = T.Accum;
-    static groupshared Acc smemA[TILE_M * (TILE_K + 1)];
+    static groupshared vector<Acc, 4> smemA[TILE_K * (TILE_M / 4 + 1)];
     static groupshared vector<Acc, VEC> smemB[TILE_K * (TILE_N / VEC)];
     uint ti = li.y * WG_x + li.x;
     uint threads = WG_x * WG_y;

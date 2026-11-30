@@ -35,15 +35,17 @@ constexpr size_t HOPELESS_AFTER = 4;
 constexpr double KERNEL_DROP_FACTOR = 20.0;
 // enough workgroups to fill a large GPU, few enough that an emulated kernel can't run for seconds
 constexpr uint64_t PROBE_MAX_WORKGROUPS = 512;
+// timed before each probe, so a probe whose workgroups each run long can't trip a GPU watchdog
+constexpr uint64_t FIRST_LOOK_WORKGROUPS = 64;
 
-// cuts the grid to at most PROBE_MAX_WORKGROUPS (keeping z, then y, whole) and returns the fraction kept;
-double shrink_to_probe(TuneDispatch& d)
+// cuts the grid to at most max_groups (keeping z, then y, whole) and returns the fraction kept;
+double shrink_to_probe(TuneDispatch& d, uint64_t max_groups = PROBE_MAX_WORKGROUPS)
 {
     const uint64_t full = uint64_t(d.groupX) * d.groupY * d.groupZ;
-    if (full <= PROBE_MAX_WORKGROUPS) return 1.0;
-    d.groupZ = static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(d.groupZ, PROBE_MAX_WORKGROUPS)));
-    d.groupY = static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(d.groupY, PROBE_MAX_WORKGROUPS / d.groupZ)));
-    d.groupX = static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(d.groupX, PROBE_MAX_WORKGROUPS / (uint64_t(d.groupY) * d.groupZ))));
+    if (full <= max_groups) return 1.0;
+    d.groupZ = static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(d.groupZ, max_groups)));
+    d.groupY = static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(d.groupY, max_groups / d.groupZ)));
+    d.groupX = static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>(d.groupX, max_groups / (uint64_t(d.groupY) * d.groupZ))));
     return static_cast<double>(uint64_t(d.groupX) * d.groupY * d.groupZ) / full;
 }
 
@@ -124,11 +126,29 @@ const TuneConfig& Autotuner::select(
     }
 
     const uint64_t hash = torchvulkan::SHADER_BINARIES[binary].hash;
+    TuneConfig cached;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!loaded_) load();
         auto stored = stored_.find({hash, tuned_id});
-        if (stored != stored_.end() && in_space(space, stored->second)) return results_.emplace(key, stored->second).first->second;
+        if (stored != stored_.end() && in_space(space, stored->second)) {
+            if (stored->second.ns > 0 || !device->shader_manager->supportsTimestamps()) return results_.emplace(key, stored->second).first->second;
+            cached = stored->second;
+        }
+    }
+
+    // cached before its time was recorded: estimate the time, so a dispatch too long for one submission is still split
+    if (!cached.empty()) {
+        try {
+            TuneDispatch d = build(cached);
+            cached.ns = first_look(d) + d.extra_ns;
+        } catch (const c10::Error&) {
+            // left unknown
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto [it, inserted] = results_.emplace(key, std::move(cached));
+        if (inserted && it->second.ns > 0) save(hash, tuned_id, it->second);
+        return it->second;
     }
 
     TuneConfig best = fastest(space, build);
@@ -146,7 +166,7 @@ void Autotuner::load()
     path_ = device->cache.cachePath("tuning", "txt");
     if (path_.empty()) return;
 
-    // one line per result: binary hash, tuned id, then the config's values; a later line wins
+    // one line per result: binary hash, tuned id, the config's values, then ns=<its time>; a later line wins
     std::ifstream file(path_);
     std::string line;
     while (std::getline(file, line))
@@ -156,6 +176,9 @@ void Autotuner::load()
         if (!(fields >> std::hex >> hash >> tuned_id)) continue;
         TuneConfig config;
         for (uint32_t value; fields >> std::dec >> value;) config.values.push_back(value);
+        fields.clear();
+        std::string ns;
+        if (fields >> ns && ns.rfind("ns=", 0) == 0) config.ns = std::strtod(ns.c_str() + 3, nullptr);
         stored_[{hash, tuned_id}] = std::move(config);
     }
 }
@@ -168,6 +191,7 @@ void Autotuner::save(uint64_t hash, uint64_t tuned_id, const TuneConfig& config)
     std::ostringstream line;
     line << std::hex << hash << ' ' << tuned_id << std::dec;
     for (uint32_t value : config.values) line << ' ' << value;
+    if (config.ns > 0 && std::isfinite(config.ns)) line << " ns=" << static_cast<uint64_t>(config.ns);
     line << '\n';
 
     // appended in one write, so processes tuning at the same time interleave whole lines
@@ -211,6 +235,16 @@ void Autotuner::compile(const std::vector<TuneConfig>& configs, const std::funct
     for (std::thread& t : pool) t.join();
 }
 
+// times a slice of the grid and scales it to the whole, so a config whose workgroups each run long can't trip a GPU watchdog
+double Autotuner::first_look(const TuneDispatch& d)
+{
+    TuneDispatch first = d;
+    double share = shrink_to_probe(first, FIRST_LOOK_WORKGROUPS);
+    return device->shader_manager->getTimestamp(
+        first.key, first.subgroupSize, first.spd.build(), first.pcs.build(), first.read, first.write, first.groupX, first.groupY, first.groupZ, 1
+    ) / share;
+}
+
 TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDispatch(const TuneConfig&)>& build)
 {
     const std::vector<TuneConfig> configs = space.configs();
@@ -245,11 +279,20 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDi
             } else {
                 TuneDispatch part = d;
                 double share = shrink_to_probe(part);
-                span_of(part, 1);
-                time = span_of(part, 2) / share + d.extra_ns;
+                double estimate = first_look(d);
+                if (2 * estimate * share > MAX_DISPATCH_NS) {
+                    time = estimate + d.extra_ns;
+                } else {
+                    span_of(part, 1);
+                    time = span_of(part, 2) / share + d.extra_ns;
+                }
                 timed[c.values] = {time, false};
             }
-            if (!probe && time <= FULL_TIMING_FACTOR * best_time) {
+            if (!probe && time <= FULL_TIMING_FACTOR * best_time && time - d.extra_ns > MAX_DISPATCH_NS) {
+                // too long to run whole, so the probe's estimate stands; the caller splits the dispatch
+                timed[c.values] = {time, true};
+                best_time = std::min(best_time, time);
+            } else if (!probe && time <= FULL_TIMING_FACTOR * best_time) {
                 // short kernels get 3 runs per span against noise; long ones fewer spans
                 const double estimate = std::clamp(time - d.extra_ns, 1.0, FULL_TIMING_TARGET_NS);
                 const uint32_t runs = estimate * 3 * MAX_TIMING_SPANS <= FULL_TIMING_TARGET_NS ? 3 : 1;
@@ -378,5 +421,6 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDi
     if (log_) std::cerr << "torchvulkan tune: chose " << describe(space, best) << " " << best_overall / 1e6 << " ms after " << elapsed() << " s, "
                               << timed.size() << " configs\n";
     if (best.empty() && first_error) std::rethrow_exception(first_error);
+    best.ns = best_overall;
     return best;
 }
