@@ -17,7 +17,9 @@ enum class PoolMode {
     ADAPTIVE_AVG = 3,
     FRACTIONAL_MAX = 4,
     AVG_BACKWARD = 5,
-    ADAPTIVE_AVG_BACKWARD = 6
+    ADAPTIVE_AVG_BACKWARD = 6,
+    MAX_BACKWARD = 7,
+    ADAPTIVE_MAX_BACKWARD = 8
 };
 
 // must match pool.slang
@@ -71,9 +73,10 @@ void dispatch_pool_shader(
     spd.push(static_cast<uint32_t>(mode))
        .push(workgroupSizeX);
 
+    bool reads_indices = mode == PoolMode::MAX_BACKWARD || mode == PoolMode::ADAPTIVE_MAX_BACKWARD;
     PushConstantBuilder pcs{};
     materialize_cow(output);
-    materialize_cow(indices);
+    if (!reads_indices) materialize_cow(indices);
     pcs.push(get_tensor_address(input))
        .push(get_tensor_address(output))
        .push(indices.defined() ? get_tensor_address(indices) : uint64_t(0))
@@ -84,7 +87,7 @@ void dispatch_pool_shader(
     std::vector<at::Tensor> reads = {input};
     if (samples.defined()) reads.push_back(samples);
     std::vector<at::Tensor> writes = {output};
-    if (indices.defined()) writes.push_back(indices);
+    if (indices.defined()) (reads_indices ? reads : writes).push_back(indices);
 
     device->shader_manager->dispatchShader(
         ShaderKey{torchvulkan::Kernel::POOL, dtype},
@@ -214,6 +217,22 @@ std::tuple<at::Tensor, at::Tensor> run_max_pool(const at::Tensor& self, int64_t 
     return std::make_tuple(in_layout_of(output, self), in_layout_of(indices, self));
 }
 
+// window and adaptive pools: each input gathers from the windows that can hold it
+at::Tensor max_pool_backward(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& indices, int64_t dims, const PoolGeometry& g,
+                             PoolMode mode)
+{
+    std::vector<int64_t> shape = output_shape(self, dims, g);
+    TORCH_CHECK(grad_output.sizes() == at::IntArrayRef(shape), "max_pool_backward: expected grad_output of size ", at::IntArrayRef(shape), " but got ",
+        grad_output.sizes());
+    TORCH_CHECK(indices.sizes() == grad_output.sizes(), "max_pool_backward: expected indices of size ", grad_output.sizes(), " but got ", indices.sizes());
+    at::ScalarType dtype = pool_dtype(grad_output);
+    at::Tensor grad_input = at::empty(self.sizes(), grad_output.options().dtype(dtype));
+    dispatch_pool_shader(grad_output.to(dtype).contiguous(), grad_input, indices.to(at::kLong).contiguous(), at::Tensor(), g, mode,
+        static_cast<uint64_t>(planes_of(self, dims) * inputs_per_plane(g)));
+    return in_layout_of(grad_input.to(grad_output.scalar_type()), self);
+}
+
+// fractional pools: the windows depend on the samples, so the gradients are scattered by index
 at::Tensor max_pool_backward(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& indices, int64_t dims)
 {
     int64_t planes = planes_of(self, dims);
@@ -272,28 +291,30 @@ std::tuple<at::Tensor&, at::Tensor&> max_pool3d_with_indices_out_vulkan(
 at::Tensor& max_pool2d_with_indices_backward_out_vulkan(
     const at::Tensor& grad_output,
     const at::Tensor& self,
-    at::IntArrayRef /* kernel_size */,
-    at::IntArrayRef /* stride */,
-    at::IntArrayRef /* padding */,
-    at::IntArrayRef /* dilation */,
-    bool /* ceil_mode */,
+    at::IntArrayRef kernel_size,
+    at::IntArrayRef stride,
+    at::IntArrayRef padding,
+    at::IntArrayRef dilation,
+    bool ceil_mode,
     const at::Tensor& indices,
     at::Tensor& grad_input)
 {
-    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 2));
+    PoolGeometry g = window_geometry(self, 2, kernel_size, stride, padding, dilation, ceil_mode, "max_pool2d_with_indices_backward");
+    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 2, g, PoolMode::MAX_BACKWARD));
 }
 
 at::Tensor max_pool3d_with_indices_backward_vulkan(
     const at::Tensor& grad_output,
     const at::Tensor& self,
-    at::IntArrayRef /* kernel_size */,
-    at::IntArrayRef /* stride */,
-    at::IntArrayRef /* padding */,
-    at::IntArrayRef /* dilation */,
-    bool /* ceil_mode */,
+    at::IntArrayRef kernel_size,
+    at::IntArrayRef stride,
+    at::IntArrayRef padding,
+    at::IntArrayRef dilation,
+    bool ceil_mode,
     const at::Tensor& indices)
 {
-    return max_pool_backward(grad_output, self, indices, 3);
+    PoolGeometry g = window_geometry(self, 3, kernel_size, stride, padding, dilation, ceil_mode, "max_pool3d_with_indices_backward");
+    return max_pool_backward(grad_output, self, indices, 3, g, PoolMode::MAX_BACKWARD);
 }
 
 at::Tensor& max_pool3d_with_indices_backward_out_vulkan(
@@ -507,13 +528,17 @@ std::tuple<at::Tensor&, at::Tensor&> adaptive_max_pool3d_out_vulkan(const at::Te
 at::Tensor& adaptive_max_pool2d_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& indices, at::Tensor& grad_input)
 {
     check_adaptive_grad_output(grad_output, self, "adaptive_max_pool2d_backward");
-    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 2));
+    std::vector<int64_t> output_size(grad_output.sizes().end() - 2, grad_output.sizes().end());
+    PoolGeometry g = adaptive_geometry(self, 2, output_size, "adaptive_max_pool2d_backward");
+    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 2, g, PoolMode::ADAPTIVE_MAX_BACKWARD));
 }
 
 at::Tensor& adaptive_max_pool3d_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& indices, at::Tensor& grad_input)
 {
     check_adaptive_grad_output(grad_output, self, "adaptive_max_pool3d_backward");
-    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 3));
+    std::vector<int64_t> output_size(grad_output.sizes().end() - 3, grad_output.sizes().end());
+    PoolGeometry g = adaptive_geometry(self, 3, output_size, "adaptive_max_pool3d_backward");
+    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 3, g, PoolMode::ADAPTIVE_MAX_BACKWARD));
 }
 
 std::tuple<at::Tensor, at::Tensor> fractional_max_pool(
