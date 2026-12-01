@@ -13,6 +13,48 @@
 
 namespace {
 
+// Single-index vector lookup needs neither broadcast metadata nor an int64
+// copy of int32 indices. Keep this on _unsafe_index: callers promise valid
+// indices, as in PyTorch's compiler-generated lookup tables.
+at::Tensor unsafe_index_vulkan(const at::Tensor& self, const c10::List<std::optional<at::Tensor>>& indices)
+{
+    for (const std::optional<at::Tensor>& optional : indices) {
+        if (optional.has_value() && optional->defined()) {
+            TORCH_CHECK(optional->scalar_type() == at::kLong || optional->scalar_type() == at::kInt,
+                "_unsafe_index found unexpected index type ", optional->scalar_type());
+        }
+    }
+    if (self.dim() == 1 && self.is_contiguous() && indices.size() == 1 &&
+        indices.get(0).has_value() && indices.get(0)->defined()) {
+        const at::Tensor index = *indices.get(0);
+        if (index.device() == self.device() && index.is_contiguous() &&
+            self.numel() <= std::numeric_limits<uint32_t>::max() &&
+            index.numel() <= std::numeric_limits<uint32_t>::max() &&
+            is_dtype_copyable(self, self.scalar_type(), torchvulkan::Kernel::INDEX_GATHER) &&
+            (self.numel() > 0 || index.numel() == 0)) {
+            at::Tensor out = at::empty(index.sizes(), self.options());
+            if (out.numel() == 0) return out;
+            DeviceContext* device = get_device_context(out);
+            uint32_t wg = get_dtype_workgroup_size(out.scalar_type(), 1, device);
+            SpecializationBuilder spd{};
+            spd.push(0u).push(1u).push(wg).push(1u)
+               .push(1u).push(index.scalar_type() == at::kInt ? 1u : 0u);
+            PushConstantBuilder pcs{};
+            pcs.push(get_tensor_address(out)).push(get_tensor_address(self))
+               .push(get_tensor_address(index)).push(static_cast<uint64_t>(self.numel()))
+               .push(uint64_t(0)).push(uint64_t(0)).push(uint64_t(0))
+               .push(static_cast<uint64_t>(out.numel()));
+            device->shader_manager->dispatchShader(
+                ShaderKey{torchvulkan::Kernel::INDEX_GATHER, get_dtype_width_variant(out.scalar_type())},
+                device->default_subgroup_size, spd.build(), pcs.build(),
+                /* read = */ {self, index}, /* write = */ {out},
+                get_group_count(out.numel(), wg), 1, 1);
+            return out;
+        }
+    }
+    return at::index(self, indices);
+}
+
 bool dispatch_index_gather_shader(
     const at::Tensor& out,
     const at::Tensor& src,
@@ -413,6 +455,7 @@ std::tuple<at::Tensor&, at::Tensor&> min_dim_out_vulkan(const at::Tensor& self, 
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+    m.impl("_unsafe_index.Tensor", &unsafe_index_vulkan);
     m.impl("gather", &gather_vulkan);
     m.impl("gather.out", &gather_out_vulkan);
     m.impl("index_select", &index_select_vulkan);

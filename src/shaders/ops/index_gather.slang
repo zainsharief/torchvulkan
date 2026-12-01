@@ -8,6 +8,9 @@ import core.dtype;
 [[vk::constant_id(2)]] public const uint WG_x = 0;
 [[vk::constant_id(3)]] public const uint WRAP_NEGATIVE = 0;
 
+[[vk::constant_id(4)]] public const uint LINEAR_VECTOR = 0;
+[[vk::constant_id(5)]] public const uint INDEX_INT32 = 0;
+
 static const uint INDEX_MAX_TENSORS = 4;
 
 public struct Metadata
@@ -32,6 +35,18 @@ public void indexGatherKernel<M : IElementMover>(uint3 gi, IndexGatherPushConsta
 {
     uint idx = flat_thread(gi, WG_x);
     if (idx >= pcs.numel) return;
+
+    // Contiguous one-dimensional source and one contiguous index tensor:
+    // indices[1] carries the source bound; metadata is unused.
+    if (LINEAR_VECTOR != 0)
+    {
+        uint size = uint(pcs.indices[1]);
+        int64_t index = INDEX_INT32 != 0 ? int64_t(((int*)pcs.indices[0])[idx]) : ((int64_t*)pcs.indices[0])[idx];
+        if (index < 0) index += int64_t(size);
+        // Invalid indices violate _unsafe_index's contract; avoid bad reads.
+        if (index >= 0 && index < int64_t(size)) M.move(pcs.tensor_out, idx, pcs.tensor_src, uint64_t(index));
+        return;
+    }
 
     Metadata md = *(Metadata*)pcs.metadata;
     uint* strides_out = (uint*)md.strides_out;
