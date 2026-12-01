@@ -59,6 +59,7 @@ struct OpInfo {
     std::array<uint8_t, MAX_PUSH_CONSTANT_BYTES> pushConstantData{};
     size_t pushConstantSize = 0;
     uint32_t groupX = 1, groupY = 1, groupZ = 1;
+    uint32_t baseX = 0;
 
     // copy
     VkBuffer srcBuffer = VK_NULL_HANDLE;
@@ -82,7 +83,8 @@ public:
         const PushConstants& pushConstants,
         at::TensorList readTensors,
         at::TensorList writeTensors,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ,
+        uint32_t baseX = 0
     );
 
     void dispatchCopy(
@@ -142,7 +144,8 @@ private:
         const PushConstants& pushConstants,
         at::TensorList readTensors,
         at::TensorList writeTensors,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ,
+        uint32_t baseX = 0
     );
     void submit();
     uint64_t registerMetadata(const Metadata& metadata);
@@ -152,13 +155,14 @@ private:
     std::mutex cache_mutex_;
     std::unordered_map<uint64_t, uint32_t> binaryIndex;
     std::vector<std::unordered_map<uint32_t, std::unordered_map<std::string, ShaderSubmitInfo, SpecializationKeyHash, std::equal_to<>>>> shaderCache;
+    std::vector<std::unordered_map<uint32_t, std::unordered_map<std::string, ShaderSubmitInfo, SpecializationKeyHash, std::equal_to<>>>> dispatchBaseCache;
     std::vector<VkShaderModule> shaderModuleCache;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
 
-    ShaderSubmitInfo allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec);
+    ShaderSubmitInfo allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase = false);
     VkShaderModule allocateShaderModule(uint32_t binary);
     
-    VkPipeline createPipeline(uint32_t binary, VkShaderModule shaderModule, uint32_t subgroupSize, const SpecializationArgs& spec);
+    VkPipeline createPipeline(uint32_t binary, VkShaderModule shaderModule, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase);
     void displayPipelineStatistics(VkPipeline pipeline);
     void clearCache();
 };
