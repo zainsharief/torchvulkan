@@ -18,11 +18,18 @@ import helpers.attention;
 [[vk::constant_id(12)]] public const uint SMEM_T = 1;
 [[vk::constant_id(13)]] public const uint SMEM_A = 1;
 [[vk::constant_id(14)]] public const uint S_COLS = 1;
-[[vk::constant_id(15)]] public const uint O_COLS = 1;
+[[vk::constant_id(15)]] public const uint O_FRAGS = 1;
 [[vk::constant_id(16)]] public const uint SPLITS = 1;
 [[vk::constant_id(17)]] public const uint SPLIT_KEYS = 0;
 [[vk::constant_id(18)]] public const uint MODE = 1;
 [[vk::constant_id(19)]] public const uint FRAGS = 1;
+[[vk::constant_id(20)]] public const uint VG = 1;
+[[vk::constant_id(21)]] public const uint RB = 1;
+[[vk::constant_id(22)]] public const uint SCB = 1;
+[[vk::constant_id(23)]] public const uint OCB = 1;
+[[vk::constant_id(24)]] public const uint S_FRAGS = 1;
+[[vk::constant_id(25)]] public const uint Q_FRAGS = 1;
+[[vk::constant_id(26)]] public const uint MMA_WARPS = 1;
 
 // Slang can't size a CoopMat by a spec constant: scripts/splice_coop_dims.py swaps this placeholder for BLOCK_SIZE,
 // so it must only appear in the typealiases below
@@ -44,7 +51,7 @@ public struct SharedT<T>
     public static groupshared T smem[SMEM_T];
 }
 
-// Accum: the block's scores, then its P V, as [BR][max(BC, DVP) + PAD]; then WG reduction slots
+// Accum: the block's scores [BR][BC + PAD], each row's alpha across a block [BR][BLOCK_SIZE], then WG reduction slots
 public struct SharedA<A>
 {
     public static groupshared A smem[SMEM_A];
@@ -85,22 +92,45 @@ void attentionCoop<T : ITorchVulkan & ICoopElement>(uint3 wg, uint t, AttentionP
     const uint QW = DP + PAD;
     const uint KVW = (DP > DVP ? DP : DVP) + PAD;
     const uint PW = BC + PAD;
-    const uint SW = (BC > DVP ? BC : DVP) + PAD;
+    const uint SW = BC + PAD;
     uint kv_off = BR * QW;
     uint p_off = kv_off + BC * KVW;
-    uint red_off = BR * SW;
+    uint alpha_off = BR * SW;
+    uint red_off = alpha_off + BR * BLOCK_SIZE;
 
     loadBlock<T>(t, (T*)pcs.q, q_base, pcs.q_row, row0, pcs.L, BR, D, DP, 0, QW);
 
+    // softmax: TPR threads share a row, each holding S_COLS of its keys
     const uint TPR = WG / BR;
     uint sr = t / TPR;
     uint sj = t % TPR;
-    uint warp = t / SUBGROUP_SIZE;
-    uint warps = WG / SUBGROUP_SIZE;
     uint row = row0 + sr;
 
-    A o[O_COLS];
-    [unroll] for (uint i = 0; i < O_COLS; i++) o[i] = A.ext_zero();
+    // products: VG subgroups share RB row blocks, each taking SCB of the key blocks and OCB of the value blocks; the
+    // subgroups past MMA_WARPS only load and take part in the softmax
+    uint lane = t % SUBGROUP_SIZE;
+    uint warp = t / SUBGROUP_SIZE;
+    bool mma = warp < MMA_WARPS;
+    uint rb0 = mma ? (warp / VG) * RB : 0;
+    uint sb0 = (warp % VG) * SCB;
+    uint vb0 = (warp % VG) * OCB;
+
+    // the query's fragments stay in registers when Q_FRAGS covers them, else each tile reloads them from shared
+    const uint KQ = DP / BLOCK_SIZE;
+    const bool q_held = Q_FRAGS == RB * KQ;
+    FragmentA<T> qf[Q_FRAGS];
+    GroupMemoryBarrierWithGroupSync();
+    if (q_held && mma)
+    {
+        [unroll] for (uint i = 0; i < RB; i++)
+        {
+            [unroll] for (uint g = 0; g < KQ; g++)
+                qf[i * KQ + g] = qf[i * KQ + g].Load<linalg::CoopMatMatrixLayout.RowMajor>(SharedT<T>.smem, (rb0 + i) * BLOCK_SIZE * QW + g * BLOCK_SIZE, QW);
+        }
+    }
+
+    Accumulator<A> o[O_FRAGS];
+    [unroll] for (uint i = 0; i < O_FRAGS; i++) o[i] = Accumulator<A>(A.ext_zero());
     A lowest = maskedScore<A>();
     A scale = A.castFromF32(pcs.scale);
     A m = lowest;
@@ -121,21 +151,31 @@ void attentionCoop<T : ITorchVulkan & ICoopElement>(uint3 wg, uint t, AttentionP
         loadBlock<T>(t, (T*)pcs.k, k_base, pcs.k_row, c0, pcs.S, BC, D, DP, kv_off, KVW);
         GroupMemoryBarrierWithGroupSync();
 
-        uint blocks_c = BC / BLOCK_SIZE;
-        for (uint f = warp; f < (BR / BLOCK_SIZE) * blocks_c; f += warps)
+        if (mma)
         {
-            uint rb = f / blocks_c;
-            uint cb = f % blocks_c;
-            Accumulator<A> acc = Accumulator<A>(A.ext_zero());
-            for (uint ks = 0; ks < DP; ks += BLOCK_SIZE)
+        Accumulator<A> s_acc[S_FRAGS];
+        [unroll] for (uint i = 0; i < S_FRAGS; i++) s_acc[i] = Accumulator<A>(A.ext_zero());
+        [unroll] for (uint g = 0; g < KQ; g++)
+        {
+            uint ks = g * BLOCK_SIZE;
+            FragmentA<T> fa[RB];
+            [unroll] for (uint i = 0; i < RB; i++)
             {
-                FragmentA<T> fa;
-                fa = fa.Load<linalg::CoopMatMatrixLayout.RowMajor>(SharedT<T>.smem, rb * BLOCK_SIZE * QW + ks, QW);
-                FragmentB<T> fb;
-                fb = fb.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(SharedT<T>.smem, kv_off + cb * BLOCK_SIZE * KVW + ks, KVW);
-                acc = linalg::coopMatMulAdd<A, false>(fa, fb, acc);
+                if (q_held) fa[i] = qf[i * KQ + g];
+                else fa[i] = fa[i].Load<linalg::CoopMatMatrixLayout.RowMajor>(SharedT<T>.smem, (rb0 + i) * BLOCK_SIZE * QW + ks, QW);
             }
-            acc.Store<linalg::CoopMatMatrixLayout.RowMajor>(SharedA<A>.smem, rb * BLOCK_SIZE * SW + cb * BLOCK_SIZE, SW);
+            [unroll] for (uint j = 0; j < SCB; j++)
+            {
+                FragmentB<T> fb;
+                fb = fb.Load<linalg::CoopMatMatrixLayout.ColumnMajor>(SharedT<T>.smem, kv_off + (sb0 + j) * BLOCK_SIZE * KVW + ks, KVW);
+                [unroll] for (uint i = 0; i < RB; i++) s_acc[i * SCB + j] = linalg::coopMatMulAdd<A, false>(fa[i], fb, s_acc[i * SCB + j]);
+            }
+        }
+        [unroll] for (uint i = 0; i < RB; i++)
+        {
+            [unroll] for (uint j = 0; j < SCB; j++)
+                s_acc[i * SCB + j].Store<linalg::CoopMatMatrixLayout.RowMajor>(SharedA<A>.smem, (rb0 + i) * BLOCK_SIZE * SW + (sb0 + j) * BLOCK_SIZE, SW);
+        }
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -172,28 +212,31 @@ void attentionCoop<T : ITorchVulkan & ICoopElement>(uint3 wg, uint t, AttentionP
         }
         l = l * alpha + sum;
         m = m_new;
-        [unroll] for (uint i = 0; i < O_COLS; i++) o[i] = o[i] * alpha;
+        // each row's alpha across a block's columns, which the output fragments scale by
+        [unroll] for (uint i = 0; i < BLOCK_SIZE / TPR; i++) SharedA<A>.smem[alpha_off + sr * BLOCK_SIZE + sj + i * TPR] = alpha;
         GroupMemoryBarrierWithGroupSync();
 
-        uint blocks_v = DVP / BLOCK_SIZE;
-        for (uint f = warp; f < (BR / BLOCK_SIZE) * blocks_v; f += warps)
+        if (mma)
         {
-            uint rb = f / blocks_v;
-            uint vb = f % blocks_v;
-            Accumulator<A> acc = Accumulator<A>(A.ext_zero());
-            for (uint ks = 0; ks < BC; ks += BLOCK_SIZE)
-            {
-                FragmentA<T> fa;
-                fa = fa.Load<linalg::CoopMatMatrixLayout.RowMajor>(SharedT<T>.smem, p_off + rb * BLOCK_SIZE * PW + ks, PW);
-                FragmentB<T> fb;
-                fb = fb.Load<linalg::CoopMatMatrixLayout.RowMajor>(SharedT<T>.smem, kv_off + ks * KVW + vb * BLOCK_SIZE, KVW);
-                acc = linalg::coopMatMulAdd<A, false>(fa, fb, acc);
-            }
-            acc.Store<linalg::CoopMatMatrixLayout.RowMajor>(SharedA<A>.smem, rb * BLOCK_SIZE * SW + vb * BLOCK_SIZE, SW);
+        [unroll] for (uint i = 0; i < RB; i++)
+        {
+            Accumulator<A> scaled;
+            scaled = scaled.Load<linalg::CoopMatMatrixLayout.RowMajor>(SharedA<A>.smem, alpha_off + (rb0 + i) * BLOCK_SIZE * BLOCK_SIZE, BLOCK_SIZE);
+            [unroll] for (uint j = 0; j < OCB; j++) o[i * OCB + j] = o[i * OCB + j] * scaled;
         }
-        GroupMemoryBarrierWithGroupSync();
-
-        [unroll] for (uint i = 0; i < O_COLS; i++) o[i] = o[i] + SharedA<A>.smem[sr * SW + sj + i * TPR];
+        for (uint ks = 0; ks < BC; ks += BLOCK_SIZE)
+        {
+            FragmentA<T> fa[RB];
+            [unroll] for (uint i = 0; i < RB; i++)
+                fa[i] = fa[i].Load<linalg::CoopMatMatrixLayout.RowMajor>(SharedT<T>.smem, p_off + (rb0 + i) * BLOCK_SIZE * PW + ks, PW);
+            [unroll] for (uint j = 0; j < OCB; j++)
+            {
+                FragmentB<T> fb;
+                fb = fb.Load<linalg::CoopMatMatrixLayout.RowMajor>(SharedT<T>.smem, kv_off + ks * KVW + (vb0 + j) * BLOCK_SIZE, KVW);
+                [unroll] for (uint i = 0; i < RB; i++) o[i * OCB + j] = linalg::coopMatMulAdd<A, false>(fa[i], fb, o[i * OCB + j]);
+            }
+        }
+        }
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -204,22 +247,39 @@ void attentionCoop<T : ITorchVulkan & ICoopElement>(uint3 wg, uint t, AttentionP
     bool attended = A.ext_gt(total, A.ext_zero());
 
     // a row that attends to nothing gets a logsumexp of +inf
-    if (sj == 0 && row < pcs.L)
+    if (sj == 0)
     {
-        ((A*)pcs.lse)[(z * pcs.heads + h) * pcs.L + row] = attended ? m + A.ext_log(total) : positiveInfinity<A>();
+        if (row < pcs.L) ((A*)pcs.lse)[(z * pcs.heads + h) * pcs.L + row] = attended ? m + A.ext_log(total) : positiveInfinity<A>();
+        SharedA<A>.smem[alpha_off + sr] = attended ? A.ext_one() / total : A.ext_zero();
     }
+    GroupMemoryBarrierWithGroupSync();
 
+    // each subgroup writes its fragments out through a square of the scores' space
     uint out_base = z * pcs.out_batch + h * pcs.out_head;
-    [unroll] for (uint i = 0; i < O_COLS; i++)
+    uint scratch = warp * BLOCK_SIZE * BLOCK_SIZE;
+    if (mma)
     {
-        uint d = sj + i * TPR;
-        A value = attended ? o[i] / total : A.ext_zero();
-        if (row < pcs.L && d < DV)
+    [unroll] for (uint i = 0; i < RB; i++)
+    {
+        [unroll] for (uint j = 0; j < OCB; j++)
         {
-            uint index = out_base + row * pcs.out_row + d;
-            if (SPLITS > 1) ((A*)pcs.out)[index] = value;
-            else ((T*)pcs.out)[index] = T.fromAccum(value);
+            o[i * OCB + j].Store<linalg::CoopMatMatrixLayout.RowMajor>(SharedA<A>.smem, scratch, BLOCK_SIZE);
+            GroupMemoryBarrierWithWaveSync();
+            for (uint e = lane; e < BLOCK_SIZE * BLOCK_SIZE; e += SUBGROUP_SIZE)
+            {
+                uint r = (rb0 + i) * BLOCK_SIZE + e / BLOCK_SIZE;
+                uint d = (vb0 + j) * BLOCK_SIZE + e % BLOCK_SIZE;
+                A value = SharedA<A>.smem[scratch + e] * SharedA<A>.smem[alpha_off + r];
+                if (row0 + r < pcs.L && d < DV)
+                {
+                    uint index = out_base + (row0 + r) * pcs.out_row + d;
+                    if (SPLITS > 1) ((A*)pcs.out)[index] = value;
+                    else ((T*)pcs.out)[index] = T.fromAccum(value);
+                }
+            }
+            GroupMemoryBarrierWithWaveSync();
         }
+    }
     }
 }
 

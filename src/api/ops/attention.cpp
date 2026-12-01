@@ -90,10 +90,15 @@ int64_t chunk_rows(const Attention& a)
     int64_t row_elements = a.B * a.Hq * std::max({a.S, a.D, a.Dv});
     // scores, probabilities and two temporaries
     int64_t row_bytes = row_elements * static_cast<int64_t>(c10::elementSize(a.accumulate)) * 4;
-    int64_t budget = static_cast<int64_t>(std::max<size_t>(device->memoryFree() / 2, size_t(64) << 20));
+    // the allocator's cached blocks count as free: else each call's chunks, cached after it, shrink the next call's,
+    // until the device is paging
+    size_t available = device->memoryFree() + device->cache.cachedDeviceBytes();
+    int64_t budget = static_cast<int64_t>(std::max<size_t>(available / 2, size_t(64) << 20));
     int64_t rows = std::max<int64_t>(1, budget / std::max<int64_t>(row_bytes, 1));
     rows = std::min<int64_t>(rows, std::numeric_limits<int32_t>::max() / std::max<int64_t>(row_elements, 1));
-    return std::clamp<int64_t>(rows, 1, std::max<int64_t>(a.L, 1));
+    rows = std::clamp<int64_t>(rows, 1, std::max<int64_t>(a.L, 1));
+    // a power of two, so small changes in free memory keep the same chunks (and their cached blocks and tunings)
+    return int64_t(1) << (log2_ceil(rows + 1) - 1);
 }
 
 // [B, Hq, rows, X] as [B, Hk, group * rows, X]
@@ -121,7 +126,7 @@ at::Tensor expanded_bias(const Attention& a)
     return a.bias.defined() ? a.bias.expand({a.B, a.Hq, a.L, a.S}) : at::Tensor();
 }
 
-std::tuple<at::Tensor, at::Tensor> chunked_forward(const Attention& a, const at::Tensor& out)
+std::tuple<at::Tensor, at::Tensor> chunked_forward(const Attention& a, const at::Tensor& out, int64_t step = 0)
 {
     at::Tensor q = a.q.to(a.accumulate);
     at::Tensor k = a.k.to(a.accumulate);
@@ -130,7 +135,7 @@ std::tuple<at::Tensor, at::Tensor> chunked_forward(const Attention& a, const at:
     at::Tensor lse = at::empty({a.B, a.Hq, a.L}, q.options());
     at::Tensor zero = at::scalar_tensor(0.0, q.options());
 
-    int64_t step = chunk_rows(a);
+    if (step == 0) step = chunk_rows(a);
     for (int64_t r0 = 0; r0 < a.L; r0 += step) {
         int64_t rows = std::min(step, a.L - r0);
         at::Tensor scores = chunk_scores(a, q, k, bias, r0, rows);
@@ -210,20 +215,68 @@ struct AttentionTiling {
     uint32_t block;
     uint32_t subgroup;
     uint32_t splits = 1;
+    uint32_t lanes = 2;
+    uint32_t vg = 1;
 };
 
 AttentionTiling attention_tiling(const TuneConfig& config)
 {
     AttentionTiling t{config[0] == 1, config[1], config[2], config[3], config[4], config[5]};
     if (config.values.size() > 6) t.splits = config[6];
+    if (config.values.size() > 7) t.lanes = config[7];
+    if (config.values.size() > 8) t.vg = config[8];
     return t;
+}
+
+const uint32_t ATTENTION_SIMD_PAD = 1; // must match PAD in attention_simd.slang
+
+// must match how attention_simd.slang's forward splits rows and columns over threads
+struct SimdForwardLayout {
+    uint32_t dp, s_rows, s_cols, o_threads, o_rows, o_cols;
+};
+
+SimdForwardLayout simd_forward_layout(const AttentionTiling& t, uint64_t d, uint64_t dv)
+{
+    SimdForwardLayout s{};
+    s.dp = static_cast<uint32_t>(round_up(d, 4));
+    s.s_rows = t.br * t.lanes / t.wg;
+    s.s_cols = t.bc / t.lanes;
+    uint64_t dv4 = ceil_div(dv, 4);
+    s.o_threads = static_cast<uint32_t>(std::min<uint64_t>(t.wg, uint64_t(1) << (log2_ceil(dv4 + 1) - 1)));
+    s.o_rows = t.br * s.o_threads / t.wg;
+    s.o_cols = static_cast<uint32_t>(ceil_div(dv4, s.o_threads));
+    return s;
+}
+
+bool simd_forward_valid(const AttentionTiling& t, const SimdForwardLayout& s)
+{
+    if (t.wg % t.lanes != 0 || t.br % (t.wg / t.lanes) != 0 || t.bc % t.lanes != 0) return false;
+    if (t.br % (t.wg / s.o_threads) != 0) return false;
+    // past these, the score and output registers spill
+    return s.s_rows * s.s_cols <= 32 && s.o_rows * s.o_cols * 4 <= 64;
+}
+
+// in groups of 4 elements
+uint64_t simd_forward_shared_t(uint64_t br, uint64_t bc, uint64_t dp, uint64_t dv)
+{
+    return br * (dp / 4 + ATTENTION_SIMD_PAD) + bc * (std::max<uint64_t>(dp / 4, ceil_div(dv, 4)) + ATTENTION_SIMD_PAD);
+}
+
+uint64_t simd_forward_shared_p(uint64_t br, uint64_t bc)
+{
+    return br * (bc / 4 + ATTENTION_SIMD_PAD);
+}
+
+uint64_t simd_forward_shared_a(uint64_t br, uint64_t lanes)
+{
+    return br * lanes + br;
 }
 
 // must match the shared offsets in attention_simd.slang
 uint64_t simd_shared(AttentionMode mode, uint64_t br, uint64_t bc, uint64_t d, uint64_t dv)
 {
     switch (mode) {
-        case AttentionMode::FORWARD: return br * (d + 1) + bc * (std::max(d, dv) + 1) + br * (bc + 1) + br;
+        case AttentionMode::FORWARD: break;
         case AttentionMode::BACKWARD_KV: return bc * (d + 1) + bc * (dv + 1) + br * (d + 1) + br * (dv + 1) + 2 * br * (bc + 1) + 2 * br;
         case AttentionMode::BACKWARD_Q: return br * (d + 1) + br * (dv + 1) + bc * (d + 1) + bc * (dv + 1) + br * (bc + 1) + 2 * br;
     }
@@ -236,9 +289,35 @@ uint64_t coop_shared_t(uint64_t br, uint64_t bc, uint64_t dp, uint64_t dvp)
     return br * (dp + ATTENTION_COOP_PAD) + bc * (std::max(dp, dvp) + ATTENTION_COOP_PAD) + br * (bc + ATTENTION_COOP_PAD);
 }
 
-uint64_t coop_shared_a(uint64_t br, uint64_t bc, uint64_t dvp, uint64_t wg)
+uint64_t coop_shared_a(uint64_t br, uint64_t bc, uint64_t block, uint64_t wg)
 {
-    return br * (std::max(bc, dvp) + ATTENTION_COOP_PAD) + wg;
+    return br * (bc + ATTENTION_COOP_PAD) + br * block + wg;
+}
+
+// must match how attention_coop.slang's forward splits fragments over subgroups
+struct CoopForwardLayout {
+    uint32_t rb, scb, ocb, q_frags, mma_warps;
+};
+
+// one row group per row block while there are subgroups for them, so a small br leaves subgroups out of the products
+CoopForwardLayout coop_forward_layout(const AttentionTiling& t, uint64_t dp, uint64_t dvp)
+{
+    uint32_t row_groups = std::min(t.wg / t.subgroup / t.vg, t.br / t.block);
+    CoopForwardLayout c{t.br / (row_groups * t.block), t.bc / t.block / t.vg, static_cast<uint32_t>(dvp / t.block / t.vg), 1, row_groups * t.vg};
+    // the query's fragments stay in registers when they fit beside the accumulators
+    uint32_t q_frags = c.rb * static_cast<uint32_t>(dp / t.block);
+    if ((2 * (c.rb * c.ocb + c.rb * c.scb) + q_frags) * t.block * t.block / t.subgroup <= 256) c.q_frags = q_frags;
+    return c;
+}
+
+bool coop_forward_valid(const AttentionTiling& t, uint64_t dvp)
+{
+    uint32_t subgroups = t.wg / t.subgroup;
+    if (subgroups % t.vg != 0 || t.br % t.block != 0 || (t.br / t.block) % std::min(subgroups / t.vg, t.br / t.block) != 0) return false;
+    if ((t.bc / t.block) % t.vg != 0 || (dvp / t.block) % t.vg != 0) return false;
+    CoopForwardLayout c = coop_forward_layout(t, dvp, dvp);
+    // past these, the accumulators and the softmax's scores spill
+    return (c.rb * c.ocb + c.rb * c.scb) * t.block * t.block / t.subgroup <= 128 && t.bc / (t.wg / t.br) <= 64;
 }
 
 uint64_t coop_backward_shared_t(uint64_t br, uint64_t bc, uint64_t dp, uint64_t dvp)
@@ -320,6 +399,7 @@ TuneDispatch attention_forward_dispatch(
     if (t.coop) {
         uint32_t Dp = static_cast<uint32_t>(round_up(D, t.block));
         uint32_t Dvp = static_cast<uint32_t>(round_up(Dv, t.block));
+        CoopForwardLayout c = coop_forward_layout(t, Dp, Dvp);
         d.key = ShaderKey{torchvulkan::Kernel::ATTENTION_COOP, a.dtype};
         d.subgroupSize = t.subgroup;
         d.spd.push(t.wg)
@@ -335,12 +415,22 @@ TuneDispatch attention_forward_dispatch(
              .push(static_cast<uint32_t>(a.causal))
              .push(t.block)
              .push(static_cast<uint32_t>(coop_shared_t(t.br, t.bc, Dp, Dvp)))
-             .push(static_cast<uint32_t>(coop_shared_a(t.br, t.bc, Dvp, t.wg)))
+             .push(static_cast<uint32_t>(coop_shared_a(t.br, t.bc, t.block, t.wg)))
              .push(t.bc / (t.wg / t.br)) // S_COLS
-             .push(Dvp / (t.wg / t.br)) // O_COLS
+             .push(c.rb * c.ocb) // O_FRAGS
              .push(t.splits)
-             .push(keys);
+             .push(keys)
+             .push(uint32_t(1)) // MODE
+             .push(uint32_t(1)) // FRAGS
+             .push(t.vg)
+             .push(c.rb)
+             .push(c.scb)
+             .push(c.ocb)
+             .push(c.rb * c.scb) // S_FRAGS
+             .push(c.q_frags)
+             .push(c.mma_warps);
     } else {
+        SimdForwardLayout s = simd_forward_layout(t, D, Dv);
         d.key = ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD, a.dtype};
         d.subgroupSize = get_device_context(a.q)->default_subgroup_size;
         d.spd.push(static_cast<uint32_t>(AttentionMode::FORWARD))
@@ -352,11 +442,20 @@ TuneDispatch attention_forward_dispatch(
              .push(static_cast<uint32_t>(a.group))
              .push(static_cast<uint32_t>(a.bias.defined()))
              .push(static_cast<uint32_t>(a.causal))
-             .push(static_cast<uint32_t>(simd_shared(AttentionMode::FORWARD, t.br, t.bc, D, Dv)))
-             .push(static_cast<uint32_t>(ceil_div(t.br * Dv, t.wg))) // ACC_A
+             .push(static_cast<uint32_t>(simd_forward_shared_a(t.br, t.lanes)))
+             .push(uint32_t(1)) // ACC_A
              .push(uint32_t(1)) // ACC_B
              .push(t.splits)
-             .push(keys);
+             .push(keys)
+             .push(s.dp)
+             .push(t.lanes)
+             .push(s.s_rows)
+             .push(s.s_cols)
+             .push(s.o_threads)
+             .push(s.o_rows)
+             .push(s.o_cols)
+             .push(static_cast<uint32_t>(simd_forward_shared_t(t.br, t.bc, s.dp, Dv)))
+             .push(static_cast<uint32_t>(simd_forward_shared_p(t.br, t.bc)));
     }
 
     push_forward_constants(d.pcs, a, out, lse, b0, t.splits);
@@ -422,6 +521,30 @@ double merge_ns(const Attention& a, int64_t splits)
     return cache.emplace(key, ns).first->second;
 }
 
+// wall time of the chunked path, timed once per tuning bucket: with matmuls fast enough it beats a fused kernel whose
+// tiles are small (a large head dim in little shared memory)
+double chunked_ns(const Attention& a)
+{
+    static std::mutex mutex;
+    static std::map<std::vector<int64_t>, double> cache;
+    DeviceContext* device = get_device_context(a.q);
+    const std::vector<int64_t> key{reinterpret_cast<int64_t>(device), static_cast<int64_t>(a.dtype), static_cast<int64_t>(attention_tune_key(a))};
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second;
+
+    // both runs take the same chunks (they follow free memory), so the first tunes every matmul the second times
+    at::Tensor out = attention_output(a);
+    int64_t step = chunk_rows(a);
+    chunked_forward(a, out, step);
+    device->flush();
+    const auto start = std::chrono::steady_clock::now();
+    chunked_forward(a, out, step);
+    device->flush();
+    const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+    return cache.emplace(key, ns).first->second;
+}
+
 std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
 {
     DeviceContext* device = get_device_context(a.q);
@@ -453,29 +576,36 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     space.params = {
         {"kernel", kernels},
         {"wg", {64, 128, 256}},
-        {"br", {8, 16, 32, 64}},
-        {"bc", {16, 32, 64}},
+        {"br", {8, 16, 32, 64, 128}},
+        {"bc", {16, 32, 64, 128}},
         {"block", blocks},
         {"subgroup", subgroup_size_options(device)},
         {"splits", {1, 2, 4, 8, 16, 32}},
+        {"lanes", {2, 4, 8, 16}},
+        {"vg", {1, 2, 4, 8}},
     };
     space.kernel_param = 0;
     space.valid = [&](const TuneConfig& config) {
         AttentionTiling t = attention_tiling(config);
-        if (t.wg > max_threads || t.bc > t.wg || t.br > t.wg) return false;
+        if (t.wg > max_threads || (!t.coop && t.bc > t.wg) || t.br > t.wg) return false;
         if (t.splits > 1 && ((t.splits - 1) * split_keys(a, t) >= a.S || t.splits > limits.maxComputeWorkGroupCount[2])) return false;
         if (t.br > std::max<uint64_t>(2 * max_l, 8) || ceil_div(a.L, t.br) > limits.maxComputeWorkGroupCount[0]) return false;
         if (!t.coop) {
             // the SIMD kernel takes only the first option of the cooperative-matrix params
-            if (t.block != blocks.front() || t.subgroup != device->min_subgroup_size) return false;
-            return a_bytes * simd_shared(AttentionMode::FORWARD, t.br, t.bc, a.D, a.Dv) <= limits.maxComputeSharedMemorySize;
+            if (t.block != blocks.front() || t.subgroup != device->min_subgroup_size || t.vg != 1) return false;
+            SimdForwardLayout s = simd_forward_layout(t, a.D, a.Dv);
+            if (!simd_forward_valid(t, s)) return false;
+            uint64_t a_elements = 4 * simd_forward_shared_p(t.br, t.bc) + simd_forward_shared_a(t.br, t.lanes);
+            return 4 * t_bytes * simd_forward_shared_t(t.br, t.bc, s.dp, a.Dv) + a_bytes * a_elements <= limits.maxComputeSharedMemorySize;
         }
+        if (t.lanes != 2) return false;
         uint32_t row_threads = t.wg / t.br;
         if (t.wg % t.subgroup != 0 || t.wg % t.br != 0 || t.br % t.block != 0 || t.bc % t.block != 0) return false;
         if (t.bc % row_threads != 0 || row_threads > t.block || !fits_workgroup_size(device, t.wg, t.subgroup)) return false;
         uint64_t Dp = round_up(a.D, t.block);
         uint64_t Dvp = round_up(a.Dv, t.block);
-        return t_bytes * coop_shared_t(t.br, t.bc, Dp, Dvp) + a_bytes * coop_shared_a(t.br, t.bc, Dvp, t.wg) <= limits.maxComputeSharedMemorySize;
+        if (!coop_forward_valid(t, Dvp)) return false;
+        return t_bytes * coop_shared_t(t.br, t.bc, Dp, Dvp) + a_bytes * coop_shared_a(t.br, t.bc, t.block, t.wg) <= limits.maxComputeSharedMemorySize;
     };
 
     // split keys write each split's output and logsumexp in the accumulate dtype, merged after
@@ -497,15 +627,25 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
             return d;
         }
     );
-    if (config.empty()) return std::nullopt;
+    if (config.empty() || (config.ns > 0 && chunked_ns(a) < config.ns)) return std::nullopt;
 
     AttentionTiling tiling = attention_tiling(config);
     auto [partial_out, partial_lse] = targets(tiling);
 
     // the batch (times the splits) is the grid's z dimension, so it goes in chunks of the device's limit
     int64_t max_batch = limits.maxComputeWorkGroupCount[2] / tiling.splits;
+    // a dispatch too slow for one submission runs as slices of its query-row blocks, each submitted alone
+    int64_t row_blocks = ceil_div(a.L, tiling.br);
+    int64_t slices = std::clamp<int64_t>(static_cast<int64_t>(std::ceil(config.ns / MAX_DISPATCH_NS)), 1, row_blocks);
+    int64_t per_slice = ceil_div(row_blocks, slices);
     for (int64_t b0 = 0; b0 < a.B; b0 += max_batch) {
-        dispatch_tuned_shader(device, attention_forward_dispatch(a, config, partial_out, partial_lse, b0, std::min(max_batch, a.B - b0)));
+        for (int64_t x0 = 0; x0 < row_blocks; x0 += per_slice) {
+            TuneDispatch d = attention_forward_dispatch(a, config, partial_out, partial_lse, b0, std::min(max_batch, a.B - b0));
+            d.baseX = static_cast<uint32_t>(x0);
+            d.groupX = static_cast<uint32_t>(std::min(per_slice, row_blocks - x0));
+            dispatch_tuned_shader(device, d);
+            if (slices > 1) device->flush();
+        }
     }
     if (tiling.splits > 1) merge_splits(a, tiling.splits, partial_out, partial_lse, out, lse);
     return std::make_tuple(out, lse);

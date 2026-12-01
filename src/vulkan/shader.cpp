@@ -33,6 +33,7 @@ VulkanShaderManager::VulkanShaderManager(DeviceContext* device)
     }
 
     shaderCache.resize(torchvulkan::NUM_SHADER_BINARIES);
+    dispatchBaseCache.resize(torchvulkan::NUM_SHADER_BINARIES);
     shaderModuleCache.assign(torchvulkan::NUM_SHADER_BINARIES, VK_NULL_HANDLE);
 
     metadata_buffer = std::make_unique<VulkanBuffer>(device);
@@ -129,14 +130,15 @@ OpInfo* VulkanShaderManager::buildComputeOp(
     const PushConstants& pushConstants,
     at::TensorList readTensors,
     at::TensorList writeTensors,
-    uint32_t groupX, uint32_t groupY, uint32_t groupZ)
+    uint32_t groupX, uint32_t groupY, uint32_t groupZ,
+    uint32_t baseX)
 {
     const VkPhysicalDeviceLimits& limits = device->properties.limits;
-    if (groupX > limits.maxComputeWorkGroupCount[0] && groupY == 1 && groupZ == 1) {
+    if (baseX == 0 && groupX > limits.maxComputeWorkGroupCount[0] && groupY == 1 && groupZ == 1) {
         groupY = (groupX + GROUP_ROW - 1) / GROUP_ROW;
         groupX = GROUP_ROW;
     }
-    TORCH_CHECK(groupX <= limits.maxComputeWorkGroupCount[0] && groupY <= limits.maxComputeWorkGroupCount[1] && groupZ <= limits.maxComputeWorkGroupCount[2],
+    TORCH_CHECK(baseX + uint64_t(groupX) <= limits.maxComputeWorkGroupCount[0] && groupY <= limits.maxComputeWorkGroupCount[1] && groupZ <= limits.maxComputeWorkGroupCount[2],
         "torchvulkan [ERROR]: ", torchvulkan::KERNEL_NAMES[static_cast<size_t>(key.kernel)], " needs ", groupX, " x ", groupY, " x ", groupZ,
         " workgroups, but the device allows at most ", limits.maxComputeWorkGroupCount[0], " x ", limits.maxComputeWorkGroupCount[1], " x ",
         limits.maxComputeWorkGroupCount[2], "."
@@ -144,7 +146,7 @@ OpInfo* VulkanShaderManager::buildComputeOp(
     TORCH_CHECK(pushConstants.size <= MAX_PUSH_CONSTANT_BYTES, "torchvulkan [ERROR]: Push constants exceeded ", MAX_PUSH_CONSTANT_BYTES, " bytes!");
 
     uint32_t binary = resolveBinary(key);
-    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants);
+    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants, baseX > 0);
 
     OpInfo* info = new OpInfo();
     info->type = OpType::COMPUTE;
@@ -153,6 +155,7 @@ OpInfo* VulkanShaderManager::buildComputeOp(
     info->groupX = groupX;
     info->groupY = groupY;
     info->groupZ = groupZ;
+    info->baseX = baseX;
     info->pushConstantSize = pushConstants.size;
     if (pushConstants.size > 0) std::memcpy(info->pushConstantData.data(), pushConstants.data, pushConstants.size);
 
@@ -185,9 +188,10 @@ void VulkanShaderManager::dispatchShader(
     const PushConstants& pushConstants,
     at::TensorList readTensors,
     at::TensorList writeTensors,
-    uint32_t groupX, uint32_t groupY, uint32_t groupZ)
+    uint32_t groupX, uint32_t groupY, uint32_t groupZ,
+    uint32_t baseX)
 {
-    OpInfo* info = buildComputeOp(key, subgroupSize, specConstants, pushConstants, readTensors, writeTensors, groupX, groupY, groupZ);
+    OpInfo* info = buildComputeOp(key, subgroupSize, specConstants, pushConstants, readTensors, writeTensors, groupX, groupY, groupZ, baseX);
 
     std::lock_guard<std::mutex> lock(record_mutex_);
     if (pushConstants.metadata != nullptr) {
@@ -290,10 +294,12 @@ double VulkanShaderManager::getTimestamp(
     if (submit_result != VK_SUCCESS) {
         device->cache.deleteCommandBuffer(cmd);
         device->cache.deleteFence(fence);
+        TORCH_CHECK(submit_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). This may be fixed by increasing the GPU watchdog timeout.");
         TORCH_CHECK(false, "torchvulkan [ERROR]: vkQueueSubmit failed with VkResult ", submit_result, ".");
     }
 
     VkResult wait_result = device->device_table.vkWaitForFences(device->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    TORCH_CHECK(wait_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). This may be fixed by increasing the GPU watchdog timeout.");
     TORCH_CHECK(wait_result == VK_SUCCESS, "torchvulkan [ERROR]: Wait for fence failed with VkResult ", wait_result, ".");
     device->cache.deleteCommandBuffer(cmd);
     device->cache.deleteFence(fence);
@@ -370,22 +376,23 @@ uint32_t VulkanShaderManager::resolveBinary(ShaderKey key) const
     TORCH_CHECK(false, "torchvulkan [ERROR]: no ", kernel, " shader was compiled for ", key.dtype, " -> ", key.dtype2, " on this device.");
 }
 
-ShaderSubmitInfo VulkanShaderManager::allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec)
+ShaderSubmitInfo VulkanShaderManager::allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase)
 {
+    auto& cache = dispatchBase ? dispatchBaseCache : shaderCache;
     VkShaderModule shaderModule;
     {
         std::lock_guard<std::mutex> lock(cache_mutex_);
-        auto& shaderMap = shaderCache[binary][subgroupSize];
+        auto& shaderMap = cache[binary][subgroupSize];
         auto it = shaderMap.find(spec.key);
         if (it != shaderMap.end()) return it->second;
         shaderModule = allocateShaderModule(binary);
     }
 
     // the driver compiles outside the lock, so pipelines can be built on several threads at once
-    VkPipeline pipeline = createPipeline(binary, shaderModule, subgroupSize, spec);
+    VkPipeline pipeline = createPipeline(binary, shaderModule, subgroupSize, spec, dispatchBase);
 
     std::lock_guard<std::mutex> lock(cache_mutex_);
-    auto [it, inserted] = shaderCache[binary][subgroupSize].try_emplace(std::string(spec.key), ShaderSubmitInfo{pipeline, pipelineLayout});
+    auto [it, inserted] = cache[binary][subgroupSize].try_emplace(std::string(spec.key), ShaderSubmitInfo{pipeline, pipelineLayout});
     // another thread built the same pipeline meanwhile: keep theirs
     if (!inserted) device->device_table.vkDestroyPipeline(device->device, pipeline, nullptr);
     return it->second;
@@ -415,7 +422,7 @@ VkShaderModule VulkanShaderManager::allocateShaderModule(uint32_t binary)
     return shaderModule;
 }
 
-VkPipeline VulkanShaderManager::createPipeline(uint32_t binary, VkShaderModule shaderModule, uint32_t subgroupSize, const SpecializationArgs& spec)
+VkPipeline VulkanShaderManager::createPipeline(uint32_t binary, VkShaderModule shaderModule, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase)
 {
     std::vector<VkSpecializationMapEntry> mapEntries(spec.numConstants);
     size_t totalSize = 0;
@@ -447,7 +454,7 @@ VkPipeline VulkanShaderManager::createPipeline(uint32_t binary, VkShaderModule s
         stageInfo.pNext = &requiredSize;
     }
 
-    VkPipelineCreateFlags flags = 0;
+    VkPipelineCreateFlags flags = dispatchBase ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0;
     const bool capturePipelineStatistics = device->support_pipeline_statistics && VulkanContext::Instance().profilingEnabled();
     if (capturePipelineStatistics) flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 
@@ -507,12 +514,15 @@ void VulkanShaderManager::displayPipelineStatistics(VkPipeline pipeline)
 
 void VulkanShaderManager::clearCache()
 {
-    for (auto& bySubgroup : shaderCache)
+    for (auto* cache : {&shaderCache, &dispatchBaseCache})
     {
-        for (auto& [size, shaderMap] : bySubgroup) {
-            for (auto& [key, info] : shaderMap) device->device_table.vkDestroyPipeline(device->device, info.pipeline, nullptr);
+        for (auto& bySubgroup : *cache)
+        {
+            for (auto& [size, shaderMap] : bySubgroup) {
+                for (auto& [key, info] : shaderMap) device->device_table.vkDestroyPipeline(device->device, info.pipeline, nullptr);
+            }
+            bySubgroup.clear();
         }
-        bySubgroup.clear();
     }
 
     for (VkShaderModule shaderModule : shaderModuleCache) {

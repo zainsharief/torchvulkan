@@ -183,7 +183,8 @@ bool matmul_simd_fits(DeviceContext* device, c10::ScalarType compute_type, uint3
     bool emulated_int = at::isIntegralType(compute_type, /*includeBool=*/true) &&
         device->dtype_mode[static_cast<size_t>(compute_type)] == torchvulkan::DtypeMode::EMULATED;
     size_t element = emulated_int ? std::max<size_t>(4, c10::elementSize(compute_type)) : c10::elementSize(compute_type);
-    uint64_t shared_bytes = element * ((tile_m * (MATMUL_TILE_K + 1)) + (MATMUL_TILE_K * MATMUL_TILE_N));
+    // must match smemA and smemB in matmul_simd.slang
+    uint64_t shared_bytes = element * ((MATMUL_TILE_K * (tile_m + 4)) + (MATMUL_TILE_K * MATMUL_TILE_N));
     uint64_t max_m = uint64_t(1) << log2_ceil(M);
     uint64_t max_n = uint64_t(1) << log2_ceil(N);
     if (MATMUL_WG * MATMUL_WG > limits.maxComputeWorkGroupInvocations || shared_bytes > limits.maxComputeSharedMemorySize) return false;
