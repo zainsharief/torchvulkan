@@ -1,0 +1,33 @@
+--- a/portable_int8.py
++++ b/portable_int8.py
+@@ -70,11 +70,30 @@
+     return h
+
+
++_NIBBLE_TABLES = {}
++def _nibble_table(device):
++    key = str(device)
++    if key not in _NIBBLE_TABLES:
++        words = []
++        for byte in range(256):
++            lo, hi = byte & 15, byte >> 4
++            lo = lo - 16 if lo >= 8 else lo
++            hi = hi - 16 if hi >= 8 else hi
++            word = (lo & 255) | ((hi & 255) << 8)
++            words.append(word - 65536 if word >= 32768 else word)
++        _NIBBLE_TABLES[key] = torch.tensor(words, dtype=torch.int16, device=device)
++    return _NIBBLE_TABLES[key]
++
+ def unpack_int4_to_int8(packed, k):
+     """Sign-extend packed two's-complement INT4 codes ``[N, K/2]`` to INT8 ``[N, K]``.
+
+     Byte ``j`` holds element ``2j`` in its low nibble and ``2j + 1`` in its high nibble.
+     """
++    if packed.device.type == "vulkan" and torch._C._dispatch_has_kernel_for_dispatch_key("aten::_unsafe_index.Tensor", "PrivateUse1"):
++        # Every signed byte lies within [-256,255], valid for this 256-word
++        # lookup. Each int16 contains the low/high signed nibbles as two bytes.
++        words = torch.ops.aten._unsafe_index.Tensor(_nibble_table(packed.device), [packed.to(torch.int32)])
++        return words.view(torch.int8).reshape(packed.shape[0], k)
+     fused = _torchvulkan_op(packed.device, "unpack_int4")
+     if fused is not None and packed.dim() == 2:
+         # torchvulkan unpacks in one pass instead of two shifts, a stack and a reshape
