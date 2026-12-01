@@ -16,6 +16,8 @@ def main():
     parser.add_argument('--m', type=int, default=4150)
     parser.add_argument('--k', type=int, default=3072)
     parser.add_argument('--iters', type=int, default=60)
+    parser.add_argument('--sampler-shapes', action='store_true',
+                        help='benchmark the four MOSS sampler K/N pairs; overrides --k')
     args = parser.parse_args()
     cache = Path(args.cache_dir).resolve()
     cache.mkdir(parents=True, exist_ok=True)
@@ -30,10 +32,11 @@ def main():
         'torch': torch.__version__, 'torchvulkan': torchvulkan.__version__,
         'device': torchvulkan.get_device_properties()._asdict(), 'cases': [],
     }
-    for width in [9216, 16384]:
-        g = torch.Generator().manual_seed(args.m + args.k + width)
-        cpu_x = torch.randint(-8, 9, (args.m, args.k), dtype=torch.int8, generator=g)
-        cpu_w = torch.randint(-8, 9, (width, args.k), dtype=torch.int8, generator=g).t()
+    shapes = [(3072, 16384), (8192, 3072), (3072, 9216), (3072, 3072)] if args.sampler_shapes else [(args.k, 9216), (args.k, 16384)]
+    for k, width in shapes:
+        g = torch.Generator().manual_seed(args.m + k + width)
+        cpu_x = torch.randint(-8, 9, (args.m, k), dtype=torch.int8, generator=g)
+        cpu_w = torch.randint(-8, 9, (width, k), dtype=torch.int8, generator=g).t()
         x, w = cpu_x.to('vulkan'), cpu_w.to('vulkan')
         start = time.perf_counter()
         result = torch._int_mm(x, w)
@@ -51,7 +54,7 @@ def main():
             torchvulkan.synchronize()
             times.append((time.perf_counter() - start) * 1000)
         row = {
-            'm': args.m, 'k': args.k, 'n': width, 'first_s': first,
+            'm': args.m, 'k': k, 'n': width, 'first_s': first,
             'median_ms': statistics.median(times), 'min_ms': min(times),
             'cpu_reference_rows': min(args.m, 16), 'cpu_reference_exact': True,
         }

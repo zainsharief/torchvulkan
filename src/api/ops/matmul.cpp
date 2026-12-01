@@ -849,7 +849,7 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
     uint64_t n_align = std::min<uint64_t>(std::countr_zero(static_cast<uint64_t>(N)), 5);
     bool direct_aligned = coop_aligned(a, a_transposed) && coop_aligned(b, b_transposed);
 
-    // params: shape (index into blocks), warps_m, warps_n, frags_m, frags_n, bk, shared, subgroup, pad, kernel
+    // params: shape (index into blocks), warps_m, warps_n, frags_m, frags_n, bk, shared, subgroup, pad, kernel, group_m, stage_buffers
     auto make_dispatch = [&](const TuneConfig& config) {
         if (config[9] == 0) return scalar_dispatch(0, 0);
         CoopTiling t{blocks[config[0]], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
@@ -883,7 +883,9 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
              .push(t.shared)
              .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / vecSize, threads))) // LOADS_B
              .push(config[8]) // PAD
-             .push(block_k);
+             .push(block_k)
+             .push(config[10]) // GROUP_M: workgroup order for B-tile cache reuse
+             .push(config[11]); // INT_STAGE_BUFFERS
         d.pcs.push(get_tensor_address(a))
              .push(get_tensor_address(b))
              .push(get_tensor_address(c))
@@ -921,26 +923,30 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
         {"subgroup", subgroup_size_options(device)},
         {"pad", {0, 16}}, // shared-memory rows stay 16-byte aligned, as coop loads require
         {"kernel", {0, 1}},
+        {"group_m", {1, 4, 8}},
+        {"stage_buffers", {2, 1}},
     };
     space.kernel_param = 9;
     space.valid = [&](const TuneConfig& config) {
         // the scalar kernel takes only the first option of the coop params
         if (config[9] == 0) {
+            if (config[10] != space.params[10].options.front() || config[11] != 2) return false;
             for (size_t i = 0; i < 9; i++) if (config[i] != space.params[i].options.front()) return false;
             return true;
         }
         CoopTiling t{blocks[config[0]], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
         uint32_t block_k = block_ks[config[0]];
         uint64_t pad = config[8];
-        if (!t.shared && pad != space.params[8].options.front()) return false;
+        if (!t.shared && (pad != space.params[8].options.front() || config[11] != 2)) return false;
         uint64_t subgroups = t.warps_m * t.warps_n;
         uint64_t tile_m = coop_tile_m(t);
         uint64_t tile_n = coop_tile_n(t);
+        if (config[10] != 1 && ceil_div(M, tile_m) <= 1) return false;
 
         // must match Shared<T> and EpilogueShared in helpers/gemm_coop.slang (int8 operands, int32 epilogue)
         uint64_t stage_a = a_transposed ? t.bk * (tile_m + pad) : tile_m * (t.bk + pad);
         uint64_t stage_b = b_transposed ? tile_n * (t.bk + pad) : t.bk * (tile_n + pad);
-        uint64_t staged = t.shared ? 2 * (stage_a + stage_b) : tile_m * t.bk + t.bk * tile_n;
+        uint64_t staged = t.shared ? config[11] * (stage_a + stage_b) : tile_m * t.bk + t.bk * tile_n;
         uint64_t shared_bytes = staged + sizeof(int32_t) * subgroups * t.block * t.block;
         // the padded staged rows must stay 16-byte aligned, which an 8-wide int8 tile can miss
         uint64_t row_a = a_transposed ? tile_m + pad : t.bk + pad;
@@ -958,11 +964,28 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
         return round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
     };
 
+    // Reducing the LDS buffer count and enlarging BK/tile dimensions must be
+    // tried together: coordinate descent otherwise has to cross slower tiles
+    // or an invalid (> device LDS limit) intermediate configuration.
+    if (M >= 512 && N >= 512 && K >= 128) {
+        for (uint32_t shape : shape_indices) {
+            for (uint32_t subgroup : subgroup_size_options(device)) {
+                for (uint32_t group : {1u, 4u}) {
+                    space.seeds.push_back(TuneConfig{{shape, 4, 2, 2, 4, 128, 1, subgroup, 16, 1, group, 1}});
+                    space.seeds.push_back(TuneConfig{{shape, 1, 4, 4, 2, 128, 1, subgroup, 16, 1, group, 1}});
+                }
+                // Keep a conventional double-buffered candidate as an early
+                // reference; single buffering is not faster for every tile.
+                space.seeds.push_back(TuneConfig{{shape, 4, 2, 2, 4, 64, 1, subgroup, 16, 1, 1, 2}});
+            }
+        }
+    }
+
     // Separate the lower and upper halves of each power-of-two width bin: they can prefer different tiles.
     // The nonzero high tag also retunes choices cached with the old, coarse width bins.
     uint64_t n_bucket = ((static_cast<uint64_t>(N) * 4 - 1) >> log2_ceil(N));
     uint64_t key = a_transposed | (b_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) |
-        (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46) | (n_bucket << 47);
+        (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46) | (n_bucket << 47) | (uint64_t(1) << 52);
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, key, space, make_dispatch);
     if (config.empty() || config[9] == 0) return run_scalar();
     dispatch_tuned_shader(device, make_dispatch(config));
