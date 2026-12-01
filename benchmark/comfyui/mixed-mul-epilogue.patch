@@ -1,0 +1,17 @@
+--- a/portable_int8.py
++++ b/portable_int8.py
+@@ -121,7 +121,13 @@
+         out = fused(q, w.t(), x_scale, w_scale, bias, out_dtype)
+     else:
+         acc = torch._int_mm(q, w.t())
+-        out = acc.float().mul_(x_scale).mul_(w_scale).to(out_dtype)
++        # Same FP32 multiplies, with conversions performed by mul's loads/stores.
++        tmp = torch.mul(acc, x_scale)
++        if torch.is_grad_enabled() and (tmp.requires_grad or w_scale.requires_grad):
++            out = torch.mul(tmp, w_scale).to(out_dtype)
++        else:
++            out = torch.empty(tmp.shape, device=tmp.device, dtype=out_dtype)
++            torch.mul(tmp, w_scale, out=out)
+         if bias is not None:
+             out = out + bias.to(device=out.device, dtype=out_dtype)
+     return out.reshape(*lead_shape, n)
