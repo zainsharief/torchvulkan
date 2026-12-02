@@ -79,7 +79,7 @@ runs:
           if ((Get-FileHash $out -Algorithm SHA256).Hash -ne $sha256) { throw "SHA-256 mismatch for $out" }
         }
 
-        Get-Verified "https://github.com/pal1000/mesa-dist-win/releases/download/23.3.2/mesa3d-23.3.2-release-msvc.7z" "mesa.7z" "177422ca8985c29007fa6df775f6f72860a08f1d0d9da6c7b50aaddc72c957ba"
+        Get-Verified "https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z" "mesa.7z" "64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1"
         7z x mesa.7z -omesa -y | Out-Null
 
         $lvpJson = (Resolve-Path "mesa\x64\lvp_icd.x86_64.json").Path
