@@ -26,6 +26,9 @@ import helpers.attention;
 [[vk::constant_id(14)]] public const uint SMEM_A = 1;
 [[vk::constant_id(15)]] public const uint Q_FRAGS = 1;   // query columns / BLOCK_SIZE
 [[vk::constant_id(16)]] public const uint O_FRAGS = 1;   // value columns / BLOCK_SIZE
+[[vk::constant_id(17)]] public const uint K_PREFETCH = 1;
+[[vk::constant_id(18)]] public const uint V_PREFETCH = 1;
+[[vk::constant_id(19)]] public const uint PREFETCH = 0; // 0: synchronous, 1: prefetch keys and values
 
 // scripts/splice_coop_dims.py swaps this placeholder for BLOCK_SIZE, so it must only appear in the typealiases below
 static const uint COOP_DIM = 1009;
@@ -151,12 +154,79 @@ void attentionWarp<T : ITorchVulkan & ICoopElement>(uint3 wg, uint t, AttentionP
     // the workgroup's last row bounds the keys a causal block sees
     if (CAUSAL == 1) kv_end = min(kv_end, wg.x * WARPS * BLOCK_SIZE + WARPS * BLOCK_SIZE);
 
+    T next_k[K_PREFETCH];
+    T next_v[V_PREFETCH];
+    if (PREFETCH != 0 && kv_begin < kv_end)
+    {
+        [unroll] for (uint slot = 0; slot < K_PREFETCH; slot++)
+        {
+            uint i = t + slot * WG;
+            uint r = i / DP, d = i % DP;
+            bool inside = i < BC * DP && d < D && kv_begin + r < pcs.S;
+            T value = ((T*)pcs.k)[k_base + min(kv_begin + r, pcs.S - 1) * pcs.k_row + min(d, D - 1)];
+            next_k[slot] = inside ? value : T.ext_zero();
+        }
+        if (PREFETCH != 0)
+        {
+            [unroll] for (uint slot = 0; slot < V_PREFETCH; slot++)
+            {
+                uint i = t + slot * WG;
+                uint r = i / DVP, d = i % DVP;
+                bool inside = i < BC * DVP && d < DV && kv_begin + r < pcs.S;
+                T value = ((T*)pcs.v)[v_base + min(kv_begin + r, pcs.S - 1) * pcs.v_row + min(d, DV - 1)];
+                next_v[slot] = inside ? value : T.ext_zero();
+            }
+        }
+    }
+
     for (uint c0 = kv_begin; c0 < kv_end; c0 += BC)
     {
         GroupMemoryBarrierWithGroupSync();
-        loadRows<T>(t, (T*)pcs.k, k_base, pcs.k_row, c0, pcs.S, BC, D, DP, 0, KW);
-        loadRows<T>(t, (T*)pcs.v, v_base, pcs.v_row, c0, pcs.S, BC, DV, DVP, v_off, VW);
+        if (PREFETCH != 0)
+        {
+            [unroll] for (uint slot = 0; slot < K_PREFETCH; slot++)
+            {
+                uint i = t + slot * WG;
+                if (i < BC * DP) SharedT<T>.smem[(i / DP) * KW + i % DP] = next_k[slot];
+            }
+        }
+        else loadRows<T>(t, (T*)pcs.k, k_base, pcs.k_row, c0, pcs.S, BC, D, DP, 0, KW);
+        if (PREFETCH != 0)
+        {
+            [unroll] for (uint slot = 0; slot < V_PREFETCH; slot++)
+            {
+                uint i = t + slot * WG;
+                if (i < BC * DVP) SharedT<T>.smem[v_off + (i / DVP) * VW + i % DVP] = next_v[slot];
+            }
+        }
+        else loadRows<T>(t, (T*)pcs.v, v_base, pcs.v_row, c0, pcs.S, BC, DV, DVP, v_off, VW);
         GroupMemoryBarrierWithGroupSync();
+
+        // Start the next global loads before this tile's matrix/softmax work.
+        // Registers carry them across the loop; shared memory remains single-buffered.
+        if (PREFETCH != 0 && c0 + BC < kv_end)
+        {
+            uint next = c0 + BC;
+            [unroll] for (uint slot = 0; slot < K_PREFETCH; slot++)
+            {
+                uint i = t + slot * WG;
+                uint r = i / DP, d = i % DP;
+                bool inside = i < BC * DP && d < D && next + r < pcs.S;
+                T value = ((T*)pcs.k)[k_base + min(next + r, pcs.S - 1) * pcs.k_row + min(d, D - 1)];
+                next_k[slot] = inside ? value : T.ext_zero();
+            }
+            if (PREFETCH != 0)
+            {
+                [unroll] for (uint slot = 0; slot < V_PREFETCH; slot++)
+                {
+                    uint i = t + slot * WG;
+                    uint r = i / DVP, d = i % DVP;
+                    bool inside = i < BC * DVP && d < DV && next + r < pcs.S;
+                    T value = ((T*)pcs.v)[v_base + min(next + r, pcs.S - 1) * pcs.v_row + min(d, DV - 1)];
+                    next_v[slot] = inside ? value : T.ext_zero();
+                }
+            }
+        }
 
         // S = Q K^T for the subgroup's rows, into its score block
         [unroll] for (uint cb = 0; cb < BC / BLOCK_SIZE; cb++)

@@ -417,7 +417,8 @@ TuneDispatch attention_forward_dispatch(
     const at::Tensor& out,
     const at::Tensor& lse,
     int64_t b0,
-    int64_t batch)
+    int64_t batch,
+    bool prefetch = false)
 {
     AttentionTiling t = attention_tiling(config);
     uint32_t D = static_cast<uint32_t>(a.D);
@@ -447,7 +448,10 @@ TuneDispatch attention_forward_dispatch(
              .push(static_cast<uint32_t>(warp_shared_t(t.bc, Dp, Dvp, subgroups, t.block)))
              .push(static_cast<uint32_t>(warp_shared_a(t.bc, subgroups, t.block, t.subgroup)))
              .push(Dp / t.block)   // Q_FRAGS
-             .push(Dvp / t.block); // O_FRAGS
+             .push(Dvp / t.block) // O_FRAGS
+             .push(static_cast<uint32_t>(ceil_div(uint64_t(t.bc) * Dp, t.wg)))
+             .push(static_cast<uint32_t>(ceil_div(uint64_t(t.bc) * Dvp, t.wg)))
+             .push(static_cast<uint32_t>(prefetch));
     } else if (t.coop) {
         uint32_t Dp = static_cast<uint32_t>(round_up(D, t.block));
         uint32_t Dvp = static_cast<uint32_t>(round_up(Dv, t.block));
@@ -712,16 +716,29 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     int64_t row_blocks = ceil_div(a.L, tiling.br);
     int64_t slices = std::clamp<int64_t>(static_cast<int64_t>(std::ceil(config.ns / MAX_DISPATCH_NS)), 1, row_blocks);
     int64_t per_slice = ceil_div(row_blocks, slices);
-    for (int64_t b0 = 0; b0 < a.B; b0 += max_batch) {
-        for (int64_t x0 = 0; x0 < row_blocks; x0 += per_slice) {
-            TuneDispatch d = attention_forward_dispatch(a, config, partial_out, partial_lse, b0, std::min(max_batch, a.B - b0));
-            d.baseX = static_cast<uint32_t>(x0);
-            d.groupX = static_cast<uint32_t>(std::min(per_slice, row_blocks - x0));
-            dispatch_tuned_shader(device, d);
-            if (slices > 1) device->flush();
+    auto run = [&](bool prefetch) {
+        for (int64_t b0 = 0; b0 < a.B; b0 += max_batch) {
+            for (int64_t x0 = 0; x0 < row_blocks; x0 += per_slice) {
+                TuneDispatch d = attention_forward_dispatch(a, config, partial_out, partial_lse, b0, std::min(max_batch, a.B - b0), prefetch);
+                d.baseX = static_cast<uint32_t>(x0);
+                d.groupX = static_cast<uint32_t>(std::min(per_slice, row_blocks - x0));
+                dispatch_tuned_shader(device, d);
+                if (slices > 1) device->flush();
+            }
         }
+        if (tiling.splits > 1) merge_splits(a, tiling.splits, partial_out, partial_lse, out, lse);
+    };
+    // Keep the existing tile choice. Register prefetch is a separate, measured
+    // choice: it must not be forced on shapes/devices where it loses occupancy.
+    bool prefetch = false;
+    if (tiling.warp && a.D <= 128 && a.Dv <= 128 && (a.dtype == at::kHalf || a.dtype == at::kBFloat16)) {
+        prefetch = device->tuner->choosePath(
+            ShaderKey{torchvulkan::Kernel::ATTENTION_WARP, a.dtype},
+            attention_tune_key(a) | (uint64_t(1) << 52),
+            {{"synchronous", [&]() { run(false); }}, {"prefetch_kv", [&]() { run(true); }}}
+        ) == 1;
     }
-    if (tiling.splits > 1) merge_splits(a, tiling.splits, partial_out, partial_lse, out, lse);
+    run(prefetch);
     return std::make_tuple(out, lse);
 }
 
