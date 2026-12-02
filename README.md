@@ -40,10 +40,10 @@ Time for one `float16` training step (forward + backward) on the [example](#exam
 | --- | --- | ---: | ---: | ---: |
 | AMD RX 9070 XT | **vulkan** | **14.1 ms** | **150.5 ms** | **53.9 ms** |
 | | ROCm | 9.4 ms | 90.1 ms | 52.7 ms |
-| NVIDIA RTX 3060 | **vulkan** | **52.8 ms** | **422 ms** | **354 ms** |
-| | CUDA | 35.6 ms | 239 ms | 93.3 ms |
-| Apple M3 | **vulkan** | **364 ms** | **2364 ms** | **1465 ms** |
-| | MPS | 310 ms | 3938 ms | 537 ms |
+| NVIDIA RTX 3060 | **vulkan** | **52.8 ms** | **422 ms** | **137 ms** |
+| | CUDA | 35.6 ms | 239 ms | 93.2 ms |
+| Apple M3 | **vulkan** | **364 ms** | **2364 ms** | **546 ms** |
+| | MPS | 310 ms | 3938 ms | 508 ms |
 
 To reproduce:
 
