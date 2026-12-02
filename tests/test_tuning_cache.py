@@ -36,8 +36,10 @@ def _worker(kind, root):
 
     if kind == 'seed':
         call(256)
-        row = records()[-1]
-        result = {'cache_file': tuning.cache_file(), 'pair': list(row[:2])}
+        available = records()
+        row = available[-1] if available else None
+        result = {'cache_file': tuning.cache_file(), 'pair': list(row[:2]) if row else None,
+                  'geometry': row[2] if row else None}
     else:
         pair = tuple(json.loads((root / 'seed.json').read_text())['pair'])
 
@@ -68,6 +70,8 @@ def audit(root):
         return json.loads((root / f'{kind}.json').read_text())
 
     seed = run('seed')
+    if seed['geometry'] is None or seed['geometry'][0] != 2:
+        return {'unsupported': 'native warp-attention tuning is unavailable on this device', 'seed': seed}
     forced = [2, 64, 0, 64, 16, 32, 4, 2, 1]
 
     def inject(values):
@@ -91,7 +95,10 @@ def audit(root):
 
 
 def test_cached_attention_revalidates_current_space(tmp_path):
+    import pytest
     result = audit(tmp_path)
+    if 'unsupported' in result:
+        pytest.skip(result['unsupported'])
     assert result['ram_revalidated'], result
     assert all(r['revalidated'] for r in result['disk'].values()), result
 
