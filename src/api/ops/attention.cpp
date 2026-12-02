@@ -14,6 +14,7 @@
 #include <tuple>
 #include <vector>
 #include "vulkan/vulkan_context.h"
+#include "generated/shader_registry.h"
 #include "api/ops/helpers.h"
 #include "api/ops/internal.h"
 
@@ -376,6 +377,11 @@ uint64_t attention_tune_key(const Attention& a)
 }
 
 // a pinned kernel tunes on its own; the warp kernel's bit keeps choices tuned before it existed from being reused
+void mix_tune_key(uint64_t& key, uint64_t value)
+{
+    key ^= value + 0x9e3779b97f4a7c15ull + (key << 6) + (key >> 2);
+}
+
 uint64_t forward_tune_key(const Attention& a, const std::vector<uint32_t>& kernels)
 {
     uint64_t key = attention_tune_key(a);
@@ -383,6 +389,15 @@ uint64_t forward_tune_key(const Attention& a, const std::vector<uint32_t>& kerne
     // Tag the derived-row search space so independent-row choices are retuned.
     if (std::find(kernels.begin(), kernels.end(), 2u) != kernels.end())
         key |= (uint64_t(1) << 48) | (uint64_t(1) << 51);
+    // The search includes several shader binaries but select() is keyed on
+    // the coop (or SIMD) binary. A changed warp shader must invalidate tiles too.
+    DeviceContext* device = get_device_context(a.q);
+    for (uint32_t kernel : kernels) {
+        auto kind = kernel == 2 ? torchvulkan::Kernel::ATTENTION_WARP :
+                    kernel == 1 ? torchvulkan::Kernel::ATTENTION_COOP : torchvulkan::Kernel::ATTENTION_SIMD;
+        uint32_t binary = device->shader_manager->resolveBinary(ShaderKey{kind, a.dtype});
+        mix_tune_key(key, torchvulkan::SHADER_BINARIES[binary].hash);
+    }
     return key;
 }
 
@@ -732,9 +747,11 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     // choice: it must not be forced on shapes/devices where it loses occupancy.
     bool prefetch = false;
     if (tiling.warp && a.D <= 128 && a.Dv <= 128 && (a.dtype == at::kHalf || a.dtype == at::kBFloat16)) {
+        uint64_t path_key = attention_tune_key(a) | (uint64_t(1) << 52);
+        for (uint32_t value : config.values) mix_tune_key(path_key, value);
         prefetch = device->tuner->choosePath(
             ShaderKey{torchvulkan::Kernel::ATTENTION_WARP, a.dtype},
-            attention_tune_key(a) | (uint64_t(1) << 52),
+            path_key,
             {{"synchronous", [&]() { run(false); }}, {"prefetch_kv", [&]() { run(true); }}}
         ) == 1;
     }

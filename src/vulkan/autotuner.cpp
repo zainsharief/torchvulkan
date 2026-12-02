@@ -80,6 +80,42 @@ bool in_space(const TuneSpace& space, const TuneConfig& config)
     return !space.valid || space.valid(config);
 }
 
+void fingerprint_text(uint64_t& hash, const char* text)
+{
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
+        hash ^= *p;
+        hash *= 1099511628211ull;
+    }
+    hash ^= 0xff;
+    hash *= 1099511628211ull;
+}
+
+void fingerprint_value(uint64_t& hash, uint64_t value)
+{
+    for (unsigned i = 0; i < 8; ++i) {
+        hash ^= (value >> (i * 8)) & 0xff;
+        hash *= 1099511628211ull;
+    }
+}
+
+uint64_t space_fingerprint(const TuneSpace& space)
+{
+    uint64_t hash = 14695981039346656037ull;
+    fingerprint_value(hash, space.params.size());
+    for (const TuneParam& param : space.params) {
+        fingerprint_text(hash, param.name.c_str());
+        fingerprint_value(hash, param.options.size());
+        for (uint32_t value : param.options) fingerprint_value(hash, value);
+    }
+    fingerprint_value(hash, space.kernel_param.value_or(std::numeric_limits<size_t>::max()));
+    fingerprint_value(hash, space.seeds.size());
+    for (const TuneConfig& seed : space.seeds) {
+        fingerprint_value(hash, seed.values.size());
+        for (uint32_t value : seed.values) fingerprint_value(hash, value);
+    }
+    return hash;
+}
+
 }
 
 Autotuner::Autotuner(DeviceContext* device)
@@ -122,7 +158,13 @@ const TuneConfig* Autotuner::cached(
     std::lock_guard<std::mutex> lock(mutex_);
     if (retune_depth_ > 0 && retuned_.count(key) == 0) return nullptr;
     auto it = results_.find(key);
-    if (it != results_.end()) return &it->second;
+    if (it != results_.end()) {
+        // Shape buckets can share a key while their validity constraints differ.
+        // Keep the existing empty-search fallback sentinel, but revalidate every
+        // actual configuration just as we do when reading it from disk.
+        if (it->second.empty() || usable(it->second)) return &it->second;
+        results_.erase(it);
+    }
     if (retune_depth_ > 0) return nullptr;
     if (!loaded_) load();
     auto stored = stored_.find({hash, key.second});
@@ -148,7 +190,9 @@ const TuneConfig& Autotuner::select(
     const std::function<TuneDispatch(const TuneConfig&)>& build)
 {
     const uint32_t binary = device->shader_manager->resolveBinary(shader);
-    const std::pair<uint32_t, uint64_t> key{binary, tuned_id};
+    // A legal old choice may still miss newly added options or coupled seeds.
+    // Their ordered identities therefore belong to the cache key too.
+    const std::pair<uint32_t, uint64_t> key{binary, tuned_id ^ space_fingerprint(space)};
     const uint64_t hash = torchvulkan::SHADER_BINARIES[binary].hash;
     if (const TuneConfig* hit = cached(key, hash, [&](const TuneConfig& c) { return in_space(space, c); })) {
         if (hit->empty() || hit->ns > 0 || !device->shader_manager->supportsTimestamps()) return *hit;
@@ -176,7 +220,12 @@ size_t Autotuner::choosePath(ShaderKey shader, uint64_t tuned_id, const std::vec
     }
     const uint32_t binary = device->shader_manager->resolveBinary(shader);
     // a bit of its own keeps path choices apart from the kernel configs of the same shader
-    const std::pair<uint32_t, uint64_t> key{binary, tuned_id ^ 0x9e3779b97f4a7c15ull};
+    // A cached index identifies a path only while the ordered path names match.
+    // Adding/removing/reordering paths in C++ must invalidate it even when the
+    // shader binary itself did not change.
+    uint64_t signature = 14695981039346656037ull;
+    for (const TunePath& path : paths) fingerprint_text(signature, path.name);
+    const std::pair<uint32_t, uint64_t> key{binary, tuned_id ^ 0x9e3779b97f4a7c15ull ^ signature};
     const uint64_t hash = torchvulkan::SHADER_BINARIES[binary].hash;
     auto usable = [&](const TuneConfig& c) { return c.values.size() == 1 && c[0] < paths.size(); };
     if (const TuneConfig* hit = cached(key, hash, usable)) return (*hit)[0];

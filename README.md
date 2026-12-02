@@ -111,6 +111,8 @@ torchvulkan.__version__               # package version
 | `TORCHVULKAN_PROFILE=1` | Print driver statistics for each compiled pipeline |
 | `TORCHVULKAN_EMULATE=1` | Force emulated dtypes, for testing |
 
+Autotuning records are checked against the current parameter options and validity rules before reuse, including records already held in memory. Changes to parameter options, seeds, or ordered path names create new cache keys. Attention also keys its search on all candidate shader binaries and its prefetch choice on the selected tile. These changes trigger tuning on first use; old cache files do not need to be deleted.
+
 ## Limitations
 
 - `torch.compile` works with `backend="aot_eager"` but not Inductor
