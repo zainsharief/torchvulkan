@@ -14,8 +14,14 @@ g=torch.Generator().manual_seed(971)
 a=torch.randint(-128,128,(769,257),dtype=torch.int8,generator=g)
 b=torch.randint(-128,128,(519,257),dtype=torch.int8,generator=g).t()
 y=torch._int_mm(a.to('vulkan'),b.to('vulkan')).cpu()
-torch.testing.assert_close(y,torch._int_mm(a,b),rtol=0,atol=0)
+# An independent INT32 reference also covers full-range INT8 and ragged K.
 records=[line.split() for p in Path('.').glob('tuning*.txt') for line in p.read_text().splitlines() if line.strip()]
+try:
+    torch.testing.assert_close(y,a.int() @ b.int(),rtol=0,atol=0)
+except AssertionError:
+    import sys
+    print('INT8 tuning records: '+json.dumps(records),file=sys.stderr)
+    raise
 print(json.dumps(records))
 '''
 
