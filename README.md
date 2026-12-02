@@ -11,9 +11,7 @@
   <a href="https://github.com/zainsharief/torchvulkan/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
 </p>
 
-torchvulkan adds a `vulkan` device to PyTorch. It runs on any GPU with a Vulkan 1.3 driver (AMD, Intel, NVIDIA and Apple) on Linux, Windows and macOS, without CUDA or ROCm.
-
-torchvulkan will be presented at [Vulkanised 2027](https://vulkan.org/events/vulkanised-2027): *torchvulkan: Training PyTorch Models on Any GPU with Vulkan Compute*.
+**torchvulkan** registers a native 'vulkan' device with PyTorch. It lets you train and run models on any Vulkan 1.3 GPU - including AMD, Intel Arc, NVIDIA, and Apple Silicon, without installing CUDA, ROCm, or vendor-specific toolkits. The backend will be presented at [Vulkanised 2027](https://vulkan.org/events/vulkanised-2027): "*torchvulkan: Training PyTorch Models on Any GPU with Vulkan Compute*."
 
 ## Quick start
 
@@ -32,20 +30,20 @@ model(x).sum().backward()
 
 The device works like `cuda`: move tensors and modules with `.to("vulkan")`, select GPUs with `"vulkan:1"`, and use `torch.autocast("vulkan")` for mixed precision.
 
-Wheels are available for Linux and Windows (x86_64) and macOS (Apple Silicon), and require PyTorch 2.15. On macOS, a modified version of MoltenVK is bundled.
+Wheels are available for Python 3.11–3.15 on Linux and Windows (x86_64) and macOS (Apple Silicon), and require PyTorch 2.15. On macOS, a modified version of MoltenVK is bundled.
 
 ## Performance
 
-Time for one training step (forward + backward) on the [example](#examples) models.
+Time for one `float16` training step (forward + backward) on the [example](#examples) models: the MLP at batch 1024, the LLM at GPT-2 small's shape (12 layers, width 768, 1024 tokens, batch 8) and ResNet-50 on 224x224 images (batch 32).
 
-| Device | Backend | MLP (141M params) | LLM (26M params) | ResNet (6.2M params) |
+| Device | Backend | MLP (141M params) | LLM (78M params) | ResNet-50 (26M params) |
 | --- | --- | ---: | ---: | ---: |
-| NVIDIA RTX 3060 | **vulkan** | **7.4 ms** | **22.8 ms** | **20.1 ms** |
-| | CUDA | 6.0 ms | 13.9 ms | 16.4 ms |
-| Apple M3 | **vulkan** | **42.6 ms** | **83.6 ms** | **75.3 ms** |
-| | MPS | 35.9 ms | 109.7 ms | 74.0 ms |
-| AMD ? | **vulkan** | **?** | **?** | **?** |
-| | CPU | ?ms | ?ms | ?ms |
+| AMD RX 9070 XT | **vulkan** | **14.1 ms** | **150.5 ms** | **53.9 ms** |
+| | ROCm | 9.4 ms | 90.1 ms | 52.7 ms |
+| NVIDIA RTX 3060 | **vulkan** | **52.8 ms** | **422 ms** | **354 ms** |
+| | CUDA | 35.6 ms | 239 ms | 93.3 ms |
+| Apple M3 | **vulkan** | **364 ms** | **2364 ms** | **1465 ms** |
+| | MPS | 310 ms | 3938 ms | 537 ms |
 
 To reproduce:
 
@@ -59,9 +57,9 @@ python benchmark/benchmark.py all
 
 | Example | Model | Data |
 | --- | --- | --- |
-| [`examples/mlp.py`](examples/mlp.py) | A multi-layer perceptron with GELU and dropout, trained with AdamW | MNIST |
-| [`examples/llm.py`](examples/llm.py) | A small modern decoder-only transformer: RMSNorm, rotary embeddings, grouped-query attention, a SwiGLU MLP and tied embeddings. Samples text when it's done | Its own source code |
-| [`examples/resnet.py`](examples/resnet.py) | A ResNet with residual blocks, batch norm and global average pooling, trained with SGD and a one-cycle schedule | CIFAR-10 |
+| [`examples/mlp.py`](examples/mlp.py) | A multi-layer perceptron with GELU and dropout, trained with AdamW. | MNIST |
+| [`examples/llm.py`](examples/llm.py) | A small modern decoder-only transformer: RMSNorm, rotary embeddings, grouped-query attention, a SwiGLU MLP and tied embeddings. | Its own source code |
+| [`examples/resnet.py`](examples/resnet.py) | A ResNet with residual blocks, batch norm and global average pooling, trained with SGD and a one-cycle schedule. | CIFAR-10 |
 
 ## Python API
 
