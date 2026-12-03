@@ -263,7 +263,7 @@ bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
 // attention_dot2_backward.slang: the same conditions, on contiguous q, k, v and dout; workgroups of 128 threads own 32
 // keys (dK, dV) or 32 query rows (dQ) and stream the other side 16 at a time
 const uint32_t ATTENTION_DOT2_BACKWARD_OWN = 32;
-const uint64_t ATTENTION_DOT2_BACKWARD_SHARED = 4 * (2 * 64 * 36 + 2 * 64 * 20 + 2 * 8 * 36); // must match the shader
+const uint64_t ATTENTION_DOT2_BACKWARD_SHARED = 4 * (2 * 32 * 68 + 2 * 16 * 68 + 2 * 8 * 36); // must match the shader
 
 torchvulkan::Kernel attention_dot2_backward_kernel(const DeviceContext* device)
 {

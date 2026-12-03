@@ -12,10 +12,11 @@ import helpers.dot2;
 // streamed axis, times the streamed block in pairs along it: dV += Pᵀ dO, dK += dSᵀ Q (KV) or dQ += dS K (Q).
 //
 // Thread t = 8 ty + tx owns items 2 ty, 2 ty + 1 of the 32 and streamed items 2 tx, 2 tx + 1 of a block's scores, and
-// output columns tx * 4 + 32 (j / 4) + j % 4 (j < D / 8). Shared memory: the own items as [D pair][item] (fixed), the
-// streamed block as [D pair][item] for the scores and then, in the same space, as [item pair][D] for the products,
-// and P and dS as [item pair][own item]. The inputs are contiguous [B, H, rows, D]; rows past the end read the last row
-// and get no weight. Arrays and loops are sized for D_MAX with the head size as a guard (see attention_dot2.slang).
+// output columns tx * 4 + 32 (j / 4) + j % 4 (j < D / 8). Shared memory: the own items as rows of D pairs (fixed), the
+// streamed block as rows of D pairs for the scores, so a thread reads 4 D pairs of an item at once, and then, in the
+// same space, as [item pair][D] for the products; P and dS as [item pair][own item]. The inputs are contiguous
+// [B, H, rows, D]; rows past the end read the last row and get no weight. Arrays and loops are sized for D_MAX with the
+// head size as a guard (see attention_dot2.slang).
 
 [[vk::constant_id(0)]] const uint GROUP = 1;
 [[vk::constant_id(1)]] const uint HEAD = 128;
@@ -31,18 +32,18 @@ static const uint OC_MAX = D_MAX / 8; // output columns per thread
 static const uint OWN_ITEMS_MAX = OWN * (D_MAX / 8) / WGT; // 8-half runs per thread
 static const uint OWN_ITEMS = OWN * (D / 8) / WGT;
 static const uint RUNS = D / 8; // 8-half runs per row
-// pair rows padded by 4 words: 16-byte aligned, and the transposing stores spread over the banks
+// rows padded by 4 words: 16-byte aligned, and rows read together land on different banks
+static const uint ROW_DP = DP + 4;
 static const uint ROW_OWN = OWN + 4;
-static const uint ROW_BLK = BLK + 4;
 static const uint ROW_D = D + 4;
-static const uint OWN_WORDS = (D_MAX / 2) * ROW_OWN;
-static const uint BLK_WORDS = (D_MAX / 2) * ROW_BLK > (BLK / 2) * (D_MAX + 4) ? (D_MAX / 2) * ROW_BLK : (BLK / 2) * (D_MAX + 4);
+static const uint OWN_WORDS = OWN * (D_MAX / 2 + 4);
+static const uint BLK_WORDS = BLK * (D_MAX / 2 + 4) > (BLK / 2) * (D_MAX + 4) ? BLK * (D_MAX / 2 + 4) : (BLK / 2) * (D_MAX + 4);
 static const uint PS_WORDS = (BLK / 2) * ROW_OWN;
 
 static groupshared uint4 sOwnA[OWN_WORDS / 4]; // KV: K, Q: Q
 static groupshared uint4 sOwnB[OWN_WORDS / 4]; // KV: V, Q: dO
-static groupshared uint4 sBlkA[BLK_WORDS / 4]; // KV: Q, Q: K (D pairs, then item pairs)
-static groupshared uint4 sBlkB[BLK_WORDS / 4]; // KV: dO, Q: V (D pairs; KV: then item pairs)
+static groupshared uint4 sBlkA[BLK_WORDS / 4]; // KV: Q, Q: K (rows, then item pairs)
+static groupshared uint4 sBlkB[BLK_WORDS / 4]; // KV: dO, Q: V (rows; KV: then item pairs)
 static groupshared uint4 sP[PS_WORDS / 4];
 static groupshared uint4 sDS[PS_WORDS / 4];
 
@@ -63,21 +64,12 @@ uint4 loadRun(uint64_t base, uint row, uint run)
     return loadAligned<16>((uint4*)(base + (uint64_t(row) * D + run * 8) * 2));
 }
 
-void stashDPairs(bool own_a, bool own, uint row_words, uint item, uint run, uint4 x)
+// a run of 4 D pairs into its row
+void stashRow(bool own, bool a, uint item, uint run, uint4 x)
 {
-    [ForceUnroll] for (uint q = 0; q < 4; q++)
-    {
-        uint word = (run * 4 + q) * row_words + item;
-        if (own) { if (own_a) sOwnA[word / 4][word % 4] = x[q]; else sOwnB[word / 4][word % 4] = x[q]; }
-        else { if (own_a) sBlkA[word / 4][word % 4] = x[q]; else sBlkB[word / 4][word % 4] = x[q]; }
-    }
-}
-
-// two words at an even word index of a pair array
-uint2 readPair(bool own, bool a, uint index)
-{
-    uint4 x = own ? (a ? sOwnA[index / 4] : sOwnB[index / 4]) : (a ? sBlkA[index / 4] : sBlkB[index / 4]);
-    return (index % 4) == 0 ? x.xy : x.zw;
+    uint i = item * (ROW_DP / 4) + run;
+    if (own) { if (a) sOwnA[i] = x; else sOwnB[i] = x; }
+    else { if (a) sBlkA[i] = x; else sBlkB[i] = x; }
 }
 
 uint2 readPS(bool ds, uint index)
@@ -139,8 +131,8 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             if (p < OWN_ITEMS)
             {
                 uint row = min(own0 + item % OWN, own_len - 1);
-                stashDPairs(true, true, ROW_OWN, item % OWN, item / OWN, loadRun(a_base, row, item / OWN));
-                stashDPairs(false, true, ROW_OWN, item % OWN, item / OWN, loadRun(b_base, row, item / OWN));
+                stashRow(true, true, item % OWN, item / OWN, loadRun(a_base, row, item / OWN));
+                stashRow(true, false, item % OWN, item / OWN, loadRun(b_base, row, item / OWN));
             }
         }
     }
@@ -194,10 +186,10 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             GroupMemoryBarrierWithGroupSync(); // the previous block's item pairs are no longer read
             if (loader)
             {
-                stashDPairs(true, false, ROW_BLK, 2 * lp, lrun, ra0);
-                stashDPairs(true, false, ROW_BLK, 2 * lp + 1, lrun, ra1);
-                stashDPairs(false, false, ROW_BLK, 2 * lp, lrun, rb0);
-                stashDPairs(false, false, ROW_BLK, 2 * lp + 1, lrun, rb1);
+                stashRow(false, true, 2 * lp, lrun, ra0);
+                stashRow(false, true, 2 * lp + 1, lrun, ra1);
+                stashRow(false, false, 2 * lp, lrun, rb0);
+                stashRow(false, false, 2 * lp + 1, lrun, rb1);
             }
             GroupMemoryBarrierWithGroupSync();
 
@@ -207,18 +199,28 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
             {
                 [ForceUnroll] for (uint e = 0; e < 2; e++) { s[o][e] = 0.0; dp[o][e] = 0.0; }
             }
-            [loop] for (uint d = 0; d < DP; d++)
+            // 4 D pairs of each item per read; as indices a base plus a run, so one running address per row
+            uint own_row = (2 * ty) * (ROW_DP / 4);
+            uint blk_row = (2 * tx) * (ROW_DP / 4);
+            [loop] for (uint r = 0; r < DP / 4; r++)
             {
-                uint2 oa = readPair(true, true, d * ROW_OWN + 2 * ty);
-                uint2 ob = readPair(true, false, d * ROW_OWN + 2 * ty);
-                uint2 ba = readPair(false, true, d * ROW_BLK + 2 * tx);
-                uint2 bb = readPair(false, false, d * ROW_BLK + 2 * tx);
-                [ForceUnroll] for (uint o = 0; o < 2; o++)
+                uint4 oa[2], ob[2], ba[2], bb[2];
+                [ForceUnroll] for (uint u = 0; u < 2; u++)
                 {
-                    [ForceUnroll] for (uint e = 0; e < 2; e++)
+                    oa[u] = sOwnA[own_row + u * (ROW_DP / 4) + r];
+                    ob[u] = sOwnB[own_row + u * (ROW_DP / 4) + r];
+                    ba[u] = sBlkA[blk_row + u * (ROW_DP / 4) + r];
+                    bb[u] = sBlkB[blk_row + u * (ROW_DP / 4) + r];
+                }
+                [ForceUnroll] for (uint q = 0; q < 4; q++)
+                {
+                    [ForceUnroll] for (uint o = 0; o < 2; o++)
                     {
-                        s[o][e] = P.acc(oa[o], ba[e], s[o][e]);
-                        dp[o][e] = P.acc(ob[o], bb[e], dp[o][e]);
+                        [ForceUnroll] for (uint e = 0; e < 2; e++)
+                        {
+                            s[o][e] = P.acc(oa[o][q], ba[e][q], s[o][e]);
+                            dp[o][e] = P.acc(ob[o][q], bb[e][q], dp[o][e]);
+                        }
                     }
                 }
             }
