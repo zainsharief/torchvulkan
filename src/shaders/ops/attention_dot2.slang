@@ -79,20 +79,27 @@ void stashK(uint key, uint run, uint4 x)
     }
 }
 
+// a constant xor mask lets the compiler move lanes within the subgroup's rows instead of through shared memory
+float shuffleXor(float x, uint mask)
+{
+    return spirv_asm {
+        OpCapability GroupNonUniformShuffle;
+        result:$$float = OpGroupNonUniformShuffleXor Subgroup $x $mask;
+    };
+}
+
 float rowMax8(float x)
 {
-    uint lane = WaveGetLaneIndex();
-    x = max(x, WaveReadLaneAt(x, lane ^ 1));
-    x = max(x, WaveReadLaneAt(x, lane ^ 2));
-    return max(x, WaveReadLaneAt(x, lane ^ 4));
+    x = max(x, shuffleXor(x, 1));
+    x = max(x, shuffleXor(x, 2));
+    return max(x, shuffleXor(x, 4));
 }
 
 float rowSum8(float x)
 {
-    uint lane = WaveGetLaneIndex();
-    x += WaveReadLaneAt(x, lane ^ 1);
-    x += WaveReadLaneAt(x, lane ^ 2);
-    return x + WaveReadLaneAt(x, lane ^ 4);
+    x += shuffleXor(x, 1);
+    x += shuffleXor(x, 2);
+    return x + shuffleXor(x, 4);
 }
 
 [shader("compute")]
