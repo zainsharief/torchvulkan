@@ -2,6 +2,7 @@ module attention_dot2;
 
 __exported import core.dtype;
 import helpers.attention;
+import helpers.dot2;
 
 // float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD), head size 128, no
 // bias, no causal mask. One workgroup of 128 threads takes 64 query rows of one head and walks the keys in blocks of BC:
@@ -36,38 +37,6 @@ static const uint KV_WORDS = DP * ROWK > KP * ROWV ? DP * ROWK : KP * ROWV;
 static groupshared uint4 sQ[DP * ROWQ / 4];
 static groupshared uint4 sKV[KV_WORDS / 4]; // K, then V
 static groupshared uint4 sP[KP * ROWP / 4];
-
-// a pair of halves times a pair of halves, added to a float32 accumulator: v_dot2_f32_f16 on AMD
-interface IDot2
-{
-    static float acc(uint a, uint b, float c);
-}
-
-// OpFDot2MixAcc32VALVE, where VK_VALVE_shader_mixed_float_dot_product is exposed (RADV)
-struct Dot2Valve : IDot2
-{
-    static float acc(uint a, uint b, float c)
-    {
-        half2 ha = bit_cast<half2>(a);
-        half2 hb = bit_cast<half2>(b);
-        return spirv_asm {
-            OpExtension "SPV_VALVE_mixed_float_dot_product";
-            OpCapability DotProductFloat16AccFloat32VALVE;
-            result:$$float = OpFDot2MixAcc32VALVE $ha $hb $c;
-        };
-    }
-}
-
-// the same pair product in plain float math: AMD's Windows compiler turns this pattern into v_dot2 itself
-struct Dot2Plain : IDot2
-{
-    static float acc(uint a, uint b, float c)
-    {
-        float2 fa = float2(bit_cast<half2>(a));
-        float2 fb = float2(bit_cast<half2>(b));
-        return fma(fa.y, fb.y, fma(fa.x, fb.x, c));
-    }
-}
 
 uint packHalf2(float a, float b)
 {

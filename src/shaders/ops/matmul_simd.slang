@@ -1,6 +1,7 @@
 module matmul_simd;
 
 import helpers.gemm_simd;
+import helpers.dot2;
 
 struct MatmulPushConstants<T : ITorchVulkan>
 {
@@ -79,36 +80,6 @@ static const int D2_STAGE_B = D2_KP * D2_ROW_B / 4;
 
 static groupshared uint4 d2A[D2_STAGE_A];
 static groupshared uint4 d2B[D2_STAGE_B];
-
-interface IDot2
-{
-    static float acc(uint a, uint b, float c);
-}
-
-struct Dot2Valve : IDot2
-{
-    static float acc(uint a, uint b, float c)
-    {
-        half2 ha = bit_cast<half2>(a);
-        half2 hb = bit_cast<half2>(b);
-        return spirv_asm {
-            OpExtension "SPV_VALVE_mixed_float_dot_product";
-            OpCapability DotProductFloat16AccFloat32VALVE;
-            result:$$float = OpFDot2MixAcc32VALVE $ha $hb $c;
-        };
-    }
-}
-
-// the same pair product in plain float math: AMD's Windows compiler turns this pattern into v_dot2c_f32_f16 itself
-struct Dot2Plain : IDot2
-{
-    static float acc(uint a, uint b, float c)
-    {
-        float2 fa = float2(bit_cast<half2>(a));
-        float2 fb = float2(bit_cast<half2>(b));
-        return fma(fa.y, fb.y, fma(fa.x, fb.x, c));
-    }
-}
 
 uint halfBits(uint64_t address, uint offset)
 {
