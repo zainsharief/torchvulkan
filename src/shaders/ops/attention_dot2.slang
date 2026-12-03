@@ -159,18 +159,26 @@ void attention_dot2_main<T : ITorchVulkan>( // built for float16 only
         {
             [ForceUnroll] for (uint j = 0; j < SC; j++) s[i][j] = 0.0;
         }
-        [loop] for (uint dp = 0; dp < DP; dp++)
+        // two D pairs per iteration: their reads go out together
+        [loop] for (uint dp = 0; dp < DP; dp += 2)
         {
-            uint4 qa = sQ[dp * (ROWQ / 4) + ty];
-            uint kb[SC];
-            [ForceUnroll] for (uint r = 0; r < SC / 4; r++)
+            uint4 qa[2];
+            uint kb[2][SC];
+            [ForceUnroll] for (uint u = 0; u < 2; u++)
             {
-                uint4 x = sKV[dp * (ROWK / 4) + tx + 8 * r];
-                kb[4 * r] = x.x; kb[4 * r + 1] = x.y; kb[4 * r + 2] = x.z; kb[4 * r + 3] = x.w;
+                qa[u] = sQ[(dp + u) * (ROWQ / 4) + ty];
+                [ForceUnroll] for (uint r = 0; r < SC / 4; r++)
+                {
+                    uint4 x = sKV[(dp + u) * (ROWK / 4) + tx + 8 * r];
+                    kb[u][4 * r] = x.x; kb[u][4 * r + 1] = x.y; kb[u][4 * r + 2] = x.z; kb[u][4 * r + 3] = x.w;
+                }
             }
-            [ForceUnroll] for (uint i = 0; i < 4; i++)
+            [ForceUnroll] for (uint u = 0; u < 2; u++)
             {
-                [ForceUnroll] for (uint j = 0; j < SC; j++) s[i][j] = dot2(qa[i], kb[j], s[i][j]);
+                [ForceUnroll] for (uint i = 0; i < 4; i++)
+                {
+                    [ForceUnroll] for (uint j = 0; j < SC; j++) s[i][j] = dot2(qa[u][i], kb[u][j], s[i][j]);
+                }
             }
         }
 
@@ -200,7 +208,11 @@ void attention_dot2_main<T : ITorchVulkan>( // built for float16 only
             }
             l[i] = l[i] * alpha + sum;
             m[i] = m_new;
-            [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] *= alpha;
+            // once a row's maximum settles, alpha is 1: skip the rescale when no row of the subgroup moved
+            if (WaveActiveAnyTrue(alpha != 1.0))
+            {
+                [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] *= alpha;
+            }
             [ForceUnroll] for (uint q = 0; q < SC / 2; q++) pw[i][q] = packHalf2(pv[2 * q], pv[2 * q + 1]);
         }
         // key pair of this thread's pair q: keys tx * 4 + 32 (q / 2) + 2 (q % 2)
