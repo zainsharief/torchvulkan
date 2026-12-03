@@ -39,7 +39,7 @@ import torch.nn as nn
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from examples.mlp import MLP
 from examples.llm import GPT
-from examples.conv import ResNet
+from examples.conv import ImageNetResNet
 
 ALL_BACKENDS = ["cpu", "cuda", "mps", "vulkan"]
 RESULT_PREFIX = "RESULT_JSON "
@@ -91,7 +91,7 @@ class MLPTask(Task):
             default=[64, 256, 1024, 2048, 4096, 8192],
             help="hidden widths to sweep (three hidden layers; the default top reaches ~141M params)",
         )
-        parser.add_argument("--batch-size", type=int, default=128)
+        parser.add_argument("--batch-size", type=int, default=1024)
 
     def cli_args(self, args):
         return ["--batch-size", str(args.batch_size)]
@@ -116,13 +116,13 @@ class LLMTask(Task):
     def add_args(self, parser):
         parser.add_argument(
             "--sizes", type=int, nargs="+",
-            default=[64, 128, 256, 384, 512, 768],
+            default=[256, 384, 512, 768],
             help="n_embd (model width) values to sweep, each a multiple of the 64-wide head size; "
-                 "the default top reaches ~26M params",
+                 "the default top is GPT-2 small's shape (~78M params with the byte vocabulary)",
         )
         parser.add_argument("--batch-size", type=int, default=8)
-        parser.add_argument("--seq-len", type=int, default=128, help="context length")
-        parser.add_argument("--n-layer", type=int, default=4, help="transformer blocks, held fixed while n_embd is swept")
+        parser.add_argument("--seq-len", type=int, default=1024, help="context length")
+        parser.add_argument("--n-layer", type=int, default=12, help="transformer blocks, held fixed while n_embd is swept")
 
     def cli_args(self, args):
         return ["--batch-size", str(args.batch_size), "--seq-len", str(args.seq_len), "--n-layer", str(args.n_layer)]
@@ -150,9 +150,8 @@ class ResNetTask(Task):
     def add_args(self, parser):
         parser.add_argument(
             "--sizes", type=int, nargs="+",
-            default=[8, 16, 32, 48, 64, 96],
-            help="base channel widths to sweep (stages run at 1x, 2x and 4x the width; "
-                 "the default top reaches ~6.2M params)",
+            default=[18, 34, 50],
+            help="ImageNet ResNet depths to sweep (18, 34, 50 or 101) on 224x224 images; ResNet-50 has ~25.6M params",
         )
         parser.add_argument("--batch-size", type=int, default=32)
 
@@ -160,12 +159,12 @@ class ResNetTask(Task):
         return ["--batch-size", str(args.batch_size)]
 
     def param_count(self, size, args):
-        return meta_param_count(lambda: ResNet(size))
+        return meta_param_count(lambda: ImageNetResNet(size))
 
     def build(self, size, args, device, dtype):
-        model = ResNet(size).to(device).to(dtype)
-        data = torch.randn(args.batch_size, 3, 32, 32, device=device, dtype=dtype)
-        targets = torch.randint(0, 10, (args.batch_size,), device=device)
+        model = ImageNetResNet(size).to(device).to(dtype)
+        data = torch.randn(args.batch_size, 3, 224, 224, device=device, dtype=dtype)
+        targets = torch.randint(0, 1000, (args.batch_size,), device=device)
         return model, data, targets
 
     def loss(self, model, data, targets, criterion):
