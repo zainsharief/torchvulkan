@@ -230,7 +230,7 @@ AttentionTiling attention_tiling(const TuneConfig& config)
     return t;
 }
 
-// attention_dot2.slang: float16, head size 64 or 128, no bias or causal mask, workgroups of 128 threads (subgroups of 32 or
+// attention_dot2.slang: float16, head size 64 or 128, no bias (causal or not), workgroups of 128 threads (subgroups of 32 or
 // 64) over 64 query rows and 32-key blocks. Its pair dot products are OpFDot2MixAcc32VALVE where the device exposes
 // VK_VALVE_shader_mixed_float_dot_product, else plain float math, which AMD's Windows compiler turns into
 // v_dot2_f32_f16 where the GPU has it.
@@ -246,7 +246,7 @@ torchvulkan::Kernel attention_dot2_kernel(const DeviceContext* device)
 bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
 {
     if (a.dtype != at::kHalf || device->properties.vendorID != 0x1002 || !device->support_float16) return false;
-    if ((a.D != 64 && a.D != 128) || a.Dv != a.D || a.bias.defined() || a.causal) return false;
+    if ((a.D != 64 && a.D != 128) || a.Dv != a.D || a.bias.defined()) return false;
     // keys past S are masked before scaling, which takes a positive scale; and a block of keys is read before the loop
     if (!(a.scale > 0) || a.L == 0 || a.S == 0) return false;
     // a row's 8 lanes share a subgroup at 32 or 64 lanes; where both run, the tuner picks
@@ -453,7 +453,8 @@ TuneDispatch attention_forward_dispatch(
         d.key = ShaderKey{attention_dot2_kernel(get_device_context(a.q)), a.dtype};
         d.subgroupSize = t.subgroup;
         d.spd.push(static_cast<uint32_t>(a.group))
-             .push(D);
+             .push(D)
+             .push(static_cast<uint32_t>(a.causal));
     } else if (t.coop) {
         uint32_t Dp = static_cast<uint32_t>(round_up(D, t.block));
         uint32_t Dvp = static_cast<uint32_t>(round_up(Dv, t.block));
@@ -740,7 +741,8 @@ TuneDispatch attention_backward_dispatch(
         d.subgroupSize = t.subgroup;
         d.spd.push(static_cast<uint32_t>(a.group))
              .push(D)
-             .push(static_cast<uint32_t>(mode));
+             .push(static_cast<uint32_t>(mode))
+             .push(static_cast<uint32_t>(a.causal));
     } else if (t.coop) {
         uint32_t subgroups = t.wg / t.subgroup;
         uint32_t Dp = static_cast<uint32_t>(round_up(D, t.block));

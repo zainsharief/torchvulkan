@@ -4,21 +4,23 @@ __exported import core.dtype;
 import helpers.attention;
 import helpers.dot2;
 
-// float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD), head size 64 or 128 (HEAD), no bias, no
-// causal mask. One workgroup of 128 threads takes 64 query rows of one head and walks the keys in blocks of BC:
+// float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD), head size 64 or 128 (HEAD), no bias,
+// optionally causal. One workgroup of 128 threads takes 64 query rows of one head and walks the keys in blocks of BC:
 // S = Q Kᵀ over D / 2 pairs of D, an online softmax in the exp2 domain, O += P V over BC / 2 pairs of keys.
 //
 // Thread t = 8 ty + tx owns query rows 4 ty .. 4 ty + 3, key columns tx * 4 + 32 (j / 4) + j % 4 (j < SC) of S and
 // output columns tx * 4 + 32 (j / 4) + j % 4 (j < D / 8) of O: a row's 8 owners are adjacent lanes of one subgroup, and
 // the rescale of O stays in the thread. Shared memory holds half pairs: Q and K as [D pair][row | key], V as
 // [key pair][dim], P as [key pair][row]. V is loaded into registers while S is computed and the next K block while P V
-// is; V then replaces K in shared memory. Rows and keys past L and S read the last one; keys past S get no weight.
-// The host checks that q, k and v rows are 16-byte aligned with a contiguous last dim, and allocates out.
+// is; V then replaces K in shared memory. Rows and keys past L and S read the last one; keys past S get no weight, nor
+// with CAUSAL keys past the row (top-left aligned, as the other kernels), and key blocks past the workgroup's last row
+// are skipped. The host checks that q, k and v rows are 16-byte aligned with a contiguous last dim, and allocates out.
 // Arrays and shared memory are sized for D_MAX and loops bounded by it, with the head size as a guard: indexed under a
 // spec-constant bound, AMD's Windows compiler keeps arrays in scratch memory.
 
 [[vk::constant_id(0)]] const uint GROUP = 1;
 [[vk::constant_id(1)]] const uint HEAD = 128;
+[[vk::constant_id(2)]] const uint CAUSAL = 0;
 
 static const uint D_MAX = 128;
 static const uint D = HEAD;
@@ -169,7 +171,8 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
     [ForceUnroll] for (uint p = 0; p < K_ITEMS_MAX; p++) kr[p] = uint4(0);
     [ForceUnroll] for (uint p = 0; p < 2 * V_ITEMS_MAX; p++) vr[p] = uint2(0);
 
-    for (uint c0 = 0; c0 < S; c0 += BC)
+    uint kv_end = CAUSAL == 1 ? min(S, row0 + BR) : S;
+    for (uint c0 = 0; c0 < kv_end; c0 += BC)
     {
         // V of this block into registers while the scores are computed: item i is key pair i / V_RUNS, dims
         // 4 (i % V_RUNS) .. +4
@@ -213,12 +216,13 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             }
         }
 
-        // keys past S get no weight
+        // keys past S get no weight, nor with CAUSAL keys past the row
         [ForceUnroll] for (uint j = 0; j < SC; j++)
         {
-            if (c0 + tx * 4 + 32 * (j / 4) + j % 4 >= S)
+            uint key = c0 + tx * 4 + 32 * (j / 4) + j % 4;
+            [ForceUnroll] for (uint i = 0; i < 4; i++)
             {
-                [ForceUnroll] for (uint i = 0; i < 4; i++) s[i][j] = -1.0e30;
+                if (key >= S || (CAUSAL == 1 && key > row0 + 4 * ty + i)) s[i][j] = -1.0e30;
             }
         }
 
@@ -268,7 +272,7 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
         GroupMemoryBarrierWithGroupSync();
 
         // the next K block into registers while P V is computed
-        bool more = c0 + BC < S;
+        bool more = c0 + BC < kv_end;
         if (more)
         {
             [ForceUnroll] for (uint p = 0; p < K_ITEMS_MAX; p++)

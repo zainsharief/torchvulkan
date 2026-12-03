@@ -4,8 +4,8 @@ __exported import core.dtype;
 import helpers.attention;
 import helpers.dot2;
 
-// float16 attention backward on packed dot products (v_dot2_f32_f16 on AMD), head size 64 or 128, no bias, no causal
-// mask, from the forward's logsumexp and delta = rowsum(dO O). MODE 1 (dK, dV): a workgroup owns 32 keys of a key head
+// float16 attention backward on packed dot products (v_dot2_f32_f16 on AMD), head size 64 or 128, no bias, optionally
+// causal, from the forward's logsumexp and delta = rowsum(dO O). MODE 1 (dK, dV): a workgroup owns 32 keys of a key head
 // and streams the rows of its query heads 16 at a time. MODE 2 (dQ): a workgroup owns 32 query rows and streams the keys
 // 16 at a time. For each streamed block: S = own . stream and dP = own' . stream' over D pairs (KV: K Qᵀ and V dOᵀ;
 // Q: Q Kᵀ and dO Vᵀ), P = exp(S scale - lse), dS = P (dP - delta), then P and dS, rounded to float16 pairs along the
@@ -21,6 +21,8 @@ import helpers.dot2;
 [[vk::constant_id(0)]] const uint GROUP = 1;
 [[vk::constant_id(1)]] const uint HEAD = 128;
 [[vk::constant_id(2)]] const uint MODE = 1;
+// keys past the row get no weight (top-left aligned, as the other kernels); blocks no own item sees are skipped
+[[vk::constant_id(3)]] const uint CAUSAL = 0;
 
 static const uint D_MAX = 128;
 static const uint D = HEAD;
@@ -160,7 +162,11 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
     bool loader = t < (BLK / 2) * RUNS;
     uint lp = t / RUNS;
     uint lrun = t % RUNS;
-    uint blocks = (blk_len + BLK - 1) / BLK;
+    // with CAUSAL, rows before the first own key see none of them (KV), and keys past the last own row are seen by none
+    // of them (Q)
+    uint first_blk = (CAUSAL == 1 && KV) ? own0 / BLK : 0;
+    uint stream_end = (CAUSAL == 1 && !KV) ? min(blk_len, own0 + OWN) : blk_len;
+    uint blocks = (stream_end + BLK - 1) / BLK;
     uint passes = KV ? GROUP : 1;
     for (uint g = 0; g < passes; g++)
     {
@@ -174,13 +180,14 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
         uint4 ra0 = uint4(0), ra1 = uint4(0), rb0 = uint4(0), rb1 = uint4(0);
         if (loader)
         {
-            ra0 = loadRun(blk_a, min(2 * lp, blk_len - 1), lrun);
-            ra1 = loadRun(blk_a, min(2 * lp + 1, blk_len - 1), lrun);
-            rb0 = loadRun(blk_b, min(2 * lp, blk_len - 1), lrun);
-            rb1 = loadRun(blk_b, min(2 * lp + 1, blk_len - 1), lrun);
+            uint f0 = first_blk * BLK;
+            ra0 = loadRun(blk_a, min(f0 + 2 * lp, blk_len - 1), lrun);
+            ra1 = loadRun(blk_a, min(f0 + 2 * lp + 1, blk_len - 1), lrun);
+            rb0 = loadRun(blk_b, min(f0 + 2 * lp, blk_len - 1), lrun);
+            rb1 = loadRun(blk_b, min(f0 + 2 * lp + 1, blk_len - 1), lrun);
         }
 
-        for (uint blk = 0; blk < blocks; blk++)
+        for (uint blk = first_blk; blk < blocks; blk++)
         {
             uint c0 = blk * BLK;
             GroupMemoryBarrierWithGroupSync(); // the previous block's item pairs are no longer read
@@ -245,7 +252,10 @@ void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushC
                     uint item = c0 + 2 * tx + e;
                     float lse = KV ? blk_lse[e] : own_lse[o];
                     float delta = KV ? blk_delta[e] : own_delta[o];
-                    pv[e] = item < blk_len ? exp2(s[o][e] * scale_log2 - lse) : 0.0;
+                    uint key = KV ? own0 + 2 * ty + o : item;
+                    uint row = KV ? item : own0 + 2 * ty + o;
+                    bool seen = item < blk_len && (CAUSAL == 0 || key <= row);
+                    pv[e] = seen ? exp2(s[o][e] * scale_log2 - lse) : 0.0;
                     dv[e] = pv[e] * (dp[o][e] - delta);
                 }
                 pw[o] = packHalf2(pv[0], pv[1]);
