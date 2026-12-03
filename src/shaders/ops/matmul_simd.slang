@@ -55,12 +55,20 @@ void matmul_simd_main<T : ITorchVulkan, let VEC : int>(
 // computes, then into the other stage. IS_ALIGNED is ignored (the host passes 0 so the epilogue honours every stride);
 // VEC_LOADS says rows are 16-byte aligned along K (and, for an N-major B, 8-byte aligned along N), so tiles inside the
 // matrix load 8 halves at a time.
+//
+// DOT2_TILE_K (16 or 32): a K-major operand (A, and F.linear's weight) is read in runs of DOT2_TILE_K halves per row, and
+// 16 halves use a quarter of each 128-byte line per tile. DOT2_GROUP_M: workgroups walk DOT2_GROUP_M row tiles per column
+// tile, so a weight larger than the GPU's caches is read once per group instead of once per row tile.
 
 // id 9: gemm_simd's ids run to 8 (conv_simd uses 6)
 [[vk::constant_id(9)]] const uint VEC_LOADS = 0;
+[[vk::constant_id(10)]] const uint DOT2_TILE_K = 16;
+[[vk::constant_id(11)]] const uint DOT2_GROUP_M = 1;
 
 static const int D2_TILE_N = 128;
-static const int D2_TILE_K = 16;
+static const int D2_TILE_K = DOT2_TILE_K;
+static const int D2_RUNS = D2_TILE_K / 8; // 8-half load items per row along K
+static const int D2_ITEMS = 4; // load items per thread, at most
 static const int D2_KP = D2_TILE_K / 2;
 static const int D2_TN = 16;
 static const int D2_TM_MAX = 8; // rows per thread at TILE_M = 128
@@ -157,34 +165,40 @@ struct Dot2Loader
     uint64_t a_address, b_address;
     TensorStrides sa, sb;
     uint batch, m0, n0, M, N, K, t;
-    uint4 ra[2], rb[2];
+    uint4 ra[D2_ITEMS], rb[D2_ITEMS];
     // the interior fast path: byte addresses of this thread's loads at k = 0, and how far they move per tile
-    uint64_t pa[2], pb[2];
-    uint64_t b_step;
+    uint64_t pa[D2_ITEMS], pb[D2_ITEMS];
+    uint64_t a_step, b_step;
 
-    // items past 2 * TILE_M are idle (a 64-row tile has half as many A rows to load)
-    bool active(uint p) { return p == 0 || 2 * TILE_M > WG_x * WG_y; }
+    // a tile's load items: D2_RUNS per row of A (or of a K-major B) and per 4 columns of a K pair row of an N-major B;
+    // a thread's items past them are idle
+    bool active(uint p) { return p * (WG_x * WG_y) < D2_RUNS * TILE_M; }
+    bool activeB(uint p) { return p * (WG_x * WG_y) < D2_RUNS * D2_TILE_N; }
 
     [mutating] void setupFast()
     {
-        [unroll] for (uint p = 0; p < 2; p++)
+        [unroll] for (uint p = 0; p < D2_ITEMS; p++)
         {
             uint item = t + p * (WG_x * WG_y);
-            pa[p] = a_address + uint64_t(batch * sa.batch + (m0 + item / 2) * sa.row + 8 * (item % 2)) * 2;
-            if (B_KMAJOR == 1) pb[p] = b_address + uint64_t(batch * sb.batch + (n0 + item / 2) * sb.col + 8 * (item % 2)) * 2;
+            pa[p] = a_address + uint64_t(batch * sa.batch + (m0 + item / D2_RUNS) * sa.row + 8 * (item % D2_RUNS)) * 2;
+            if (B_KMAJOR == 1) pb[p] = b_address + uint64_t(batch * sb.batch + (n0 + item / D2_RUNS) * sb.col + 8 * (item % D2_RUNS)) * 2;
             else pb[p] = b_address + uint64_t(batch * sb.batch + 2 * (item / 32) * sb.row + n0 + 4 * (item % 32)) * 2;
         }
-        b_step = B_KMAJOR == 1 ? uint64_t(D2_TILE_K) * 2 : uint64_t(D2_TILE_K) * sb.row * 2;
+        // in 32 bits first: slangc mis-encodes a 64-bit constant made from a specialization constant
+        uint k_bytes = uint(D2_TILE_K) * 2u;
+        a_step = uint64_t(k_bytes);
+        b_step = B_KMAJOR == 1 ? uint64_t(k_bytes) : uint64_t(k_bytes) * sb.row;
     }
 
     // a tile wholly inside the matrix, with VEC_LOADS: no bounds checks, one 64-bit add per load
     [mutating] void fetchFast(uint tile)
     {
-        [unroll] for (uint p = 0; p < 2; p++)
+        [unroll] for (uint p = 0; p < D2_ITEMS; p++)
         {
-            if (active(p)) ra[p] = load16(pa[p] + uint64_t(tile) * D2_TILE_K * 2);
+            if (active(p)) ra[p] = load16(pa[p] + uint64_t(tile) * a_step);
             uint64_t b = pb[p] + uint64_t(tile) * b_step;
-            if (B_KMAJOR == 1) rb[p] = load16(b);
+            if (!activeB(p)) {}
+            else if (B_KMAJOR == 1) rb[p] = load16(b);
             else rb[p] = uint4(load8(b), load8(b + uint64_t(sb.row) * 2));
         }
     }
@@ -192,20 +206,21 @@ struct Dot2Loader
     [mutating] void fetch(uint k0)
     {
         bool k_full = k0 + D2_TILE_K <= K;
-        [unroll] for (uint p = 0; p < 2; p++)
+        [unroll] for (uint p = 0; p < D2_ITEMS; p++)
         {
             uint item = t + p * (WG_x * WG_y);
             if (active(p))
             {
-                uint m = m0 + item / 2;
+                uint m = m0 + item / D2_RUNS;
                 bool vec = VEC_LOADS == 1 && k_full && m0 + TILE_M <= M;
-                ra[p] = loadKRun(a_address, batch * sa.batch + m * sa.row, sa.col, k0 + 8 * (item % 2), K, m < M, vec);
+                ra[p] = loadKRun(a_address, batch * sa.batch + m * sa.row, sa.col, k0 + 8 * (item % D2_RUNS), K, m < M, vec);
             }
             bool vec_b = VEC_LOADS == 1 && k_full && n0 + D2_TILE_N <= N;
-            if (B_KMAJOR == 1)
+            if (!activeB(p)) {}
+            else if (B_KMAJOR == 1)
             {
-                uint n = n0 + item / 2;
-                rb[p] = loadKRun(b_address, batch * sb.batch + n * sb.col, sb.row, k0 + 8 * (item % 2), K, n < N, vec_b);
+                uint n = n0 + item / D2_RUNS;
+                rb[p] = loadKRun(b_address, batch * sb.batch + n * sb.col, sb.row, k0 + 8 * (item % D2_RUNS), K, n < N, vec_b);
             }
             else
             {
@@ -235,16 +250,17 @@ struct Dot2Loader
 
     void stash(uint stage)
     {
-        [unroll] for (uint p = 0; p < 2; p++)
+        [unroll] for (uint p = 0; p < D2_ITEMS; p++)
         {
             uint item = t + p * (WG_x * WG_y);
             if (active(p))
             {
-                [unroll] for (uint q = 0; q < 4; q++) storePair(stage, true, 4 * (item % 2) + q, item / 2, ra[p][q]);
+                [unroll] for (uint q = 0; q < 4; q++) storePair(stage, true, 4 * (item % D2_RUNS) + q, item / D2_RUNS, ra[p][q]);
             }
-            if (B_KMAJOR == 1)
+            if (!activeB(p)) {}
+            else if (B_KMAJOR == 1)
             {
-                [unroll] for (uint q = 0; q < 4; q++) storePair(stage, false, 4 * (item % 2) + q, item / 2, rb[p][q]);
+                [unroll] for (uint q = 0; q < 4; q++) storePair(stage, false, 4 * (item % D2_RUNS) + q, item / D2_RUNS, rb[p][q]);
             }
             else
             {
@@ -283,8 +299,15 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
     AccumMatrix<half> out = AccumMatrix<half>(pcs.tensor_out, pcs.strides_C);
 
     uint batch = wg.z;
-    uint m0 = wg.y * TILE_M;
-    uint n0 = wg.x * D2_TILE_N;
+    // DOT2_GROUP_M row tiles per column tile, in dispatch order (1 is the grid's own order)
+    uint tiles_n = (pcs.N + D2_TILE_N - 1) / D2_TILE_N;
+    uint tiles_m = (pcs.M + TILE_M - 1) / TILE_M;
+    uint id = wg.y * tiles_n + wg.x;
+    uint first_m = (id / (DOT2_GROUP_M * tiles_n)) * DOT2_GROUP_M;
+    uint group_rows = min(tiles_m - first_m, DOT2_GROUP_M);
+    uint in_group = id % (DOT2_GROUP_M * tiles_n);
+    uint m0 = (first_m + in_group % group_rows) * TILE_M;
+    uint n0 = (in_group / group_rows) * D2_TILE_N;
     uint K = pcs.K;
 
     Dot2Loader ld;
@@ -299,8 +322,7 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
     ld.N = pcs.N;
     ld.K = K;
     ld.t = li.y * WG_x + li.x;
-    ld.ra[0] = uint4(0); ld.ra[1] = uint4(0);
-    ld.rb[0] = uint4(0); ld.rb[1] = uint4(0);
+    [ForceUnroll] for (int p = 0; p < D2_ITEMS; p++) { ld.ra[p] = uint4(0); ld.rb[p] = uint4(0); }
 
     // sized and looped by the largest TM, a compile-time constant: indexed under a spec-constant bound, AMD's Windows
     // compiler kept the 8 x 16 accumulators in scratch memory and reloaded them every K tile

@@ -256,6 +256,15 @@ TuneDispatch matmul_simd_dispatch(
         bool vec_a = strides_a[2] == 1 && strides_a[1] % 8 == 0 && strides_a[0] % 8 == 0 && address_a % 16 == 0;
         bool vec_b = b_kmajor ? strides_b[2] % 8 == 0 && strides_b[0] % 8 == 0 && address_b % 16 == 0
                               : strides_b[2] == 1 && strides_b[1] % 4 == 0 && strides_b[0] % 4 == 0 && address_b % 8 == 0;
+        // a K-major B with 64-row tiles reads its rows 32 halves (64 bytes) per tile instead of 16; with 128-row tiles,
+        // or an N-major B, the doubled shared memory costs more than it saves. Must match d2A and d2B in matmul_simd.slang.
+        uint32_t tile_k = 16;
+        uint64_t shared_32 = 4 * 2 * (32 / 2) * ((tile_m + 4) + (MATMUL_TILE_N + 4));
+        if (b_kmajor && tile_m == 64 && shared_32 <= get_device_context(out)->properties.limits.maxComputeSharedMemorySize) tile_k = 32;
+        // a B too large to stay cached is read again for every row tile; walking 8 row tiles per column tile reads
+        // it once per 8. These are set by size rather than tuned, because a tuning probe runs part of the grid and
+        // doesn't see what the whole grid does to the caches.
+        uint32_t group_m = uint64_t(K) * N * c10::elementSize(result_dtype) >= (uint64_t(32) << 20) ? 8 : 1;
         d.key = ShaderKey{dot2 == Dot2Kind::Valve ? torchvulkan::Kernel::MATMUL_DOT2 : torchvulkan::Kernel::MATMUL_DOT2_PLAIN, result_dtype};
         d.spd.push(MATMUL_DOT2_WG_X)
              .push(MATMUL_DOT2_WG_Y)
@@ -266,7 +275,9 @@ TuneDispatch matmul_simd_dispatch(
              .at(7)
              .push(b_kmajor)
              .at(9)
-             .push(uint32_t(vec_a && vec_b));
+             .push(uint32_t(vec_a && vec_b))
+             .push(tile_k)
+             .push(group_m);
     }
     else
     {
