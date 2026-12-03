@@ -230,8 +230,9 @@ AttentionTiling attention_tiling(const TuneConfig& config)
     return t;
 }
 
-// attention_dot2.slang: float16, head size 128, no bias or causal mask, wave32 workgroups of 128 threads over 64 query
-// rows and 32-key blocks. Its pair dot products are plain float math, which AMD's compilers turn into v_dot2_f32_f16.
+// attention_dot2.slang: float16, head size 128, no bias or causal mask, workgroups of 128 threads (subgroups of 32 or
+// 64) over 64 query rows and 32-key blocks. Its pair dot products are plain float math, which AMD's compilers turn into
+// v_dot2_f32_f16 where the GPU has it.
 const uint32_t ATTENTION_DOT2_ROWS = 64;
 const uint32_t ATTENTION_DOT2_THREADS = 128;
 const uint64_t ATTENTION_DOT2_SHARED = 4 * (64 * 68 + 64 * 36 + 16 * 68); // sQ, sKV, sP: must match attention_dot2.slang
@@ -240,6 +241,8 @@ bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
 {
     if (a.dtype != at::kHalf || device->properties.vendorID != 0x1002 || !device->support_float16) return false;
     if (a.D != 128 || a.Dv != 128 || a.bias.defined() || a.causal) return false;
+    // keys past S are masked before scaling, which takes a positive scale; and a block of keys is read before the loop
+    if (!(a.scale > 0) || a.L == 0 || a.S == 0) return false;
     // a row's 8 lanes share a subgroup at 32 or 64 lanes; where both run, the tuner picks
     if (device->max_subgroup_size < 32 || device->min_subgroup_size > 64) return false;
     if (ATTENTION_DOT2_SHARED > device->properties.limits.maxComputeSharedMemorySize) return false;

@@ -12,7 +12,7 @@ import helpers.attention;
 // the rescale of O stays in the thread. Shared memory holds half pairs: Q and K as [D pair][row | key], V as
 // [key pair][dim], P as [key pair][row]. V is loaded into registers while S is computed and the next K block while P V
 // is; V then replaces K in shared memory. Rows and keys past L and S read the last one; keys past S get no weight.
-// The host checks that q, k, v and out rows are 16-byte aligned and their last dim is contiguous.
+// The host checks that q, k and v rows are 16-byte aligned with a contiguous last dim, and allocates out.
 
 [[vk::constant_id(0)]] const uint GROUP = 1;
 
@@ -207,11 +207,15 @@ void attention_dot2_main<T : ITorchVulkan>( // built for float16 only
             float m_new = max(m[i], rowMax8(mx) * scale_log2);
             float alpha = exp2(m[i] - m_new);
             float pv[SC];
+            [ForceUnroll] for (uint j = 0; j < SC; j++) pv[j] = exp2(s[i][j] * scale_log2 - m_new);
+            // the row sum adds P as rounded for P V: AMD's conversion rounds toward zero, and dividing by the sum of
+            // the same rounded weights keeps that from biasing the output low
             float sum = 0.0;
-            [ForceUnroll] for (uint j = 0; j < SC; j++)
+            [ForceUnroll] for (uint q = 0; q < SC / 2; q++)
             {
-                pv[j] = exp2(s[i][j] * scale_log2 - m_new);
-                sum += pv[j];
+                pw[i][q] = packHalf2(pv[2 * q], pv[2 * q + 1]);
+                float2 r = float2(bit_cast<half2>(pw[i][q]));
+                sum += r.x + r.y;
             }
             l[i] = l[i] * alpha + sum;
             m[i] = m_new;
@@ -220,7 +224,6 @@ void attention_dot2_main<T : ITorchVulkan>( // built for float16 only
             {
                 [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] *= alpha;
             }
-            [ForceUnroll] for (uint q = 0; q < SC / 2; q++) pw[i][q] = packHalf2(pv[2 * q], pv[2 * q + 1]);
         }
         // key pair of this thread's pair q: keys tx * 4 + 32 (q / 2) + 2 (q % 2)
         [ForceUnroll] for (uint q = 0; q < SC / 2; q++)
@@ -287,8 +290,9 @@ void attention_dot2_main<T : ITorchVulkan>( // built for float16 only
             [ForceUnroll] for (uint jj = 0; jj < 4; jj++)
             {
                 uint col = tx * 4 + 32 * jj;
-                uint2 w = uint2(packHalf2(o[i][4 * jj] * inv, o[i][4 * jj + 1] * inv),
-                                packHalf2(o[i][4 * jj + 2] * inv, o[i][4 * jj + 3] * inv));
+                // rounded to nearest, as every float16 store is (the conversion's own rounding is the driver's)
+                uint2 w = uint2(halfBitsFromFloat(o[i][4 * jj] * inv) | (halfBitsFromFloat(o[i][4 * jj + 1] * inv) << 16),
+                                halfBitsFromFloat(o[i][4 * jj + 2] * inv) | (halfBitsFromFloat(o[i][4 * jj + 3] * inv) << 16));
                 *(uint2*)(out + uint64_t(col) * 2) = w;
             }
             // natural-log logsumexp of the scaled scores, as the other attention kernels write it
