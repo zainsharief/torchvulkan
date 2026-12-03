@@ -3,8 +3,8 @@ module softmax;
 __exported import core.dtype;
 import core.indexing;
 
-// softmax or log_softmax over contiguous rows, one workgroup per row: one pass for the max and the sum of exponentials,
-// one to write the result, in float32. NaN and inf are checked by their bits, as Vulkan doesn't promise to keep them.
+// softmax or log_softmax over contiguous rows, ROW_THREADS threads per row (the workgroup, or one subgroup when a
+// workgroup takes ROWS short rows): one pass for the max and the sum of exponentials, one to write the result, in float32. NaN and inf are checked by their bits, as Vulkan doesn't promise to keep them.
 
 [[vk::constant_id(0)]] const uint WG_x = 256;
 [[vk::constant_id(1)]] const uint LOG = 0;
@@ -15,6 +15,9 @@ import core.indexing;
 [[vk::constant_id(4)]] const uint VEC_ALIGNED = 0;
 // the row fits in MAX_STEPS steps and is kept in registers
 [[vk::constant_id(5)]] const uint CACHED = 0;
+// rows per workgroup, each taken by one subgroup (the host only sets more than 1 with SUBGROUP_REDUCE)
+[[vk::constant_id(6)]] const uint ROWS = 1;
+static const uint ROW_THREADS = WG_x / ROWS;
 
 struct SoftmaxPushConstants
 {
@@ -38,10 +41,10 @@ groupshared uint smem_special[SOFTMAX_SMEM];
 
 bool isFinite(float x) { return (asuint(x) & 0x7fffffffu) < POS_INF; }
 
-// element u of a thread's step: V in a row when aligned, else V loads WG_x apart (each coalesced across the workgroup)
+// element u of a thread's step: V in a row when aligned, else V loads ROW_THREADS apart (each coalesced across the row)
 uint stepIndex<let V : int>(uint step, uint lane, int u)
 {
-    return VEC_ALIGNED == 1 ? (step * WG_x + lane) * V + u : (step * V + u) * WG_x + lane;
+    return VEC_ALIGNED == 1 ? (step * ROW_THREADS + lane) * V + u : (step * V + u) * ROW_THREADS + lane;
 }
 
 // word pointers come from the address: AMD's Windows compiler misreads 16-bit pointers cast to wider ones
@@ -122,7 +125,7 @@ void combine(inout float m, inout float s, float m2, float s2)
     m = mx;
 }
 
-// every thread gets the workgroup's (m, s, special)
+// every thread gets its row's (m, s, special)
 void reduceRow(uint lane, inout float m, inout float s, inout uint special)
 {
     if (SUBGROUP_REDUCE == 1)
@@ -132,7 +135,7 @@ void reduceRow(uint lane, inout float m, inout float s, inout uint special)
         m = mx;
         special = WaveActiveBitOr(special);
         uint subgroup = WaveGetLaneCount();
-        if (WG_x <= subgroup) return;
+        if (ROW_THREADS <= subgroup) return;
         if (WaveIsFirstLane())
         {
             smem_max[lane / subgroup] = m;
@@ -143,7 +146,7 @@ void reduceRow(uint lane, inout float m, inout float s, inout uint special)
         m = smem_max[0];
         s = smem_sum[0];
         special = smem_special[0];
-        for (uint w = 1; w < WG_x / subgroup; ++w)
+        for (uint w = 1; w < ROW_THREADS / subgroup; ++w)
         {
             combine(m, s, smem_max[w], smem_sum[w]);
             special |= smem_special[w];
@@ -155,7 +158,7 @@ void reduceRow(uint lane, inout float m, inout float s, inout uint special)
     smem_sum[lane] = s;
     smem_special[lane] = special;
     GroupMemoryBarrierWithGroupSync();
-    for (uint stride = WG_x / 2; stride > 0; stride /= 2)
+    for (uint stride = ROW_THREADS / 2; stride > 0; stride /= 2)
     {
         if (lane < stride)
         {
@@ -217,12 +220,13 @@ void softmax_main<T : ITorchVulkan, let V : int>(
     uint3 li : SV_GroupThreadID,
     uniform SoftmaxPushConstants pcs) where T.Accum == float
 {
-    uint row = flat_group(group);
+    // with several rows a workgroup, a row's subgroup returns as a whole and the rest don't meet at a barrier
+    uint row = flat_group(group) * ROWS + li.x / ROW_THREADS;
     if (row >= pcs.rows) return;
-    uint lane = li.x;
+    uint lane = li.x % ROW_THREADS;
     uint64_t row_in = pcs.input + uint64_t(row) * pcs.length * uint64_t(sizeof(T));
     uint64_t row_out = pcs.output + uint64_t(row) * pcs.length * uint64_t(OUT_ACCUM == 1 ? 4 : sizeof(T));
-    uint steps = (pcs.length + WG_x * V - 1) / (WG_x * V);
+    uint steps = (pcs.length + ROW_THREADS * V - 1) / (ROW_THREADS * V);
 
     float m = LOWEST;
     float s = 0.0f;
