@@ -62,6 +62,8 @@ void matmul_simd_main<T : ITorchVulkan, let VEC : int>(
 
 // id 9: gemm_simd's ids run to 8 (conv_simd uses 6)
 [[vk::constant_id(9)]] const uint VEC_LOADS = 0;
+// A is M-major (a transposed A, as in a weight gradient grad_out^T @ x): loaded like an N-major B
+[[vk::constant_id(10)]] const uint A_MMAJOR = 0;
 [[vk::constant_id(11)]] const uint DOT2_GROUP_M = 1;
 
 static const int D2_TILE_N = 128;
@@ -126,9 +128,10 @@ uint4 loadKRun(uint64_t address, uint base, uint k_stride, uint k, uint K, bool 
 }
 
 // one thread's share of the tile loads, kept in registers between the global read and the shared-memory write.
-// A (and a K-major B): item i < 2 * rows covers row i / 2, halves 8 * (i % 2) .. +8 of the tile's K, so two lanes
-// read 32 contiguous bytes. An N-major B: item i covers pair row i / 32 and columns 4 * (i % 32) .. +4, kept as its two
-// K rows (xy, zw) and paired up in stash, so the compute doesn't wait for the loads.
+// A (and a K-major B): item i covers row i / D2_RUNS, halves 8 * (i % D2_RUNS) .. +8 of the tile's K, so D2_RUNS lanes
+// read 64 contiguous bytes. An N-major B: item i covers pair row i / 32 and columns 4 * (i % 32) .. +4, kept as its two
+// K rows (xy, zw) and paired up in stash, so the compute doesn't wait for the loads. An M-major A the same way, pair
+// row i / (TILE_M / 4) and rows 4 * (i % (TILE_M / 4)) .. +4: as many items as the K-major A.
 struct Dot2Loader
 {
     uint64_t a_address, b_address;
@@ -149,11 +152,12 @@ struct Dot2Loader
         [unroll] for (uint p = 0; p < D2_ITEMS; p++)
         {
             uint item = t + p * (WG_x * WG_y);
-            pa[p] = a_address + uint64_t(batch * sa.batch + (m0 + item / D2_RUNS) * sa.row + 8 * (item % D2_RUNS)) * 2;
+            if (A_MMAJOR == 1) pa[p] = a_address + uint64_t(batch * sa.batch + 2 * (item / (TILE_M / 4)) * sa.col + m0 + 4 * (item % (TILE_M / 4))) * 2;
+            else pa[p] = a_address + uint64_t(batch * sa.batch + (m0 + item / D2_RUNS) * sa.row + 8 * (item % D2_RUNS)) * 2;
             if (B_KMAJOR == 1) pb[p] = b_address + uint64_t(batch * sb.batch + (n0 + item / D2_RUNS) * sb.col + 8 * (item % D2_RUNS)) * 2;
             else pb[p] = b_address + uint64_t(batch * sb.batch + 2 * (item / 32) * sb.row + n0 + 4 * (item % 32)) * 2;
         }
-        a_step = uint64_t(D2_TILE_K) * 2;
+        a_step = A_MMAJOR == 1 ? uint64_t(D2_TILE_K) * sa.col * 2 : uint64_t(D2_TILE_K) * 2;
         b_step = B_KMAJOR == 1 ? uint64_t(D2_TILE_K) * 2 : uint64_t(D2_TILE_K) * sb.row * 2;
     }
 
@@ -162,7 +166,10 @@ struct Dot2Loader
     {
         [unroll] for (uint p = 0; p < D2_ITEMS; p++)
         {
-            if (active(p)) ra[p] = load16(pa[p] + uint64_t(tile) * a_step);
+            uint64_t a = pa[p] + uint64_t(tile) * a_step;
+            if (!active(p)) {}
+            else if (A_MMAJOR == 1) ra[p] = uint4(load8(a), load8(a + uint64_t(sa.col) * 2));
+            else ra[p] = load16(a);
             uint64_t b = pb[p] + uint64_t(tile) * b_step;
             if (!activeB(p)) {}
             else if (B_KMAJOR == 1) rb[p] = load16(b);
@@ -176,11 +183,35 @@ struct Dot2Loader
         [unroll] for (uint p = 0; p < D2_ITEMS; p++)
         {
             uint item = t + p * (WG_x * WG_y);
-            if (active(p))
+            bool vec_a = VEC_LOADS == 1 && k_full && m0 + TILE_M <= M;
+            if (!active(p)) {}
+            else if (A_MMAJOR == 1)
+            {
+                uint k = k0 + 2 * (item / (TILE_M / 4));
+                uint m = m0 + 4 * (item % (TILE_M / 4));
+                uint base = batch * sa.batch + m * sa.row;
+                if (vec_a)
+                {
+                    uint64_t row_k = a_address + uint64_t(base + k * sa.col) * 2;
+                    ra[p] = uint4(load8(row_k), load8(row_k + uint64_t(sa.col) * 2));
+                }
+                else
+                {
+                    ra[p] = uint4(0);
+                    [unroll] for (uint v = 0; v < 4; v++)
+                    {
+                        bool row_in = m + v < M;
+                        uint lo = (row_in && k < K) ? halfBits(a_address, base + v * sa.row + k * sa.col) : 0;
+                        uint hi = (row_in && k + 1 < K) ? halfBits(a_address, base + v * sa.row + (k + 1) * sa.col) : 0;
+                        ra[p][v / 2] |= lo << (16 * (v % 2));
+                        ra[p][2 + v / 2] |= hi << (16 * (v % 2));
+                    }
+                }
+            }
+            else
             {
                 uint m = m0 + item / D2_RUNS;
-                bool vec = VEC_LOADS == 1 && k_full && m0 + TILE_M <= M;
-                ra[p] = loadKRun(a_address, batch * sa.batch + m * sa.row, sa.col, k0 + 8 * (item % D2_RUNS), K, m < M, vec);
+                ra[p] = loadKRun(a_address, batch * sa.batch + m * sa.row, sa.col, k0 + 8 * (item % D2_RUNS), K, m < M, vec_a);
             }
             bool vec_b = VEC_LOADS == 1 && k_full && n0 + D2_TILE_N <= N;
             if (!activeB(p)) {}
@@ -220,7 +251,12 @@ struct Dot2Loader
         [unroll] for (uint p = 0; p < D2_ITEMS; p++)
         {
             uint item = t + p * (WG_x * WG_y);
-            if (active(p))
+            if (!active(p)) {}
+            else if (A_MMAJOR == 1)
+            {
+                d2A[((item / (TILE_M / 4)) * D2_ROW_A + 4 * (item % (TILE_M / 4))) / 4] = packPairs(ra[p].xy, ra[p].zw);
+            }
+            else
             {
                 [unroll] for (uint q = 0; q < 4; q++) storePair(true, 4 * (item % D2_RUNS) + q, item / D2_RUNS, ra[p][q]);
             }

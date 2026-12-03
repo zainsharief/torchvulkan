@@ -227,7 +227,10 @@ bool matmul_dot2_vec_loads(const MatmulOperands& ops, int64_t b0)
     uint64_t address_a = get_batch_address(ops.self_b, b0);
     uint64_t address_b = get_batch_address(ops.other_b, b0);
     bool b_kmajor = strides_b[1] == 1 && strides_b[2] != 1;
-    bool vec_a = strides_a[2] == 1 && strides_a[1] % 8 == 0 && strides_a[0] % 8 == 0 && address_a % 16 == 0;
+    bool a_mmajor = strides_a[1] == 1 && strides_a[2] != 1;
+    // a K-major A loads 8 halves along K; an M-major one 4 halves along M from each of two K rows, like an N-major B
+    bool vec_a = a_mmajor ? strides_a[2] % 4 == 0 && strides_a[0] % 4 == 0 && address_a % 8 == 0
+                          : strides_a[2] == 1 && strides_a[1] % 8 == 0 && strides_a[0] % 8 == 0 && address_a % 16 == 0;
     bool vec_b = b_kmajor ? strides_b[2] % 8 == 0 && strides_b[0] % 8 == 0 && address_b % 16 == 0
                           : strides_b[2] == 1 && strides_b[1] % 4 == 0 && strides_b[0] % 4 == 0 && address_b % 8 == 0;
     return vec_a && vec_b;
@@ -272,6 +275,7 @@ TuneDispatch matmul_simd_dispatch(
     if (dot2 != Dot2Kind::None)
     {
         uint32_t b_kmajor = strides_b[1] == 1 && strides_b[2] != 1;
+        uint32_t a_mmajor = strides_a[1] == 1 && strides_a[2] != 1;
         TORCH_INTERNAL_ASSERT(tile_m == 64 || tile_m == 128, "dot2 matmul tile_m ", tile_m, " is not 64 or 128");
         // a B too large to stay cached is read again for every row tile; walking 8 row tiles per column tile reads it
         // once per 8. Set by size rather than tuned: a tuning probe runs part of the grid and doesn't see what the whole
@@ -288,6 +292,7 @@ TuneDispatch matmul_simd_dispatch(
              .push(b_kmajor)
              .at(9)
              .push(uint32_t(matmul_dot2_vec_loads(ops, b0)))
+             .push(a_mmajor)
              .at(11)
              .push(group_m);
     }
