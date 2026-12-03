@@ -231,11 +231,17 @@ AttentionTiling attention_tiling(const TuneConfig& config)
 }
 
 // attention_dot2.slang: float16, head size 128, no bias or causal mask, workgroups of 128 threads (subgroups of 32 or
-// 64) over 64 query rows and 32-key blocks. Its pair dot products are plain float math, which AMD's compilers turn into
+// 64) over 64 query rows and 32-key blocks. Its pair dot products are OpFDot2MixAcc32VALVE where the device exposes
+// VK_VALVE_shader_mixed_float_dot_product, else plain float math, which AMD's Windows compiler turns into
 // v_dot2_f32_f16 where the GPU has it.
 const uint32_t ATTENTION_DOT2_ROWS = 64;
 const uint32_t ATTENTION_DOT2_THREADS = 128;
 const uint64_t ATTENTION_DOT2_SHARED = 4 * (64 * 68 + 64 * 36 + 16 * 68); // sQ, sKV, sP: must match attention_dot2.slang
+
+torchvulkan::Kernel attention_dot2_kernel(const DeviceContext* device)
+{
+    return device->support_dot2_f16_f32 ? torchvulkan::Kernel::ATTENTION_DOT2 : torchvulkan::Kernel::ATTENTION_DOT2_PLAIN;
+}
 
 bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
 {
@@ -423,7 +429,7 @@ TuneDispatch attention_forward_dispatch(
 
     TuneDispatch d;
     if (t.dot2) {
-        d.key = ShaderKey{torchvulkan::Kernel::ATTENTION_DOT2, a.dtype};
+        d.key = ShaderKey{attention_dot2_kernel(get_device_context(a.q)), a.dtype};
         d.subgroupSize = t.subgroup;
         d.spd.push(static_cast<uint32_t>(a.group));
     } else if (t.coop) {
@@ -596,7 +602,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     } else {
         kernels.push_back(1);
     }
-    if (attention_dot2_fits(a, device) && can_dispatch(device, torchvulkan::Kernel::ATTENTION_DOT2, a.dtype)) kernels.push_back(2);
+    if (attention_dot2_fits(a, device) && can_dispatch(device, attention_dot2_kernel(device), a.dtype)) kernels.push_back(2);
 
     uint64_t max_threads = std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
     uint64_t max_l = uint64_t(1) << log2_ceil(a.L);
@@ -653,7 +659,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     };
 
     const TuneConfig& config = device->tuner->select(
-        ShaderKey{kernels.back() == 2 ? torchvulkan::Kernel::ATTENTION_DOT2
+        ShaderKey{kernels.back() == 2 ? attention_dot2_kernel(device)
                   : kernels.size() > 1 ? torchvulkan::Kernel::ATTENTION_COOP : torchvulkan::Kernel::ATTENTION_SIMD, a.dtype},
         attention_tune_key(a),
         space,

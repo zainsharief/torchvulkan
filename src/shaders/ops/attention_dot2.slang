@@ -3,7 +3,7 @@ module attention_dot2;
 __exported import core.dtype;
 import helpers.attention;
 
-// float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD, from plain float math), head size 128, no
+// float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD), head size 128, no
 // bias, no causal mask. One workgroup of 128 threads takes 64 query rows of one head and walks the keys in blocks of BC:
 // S = Q Kᵀ over 64 pairs of D, an online softmax in the exp2 domain, O += P V over BC / 2 pairs of keys.
 //
@@ -37,11 +37,36 @@ static groupshared uint4 sQ[DP * ROWQ / 4];
 static groupshared uint4 sKV[KV_WORDS / 4]; // K, then V
 static groupshared uint4 sP[KP * ROWP / 4];
 
-float dot2(uint a, uint b, float c)
+// a pair of halves times a pair of halves, added to a float32 accumulator: v_dot2_f32_f16 on AMD
+interface IDot2
 {
-    float2 fa = float2(bit_cast<half2>(a));
-    float2 fb = float2(bit_cast<half2>(b));
-    return fma(fa.y, fb.y, fma(fa.x, fb.x, c));
+    static float acc(uint a, uint b, float c);
+}
+
+// OpFDot2MixAcc32VALVE, where VK_VALVE_shader_mixed_float_dot_product is exposed (RADV)
+struct Dot2Valve : IDot2
+{
+    static float acc(uint a, uint b, float c)
+    {
+        half2 ha = bit_cast<half2>(a);
+        half2 hb = bit_cast<half2>(b);
+        return spirv_asm {
+            OpExtension "SPV_VALVE_mixed_float_dot_product";
+            OpCapability DotProductFloat16AccFloat32VALVE;
+            result:$$float = OpFDot2MixAcc32VALVE $ha $hb $c;
+        };
+    }
+}
+
+// the same pair product in plain float math: AMD's Windows compiler turns this pattern into v_dot2 itself
+struct Dot2Plain : IDot2
+{
+    static float acc(uint a, uint b, float c)
+    {
+        float2 fa = float2(bit_cast<half2>(a));
+        float2 fb = float2(bit_cast<half2>(b));
+        return fma(fa.y, fb.y, fma(fa.x, fb.x, c));
+    }
 }
 
 uint packHalf2(float a, float b)
@@ -108,6 +133,22 @@ void attention_dot2_main<T : ITorchVulkan>( // built for float16 only
     uint3 li : SV_GroupThreadID,
     uint3 wg : SV_GroupID,
     uniform AttentionPushConstants pcs)
+{
+    attentionDot2<Dot2Valve>(li, wg, pcs);
+}
+
+// without VK_VALVE_shader_mixed_float_dot_product: the same kernel, its pair products in plain float math
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void attention_dot2_plain_main<T : ITorchVulkan>(
+    uint3 li : SV_GroupThreadID,
+    uint3 wg : SV_GroupID,
+    uniform AttentionPushConstants pcs)
+{
+    attentionDot2<Dot2Plain>(li, wg, pcs);
+}
+
+void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
 {
     uint t = li.x;
     uint tx = t % 8;
@@ -184,7 +225,7 @@ void attention_dot2_main<T : ITorchVulkan>( // built for float16 only
             {
                 [ForceUnroll] for (uint i = 0; i < 4; i++)
                 {
-                    [ForceUnroll] for (uint j = 0; j < SC; j++) s[i][j] = dot2(qa[u][i], kb[u][j], s[i][j]);
+                    [ForceUnroll] for (uint j = 0; j < SC; j++) s[i][j] = P.acc(qa[u][i], kb[u][j], s[i][j]);
                 }
             }
         }
@@ -262,7 +303,7 @@ void attention_dot2_main<T : ITorchVulkan>( // built for float16 only
             }
             [ForceUnroll] for (uint i = 0; i < 4; i++)
             {
-                [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] = dot2(pa[i], vb[j], o[i][j]);
+                [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] = P.acc(pa[i], vb[j], o[i][j]);
             }
         }
         GroupMemoryBarrierWithGroupSync(); // V and P are no longer read
