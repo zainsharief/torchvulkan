@@ -59,6 +59,8 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> layer_norm_backwar
 
 // ops/softmax.cpp
 std::optional<at::Tensor> softmax_shader(const at::Tensor& self, int64_t dim, bool half_to_float, bool log);
+std::optional<at::Tensor> softmax_backward_shader(
+    const at::Tensor& grad_output, const at::Tensor& output, int64_t dim, at::ScalarType input_dtype, bool log);
 
 // ops/reduce.cpp
 at::Tensor sum_vulkan(const at::Tensor& self, c10::optional<at::ScalarType> dtype);

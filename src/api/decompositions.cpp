@@ -526,9 +526,10 @@ at::Tensor log_softmax_backward_vulkan(
     const at::Tensor& grad_output,
     const at::Tensor& output,
     int64_t dim,
-    at::ScalarType /* input_dtype */)
+    at::ScalarType input_dtype)
 {
     if (grad_output.numel() == 0) return grad_output.clone();
+    if (auto fused = torchvulkan::softmax_backward_shader(grad_output, output, dim, input_dtype, true)) return *fused;
 
     // half and bfloat16 in float32, rounded once, as softmax_backward_vulkan and the CPU's opmath
     at::ScalarType out_type = grad_output.scalar_type();
@@ -554,9 +555,10 @@ at::Tensor softmax_backward_vulkan(
     const at::Tensor& grad_output,
     const at::Tensor& output,
     int64_t dim,
-    at::ScalarType /* input_dtype */)
+    at::ScalarType input_dtype)
 {
     if (grad_output.numel() == 0) return grad_output.clone();
+    if (auto fused = torchvulkan::softmax_backward_shader(grad_output, output, dim, input_dtype, false)) return *fused;
 
     at::ScalarType out_type = grad_output.scalar_type();
     bool upcast = is_low_prec(out_type);

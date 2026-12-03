@@ -5,6 +5,8 @@ import core.indexing;
 
 // softmax or log_softmax over contiguous rows, ROW_THREADS threads per row (the workgroup, or one subgroup when a
 // workgroup takes ROWS short rows): one pass for the max and the sum of exponentials, one to write the result, in float32. NaN and inf are checked by their bits, as Vulkan doesn't promise to keep them.
+// softmax_backward_main: their gradients, from the output y and its gradient g, rows split the same way: one pass for
+// s = sum(g y) (softmax) or sum(g) (log_softmax), one to write y (g - s) or g - exp(y) s.
 
 [[vk::constant_id(0)]] const uint WG_x = 256;
 [[vk::constant_id(1)]] const uint LOG = 0;
@@ -23,6 +25,15 @@ struct SoftmaxPushConstants
 {
     uint64_t input;
     uint64_t output;
+    uint rows;
+    uint length;
+}
+
+struct SoftmaxBackwardPushConstants
+{
+    uint64_t grad;
+    uint64_t output; // the forward's output y
+    uint64_t result;
     uint rows;
     uint length;
 }
@@ -279,6 +290,105 @@ void softmax_main<T : ITorchVulkan, let V : int>(
         {
             vector<float, V> v = toFloat<T, V>(loadStep<T, V>(row_in, pcs.length, st, lane), pcs.length, st, lane);
             writeStep<T, V>(row_out, pcs.length, st, lane, v, m, s, log_s, nan_row);
+        }
+    }
+}
+
+// a step's sum term: g y (softmax) or g (log_softmax); past the end of the row 0
+float stepTerm<T : ITorchVulkan, let V : int>(vector<T, V> g, vector<T, V> y, uint length, uint step, uint lane)
+    where T.Accum == float
+{
+    float t = 0.0f;
+    [ForceUnroll] for (int u = 0; u < V; ++u)
+    {
+        float gu = g[u].toAccum();
+        float term = LOG == 1 ? gu : gu * y[u].toAccum();
+        if (stepIndex<V>(step, lane, u) < length) t = t + term;
+    }
+    return t;
+}
+
+void writeGradStep<T : ITorchVulkan, let V : int>(
+    uint64_t row_out, uint length, uint step, uint lane, vector<T, V> g, vector<T, V> y, float s)
+    where T.Accum == float
+{
+    vector<T, V> r;
+    [ForceUnroll] for (int u = 0; u < V; ++u)
+    {
+        float gu = g[u].toAccum(), yu = y[u].toAccum();
+        r[u] = T.fromAccum(LOG == 1 ? gu - exp(yu) * s : yu * (gu - s));
+    }
+    if (VEC_ALIGNED == 1)
+    {
+        uint i = stepIndex<V>(step, lane, 0);
+        if (i < length) storeWords<T, V>(row_out, i, r);
+        return;
+    }
+    [ForceUnroll] for (int u = 0; u < V; ++u)
+    {
+        uint i = stepIndex<V>(step, lane, u);
+        if (i < length) ((T*)row_out)[i] = r[u];
+    }
+}
+
+[shader("compute")]
+[numthreads(WG_x, 1, 1)]
+void softmax_backward_main<T : ITorchVulkan, let V : int>(
+    uint3 group : SV_GroupID,
+    uint3 li : SV_GroupThreadID,
+    uniform SoftmaxBackwardPushConstants pcs) where T.Accum == float
+{
+    uint row = flat_group(group) * ROWS + li.x / ROW_THREADS;
+    if (row >= pcs.rows) return;
+    uint lane = li.x % ROW_THREADS;
+    uint64_t offset = uint64_t(row) * pcs.length * uint64_t(sizeof(T));
+    uint64_t row_g = pcs.grad + offset, row_y = pcs.output + offset, row_out = pcs.result + offset;
+    uint steps = (pcs.length + ROW_THREADS * V - 1) / (ROW_THREADS * V);
+
+    float s = 0.0f;
+    vector<T, V> gs[MAX_STEPS], ys[MAX_STEPS];
+    if (CACHED == 1)
+    {
+        [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
+        {
+            if (st < steps)
+            {
+                gs[st] = loadStep<T, V>(row_g, pcs.length, st, lane);
+                ys[st] = loadStep<T, V>(row_y, pcs.length, st, lane);
+            }
+        }
+        [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
+        {
+            if (st < steps) s += stepTerm<T, V>(gs[st], ys[st], pcs.length, st, lane);
+        }
+    }
+    else
+    {
+        for (uint st = 0; st < steps; ++st)
+        {
+            s += stepTerm<T, V>(loadStep<T, V>(row_g, pcs.length, st, lane), loadStep<T, V>(row_y, pcs.length, st, lane),
+                                pcs.length, st, lane);
+        }
+    }
+
+    // a plain sum through the softmax reduction: with every max 0 its rescales are exp(0) = 1
+    float m = 0.0f;
+    uint special = 0;
+    reduceRow(lane, m, s, special);
+
+    if (CACHED == 1)
+    {
+        [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
+        {
+            if (st < steps) writeGradStep<T, V>(row_out, pcs.length, st, lane, gs[st], ys[st], s);
+        }
+    }
+    else
+    {
+        for (uint st = 0; st < steps; ++st)
+        {
+            writeGradStep<T, V>(row_out, pcs.length, st, lane, loadStep<T, V>(row_g, pcs.length, st, lane),
+                                loadStep<T, V>(row_y, pcs.length, st, lane), s);
         }
     }
 }
