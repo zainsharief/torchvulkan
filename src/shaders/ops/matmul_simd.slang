@@ -360,6 +360,10 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
         // a real loop, not unrolled: unrolled, LLPC (AMD_ENABLE_LLPC=1) hoisted all 8 pairs' shared-memory reads ahead
         // of the dot products and ran out of registers (256 VGPRs, scratch, 2 TFLOPS at TILE_M = 128); AMD's default
         // compiler unrolls it either way
+        // indices as a base plus kp times a row of uint4s plus constants, so the compiler keeps one running address
+        // per operand and reaches the rest through the reads' offsets (row0, col0 and the pad are multiples of 4)
+        uint a_base = stage * D2_STAGE_A + row0 / 4;
+        uint b_base = stage * D2_STAGE_B + col0 / 4;
         [loop] for (uint kp = 0; kp < D2_KP; kp++)
         {
             uint a[D2_TM_MAX];
@@ -367,14 +371,14 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
             {
                 if (i < TM)
                 {
-                    uint4 a4 = d2A[stage * D2_STAGE_A + (kp * D2_ROW_A + row0 + i) / 4];
+                    uint4 a4 = d2A[a_base + kp * (D2_ROW_A / 4) + i / 4];
                     a[i] = a4.x; a[i + 1] = a4.y; a[i + 2] = a4.z; a[i + 3] = a4.w;
                 }
             }
             uint b[D2_TN];
             [ForceUnroll] for (int j = 0; j < D2_TN; j += 4)
             {
-                uint4 b4 = d2B[stage * D2_STAGE_B + (kp * D2_ROW_B + col0 + 8 * j) / 4];
+                uint4 b4 = d2B[b_base + kp * (D2_ROW_B / 4) + 2 * j];
                 b[j] = b4.x; b[j + 1] = b4.y; b[j + 2] = b4.z; b[j + 3] = b4.w;
             }
 
