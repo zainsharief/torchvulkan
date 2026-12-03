@@ -260,6 +260,27 @@ bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
     return true;
 }
 
+// attention_dot2_backward.slang: the same conditions, on contiguous q, k, v and dout; workgroups of 128 threads own 32
+// keys (dK, dV) or 32 query rows (dQ) and stream the other side 16 at a time
+const uint32_t ATTENTION_DOT2_BACKWARD_OWN = 32;
+const uint64_t ATTENTION_DOT2_BACKWARD_SHARED = 4 * (2 * 64 * 36 + 2 * 64 * 20 + 2 * 8 * 36); // must match the shader
+
+torchvulkan::Kernel attention_dot2_backward_kernel(const DeviceContext* device)
+{
+    return device->support_dot2_f16_f32 ? torchvulkan::Kernel::ATTENTION_DOT2_BACKWARD
+                                        : torchvulkan::Kernel::ATTENTION_DOT2_PLAIN_BACKWARD;
+}
+
+bool attention_dot2_backward_fits(const Attention& a, const at::Tensor& dout, const DeviceContext* device)
+{
+    if (!attention_dot2_fits(a, device)) return false;
+    if (ATTENTION_DOT2_BACKWARD_SHARED > device->properties.limits.maxComputeSharedMemorySize) return false;
+    for (const at::Tensor& t : {a.q, a.k, a.v, dout}) {
+        if (!t.is_contiguous() || get_tensor_address(t) % 16 != 0) return false;
+    }
+    return can_dispatch(device, attention_dot2_backward_kernel(device), a.dtype);
+}
+
 const uint32_t ATTENTION_SIMD_PAD = 1; // must match PAD in attention_simd.slang
 
 // must match how attention_simd.slang's forward splits rows and columns over threads
@@ -714,7 +735,13 @@ TuneDispatch attention_backward_dispatch(
     at::Tensor bias = expanded_bias(a);
 
     TuneDispatch d;
-    if (t.coop) {
+    if (t.dot2) {
+        d.key = ShaderKey{attention_dot2_backward_kernel(get_device_context(a.q)), a.dtype};
+        d.subgroupSize = t.subgroup;
+        d.spd.push(static_cast<uint32_t>(a.group))
+             .push(D)
+             .push(static_cast<uint32_t>(mode));
+    } else if (t.coop) {
         uint32_t subgroups = t.wg / t.subgroup;
         uint32_t Dp = static_cast<uint32_t>(round_up(D, t.block));
         uint32_t Dvp = static_cast<uint32_t>(round_up(Dv, t.block));
@@ -809,6 +836,7 @@ bool run_backward(
     } else {
         kernels.push_back(1);
     }
+    if (attention_dot2_backward_fits(a, dout, device)) kernels.push_back(2);
 
     TuneSpace space;
     space.params = {
@@ -822,6 +850,13 @@ bool run_backward(
     space.kernel_param = 0;
     space.valid = [&](const TuneConfig& config) {
         AttentionTiling t = attention_tiling(config);
+        if (t.dot2) {
+            // its tiling is fixed (br and bc both the 32 owned items, so the grid below is right): the other params
+            // take one value
+            return t.wg == ATTENTION_DOT2_THREADS && t.br == ATTENTION_DOT2_BACKWARD_OWN && t.bc == ATTENTION_DOT2_BACKWARD_OWN &&
+                   t.block == blocks.front() && (t.subgroup == 32 || t.subgroup == 64) &&
+                   ceil_div(length, ATTENTION_DOT2_BACKWARD_OWN) <= limits.maxComputeWorkGroupCount[0];
+        }
         if (t.wg > max_threads || t.bc > t.wg || t.wg % t.bc != 0) return false;
         uint64_t owned = mode == AttentionMode::BACKWARD_KV ? t.bc : t.br;
         if (owned > std::max<uint64_t>(2 * max_length, 8) || ceil_div(length, owned) > limits.maxComputeWorkGroupCount[0]) return false;

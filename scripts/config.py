@@ -180,6 +180,12 @@ KERNELS = [
     Kernel('attention_dot2_plain', 'ops/attention_dot2.slang', [
         Entry('attention_dot2_plain_main', [F16]),
     ]),
+    Kernel('attention_dot2_backward', 'ops/attention_dot2_backward.slang', [
+        Entry('attention_dot2_backward_main', [F16]),
+    ]),
+    Kernel('attention_dot2_plain_backward', 'ops/attention_dot2_backward.slang', [
+        Entry('attention_dot2_plain_backward_main', [F16]),
+    ]),
     Kernel('nllloss', 'ops/nllloss.slang', [
         Entry('nllloss_main', ALL_FLOATS),
     ]),
