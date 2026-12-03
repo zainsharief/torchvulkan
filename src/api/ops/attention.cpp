@@ -240,7 +240,8 @@ bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
 {
     if (a.dtype != at::kHalf || device->properties.vendorID != 0x1002 || !device->support_float16) return false;
     if (a.D != 128 || a.Dv != 128 || a.bias.defined() || a.causal) return false;
-    if (!device->support_subgroup_control || device->min_subgroup_size > 32 || device->max_subgroup_size < 32) return false;
+    // a row's 8 lanes share a subgroup at 32 or 64 lanes; where both run, the tuner picks
+    if (device->max_subgroup_size < 32 || device->min_subgroup_size > 64) return false;
     if (ATTENTION_DOT2_SHARED > device->properties.limits.maxComputeSharedMemorySize) return false;
     // rows load 16 bytes at a time
     for (const at::Tensor& t : {a.q, a.k, a.v}) {
@@ -420,7 +421,7 @@ TuneDispatch attention_forward_dispatch(
     TuneDispatch d;
     if (t.dot2) {
         d.key = ShaderKey{torchvulkan::Kernel::ATTENTION_DOT2, a.dtype};
-        d.subgroupSize = 32;
+        d.subgroupSize = t.subgroup;
         d.spd.push(static_cast<uint32_t>(a.group));
     } else if (t.coop) {
         uint32_t Dp = static_cast<uint32_t>(round_up(D, t.block));
@@ -617,7 +618,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
         if (t.dot2) {
             // its tiling is fixed: the other params take one value
             return t.wg == ATTENTION_DOT2_THREADS && t.br == ATTENTION_DOT2_ROWS && t.bc == 32 && t.block == blocks.front() &&
-                   t.subgroup == 32 && t.splits == 1 && t.lanes == 2 && t.vg == 1 &&
+                   (t.subgroup == 32 || t.subgroup == 64) && t.splits == 1 && t.lanes == 2 && t.vg == 1 &&
                    ceil_div(a.L, t.br) <= limits.maxComputeWorkGroupCount[0];
         }
         if (t.wg > max_threads || (!t.coop && t.bc > t.wg) || t.br > t.wg) return false;
