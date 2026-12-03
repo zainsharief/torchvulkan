@@ -217,6 +217,7 @@ struct AttentionTiling {
     uint32_t splits = 1;
     uint32_t lanes = 2;
     uint32_t vg = 1;
+    bool dot2 = false;
 };
 
 AttentionTiling attention_tiling(const TuneConfig& config)
@@ -225,7 +226,28 @@ AttentionTiling attention_tiling(const TuneConfig& config)
     if (config.values.size() > 6) t.splits = config[6];
     if (config.values.size() > 7) t.lanes = config[7];
     if (config.values.size() > 8) t.vg = config[8];
+    t.dot2 = config[0] == 2;
     return t;
+}
+
+// attention_dot2.slang: float16, head size 128, no bias or causal mask, wave32 workgroups of 128 threads over 64 query
+// rows and 32-key blocks. Its pair dot products are plain float math, which AMD's compilers turn into v_dot2_f32_f16.
+const uint32_t ATTENTION_DOT2_ROWS = 64;
+const uint32_t ATTENTION_DOT2_THREADS = 128;
+const uint64_t ATTENTION_DOT2_SHARED = 4 * (64 * 68 + 64 * 36 + 16 * 68); // sQ, sKV, sP: must match attention_dot2.slang
+
+bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
+{
+    if (a.dtype != at::kHalf || device->properties.vendorID != 0x1002 || !device->support_float16) return false;
+    if (a.D != 128 || a.Dv != 128 || a.bias.defined() || a.causal) return false;
+    if (!device->support_subgroup_control || device->min_subgroup_size > 32 || device->max_subgroup_size < 32) return false;
+    if (ATTENTION_DOT2_SHARED > device->properties.limits.maxComputeSharedMemorySize) return false;
+    // rows load 16 bytes at a time
+    for (const at::Tensor& t : {a.q, a.k, a.v}) {
+        if (get_tensor_address(t) % 16 != 0 || t.stride(3) != 1) return false;
+        for (int i = 0; i < 3; i++) if (t.stride(i) % 8 != 0) return false;
+    }
+    return true;
 }
 
 const uint32_t ATTENTION_SIMD_PAD = 1; // must match PAD in attention_simd.slang
@@ -396,7 +418,11 @@ TuneDispatch attention_forward_dispatch(
     uint32_t keys = t.splits > 1 ? static_cast<uint32_t>(split_keys(a, t)) : 0;
 
     TuneDispatch d;
-    if (t.coop) {
+    if (t.dot2) {
+        d.key = ShaderKey{torchvulkan::Kernel::ATTENTION_DOT2, a.dtype};
+        d.subgroupSize = 32;
+        d.spd.push(static_cast<uint32_t>(a.group));
+    } else if (t.coop) {
         uint32_t Dp = static_cast<uint32_t>(round_up(D, t.block));
         uint32_t Dvp = static_cast<uint32_t>(round_up(Dv, t.block));
         CoopForwardLayout c = coop_forward_layout(t, Dp, Dvp);
@@ -566,6 +592,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     } else {
         kernels.push_back(1);
     }
+    if (attention_dot2_fits(a, device) && can_dispatch(device, torchvulkan::Kernel::ATTENTION_DOT2, a.dtype)) kernels.push_back(2);
 
     uint64_t max_threads = std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
     uint64_t max_l = uint64_t(1) << log2_ceil(a.L);
@@ -587,6 +614,12 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     space.kernel_param = 0;
     space.valid = [&](const TuneConfig& config) {
         AttentionTiling t = attention_tiling(config);
+        if (t.dot2) {
+            // its tiling is fixed: the other params take one value
+            return t.wg == ATTENTION_DOT2_THREADS && t.br == ATTENTION_DOT2_ROWS && t.bc == 32 && t.block == blocks.front() &&
+                   t.subgroup == 32 && t.splits == 1 && t.lanes == 2 && t.vg == 1 &&
+                   ceil_div(a.L, t.br) <= limits.maxComputeWorkGroupCount[0];
+        }
         if (t.wg > max_threads || (!t.coop && t.bc > t.wg) || t.br > t.wg) return false;
         if (t.splits > 1 && ((t.splits - 1) * split_keys(a, t) >= a.S || t.splits > limits.maxComputeWorkGroupCount[2])) return false;
         if (t.br > std::max<uint64_t>(2 * max_l, 8) || ceil_div(a.L, t.br) > limits.maxComputeWorkGroupCount[0]) return false;
@@ -616,7 +649,8 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     };
 
     const TuneConfig& config = device->tuner->select(
-        ShaderKey{kernels.size() > 1 ? torchvulkan::Kernel::ATTENTION_COOP : torchvulkan::Kernel::ATTENTION_SIMD, a.dtype},
+        ShaderKey{kernels.back() == 2 ? torchvulkan::Kernel::ATTENTION_DOT2
+                  : kernels.size() > 1 ? torchvulkan::Kernel::ATTENTION_COOP : torchvulkan::Kernel::ATTENTION_SIMD, a.dtype},
         attention_tune_key(a),
         space,
         [&](const TuneConfig& c) {

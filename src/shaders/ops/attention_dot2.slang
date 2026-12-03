@@ -1,0 +1,279 @@
+module attention_dot2;
+
+__exported import core.dtype;
+import helpers.attention;
+
+// float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD, from plain float math), head size 128, no
+// bias, no causal mask. One workgroup of 128 threads takes 64 query rows of one head and walks the keys in blocks of BC:
+// S = Q Kᵀ over 64 pairs of D, an online softmax in the exp2 domain, O += P V over BC / 2 pairs of keys.
+//
+// Thread t = 8 ty + tx owns query rows 4 ty .. 4 ty + 3, key columns tx * 4 + 32 (j / 4) + j % 4 (j < SC) of S and
+// output columns tx * 4 + 32 (j / 4) + j % 4 (j < 16) of O: a row's 8 owners are adjacent lanes of one subgroup, and
+// the rescale of O stays in the thread. Shared memory holds half pairs: Q and K as [D pair][row | key], V as
+// [key pair][dim], P as [key pair][row]. V is loaded into registers while S is computed and the next K block while P V
+// is; V then replaces K in shared memory. Rows and keys past L and S read the last one; keys past S get no weight.
+// The host checks that q, k, v and out rows are 16-byte aligned and their last dim is contiguous.
+
+[[vk::constant_id(0)]] const uint GROUP = 1;
+
+static const uint D = 128;
+static const uint DP = D / 2;
+static const uint BR = 64;
+static const uint BC = 32; // keys per block: 64 would need more than the 32 KB of shared memory AMD's drivers allow
+static const uint KP = BC / 2;
+static const uint SC = BC / 8; // keys per thread
+static const uint WGT = 128;
+static const uint Q_ITEMS = BR * (D / 8) / WGT; // 8-half runs per thread
+static const uint K_ITEMS = BC * (D / 8) / WGT;
+static const uint V_ITEMS = KP * (D / 4) / WGT; // 4 dims of a key pair per item
+// pair rows padded by 4 words: 16-byte aligned, and the transposing stores spread over the banks
+static const uint ROWQ = BR + 4;
+static const uint ROWK = BC + 4;
+static const uint ROWV = D + 4;
+static const uint ROWP = BR + 4;
+static const uint KV_WORDS = DP * ROWK > KP * ROWV ? DP * ROWK : KP * ROWV;
+
+static groupshared uint4 sQ[DP * ROWQ / 4];
+static groupshared uint4 sKV[KV_WORDS / 4]; // K, then V
+static groupshared uint4 sP[KP * ROWP / 4];
+
+float dot2(uint a, uint b, float c)
+{
+    float2 fa = float2(bit_cast<half2>(a));
+    float2 fb = float2(bit_cast<half2>(b));
+    return fma(fa.y, fb.y, fma(fa.x, fb.x, c));
+}
+
+uint packHalf2(float a, float b)
+{
+    return bit_cast<uint>(half2(half(a), half(b)));
+}
+
+uint4 packPairs(uint2 r0, uint2 r1)
+{
+    return uint4((r0.x & 0xffffu) | (r1.x << 16), (r0.x >> 16) | (r1.x & 0xffff0000u),
+                 (r0.y & 0xffffu) | (r1.y << 16), (r0.y >> 16) | (r1.y & 0xffff0000u));
+}
+
+// halves 8 run .. 8 run + 7 of a row, as 4 D pairs
+uint4 loadRun(uint64_t base, uint row_stride, uint row, uint run)
+{
+    return loadAligned<16>((uint4*)(base + (uint64_t(row) * row_stride + run * 8) * 2));
+}
+
+void stashQ(uint row, uint run, uint4 x)
+{
+    [ForceUnroll] for (uint q = 0; q < 4; q++)
+    {
+        uint word = (run * 4 + q) * ROWQ + row;
+        sQ[word / 4][word % 4] = x[q];
+    }
+}
+
+void stashK(uint key, uint run, uint4 x)
+{
+    [ForceUnroll] for (uint q = 0; q < 4; q++)
+    {
+        uint word = (run * 4 + q) * ROWK + key;
+        sKV[word / 4][word % 4] = x[q];
+    }
+}
+
+float rowMax8(float x)
+{
+    uint lane = WaveGetLaneIndex();
+    x = max(x, WaveReadLaneAt(x, lane ^ 1));
+    x = max(x, WaveReadLaneAt(x, lane ^ 2));
+    return max(x, WaveReadLaneAt(x, lane ^ 4));
+}
+
+float rowSum8(float x)
+{
+    uint lane = WaveGetLaneIndex();
+    x += WaveReadLaneAt(x, lane ^ 1);
+    x += WaveReadLaneAt(x, lane ^ 2);
+    return x + WaveReadLaneAt(x, lane ^ 4);
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void attention_dot2_main<T : ITorchVulkan>( // built for float16 only
+    uint3 li : SV_GroupThreadID,
+    uint3 wg : SV_GroupID,
+    uniform AttentionPushConstants pcs)
+{
+    uint t = li.x;
+    uint tx = t % 8;
+    uint ty = t / 8;
+    uint h = wg.y;
+    uint b = wg.z;
+    uint kvh = h / GROUP;
+    uint row0 = wg.x * BR;
+    uint L = pcs.L;
+    uint S = pcs.S;
+    uint64_t q_base = pcs.q + uint64_t(b * pcs.q_batch + h * pcs.q_head) * 2;
+    uint64_t k_base = pcs.k + uint64_t(b * pcs.k_batch + kvh * pcs.k_head) * 2;
+    uint64_t v_base = pcs.v + uint64_t(b * pcs.v_batch + kvh * pcs.v_head) * 2;
+    const float LOG2E = 1.4426950408889634;
+    float scale_log2 = pcs.scale * LOG2E;
+
+    // item i: row (or key) i % rows, run i / rows, so a subgroup's stores go to consecutive words
+    [ForceUnroll] for (uint p = 0; p < Q_ITEMS; p++)
+    {
+        uint item = t + p * WGT;
+        stashQ(item % BR, item / BR, loadRun(q_base, pcs.q_row, min(row0 + item % BR, L - 1), item / BR));
+    }
+    [ForceUnroll] for (uint p = 0; p < K_ITEMS; p++)
+    {
+        uint item = t + p * WGT;
+        stashK(item % BC, item / BC, loadRun(k_base, pcs.k_row, min(item % BC, S - 1), item / BC));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    float o[4][16];
+    float m[4], l[4];
+    [ForceUnroll] for (uint i = 0; i < 4; i++)
+    {
+        [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] = 0.0;
+        m[i] = -1.0e30;
+        l[i] = 0.0;
+    }
+    uint2 vr[2 * V_ITEMS];
+    uint4 kr[K_ITEMS];
+    [ForceUnroll] for (uint p = 0; p < K_ITEMS; p++) kr[p] = uint4(0);
+
+    for (uint c0 = 0; c0 < S; c0 += BC)
+    {
+        // V of this block into registers while the scores are computed: item i is key pair i / 32, dims 4 (i % 32) .. +4
+        [ForceUnroll] for (uint p = 0; p < V_ITEMS; p++)
+        {
+            uint item = t + p * WGT;
+            uint key = c0 + 2 * (item / 32);
+            uint64_t col = uint64_t((item % 32) * 4) * 2;
+            vr[2 * p] = loadAligned<8>((uint2*)(v_base + uint64_t(min(key, S - 1)) * pcs.v_row * 2 + col));
+            vr[2 * p + 1] = loadAligned<8>((uint2*)(v_base + uint64_t(min(key + 1, S - 1)) * pcs.v_row * 2 + col));
+        }
+
+        float s[4][SC];
+        [ForceUnroll] for (uint i = 0; i < 4; i++)
+        {
+            [ForceUnroll] for (uint j = 0; j < SC; j++) s[i][j] = 0.0;
+        }
+        [loop] for (uint dp = 0; dp < DP; dp++)
+        {
+            uint4 qa = sQ[dp * (ROWQ / 4) + ty];
+            uint kb[SC];
+            [ForceUnroll] for (uint r = 0; r < SC / 4; r++)
+            {
+                uint4 x = sKV[dp * (ROWK / 4) + tx + 8 * r];
+                kb[4 * r] = x.x; kb[4 * r + 1] = x.y; kb[4 * r + 2] = x.z; kb[4 * r + 3] = x.w;
+            }
+            [ForceUnroll] for (uint i = 0; i < 4; i++)
+            {
+                [ForceUnroll] for (uint j = 0; j < SC; j++) s[i][j] = dot2(qa[i], kb[j], s[i][j]);
+            }
+        }
+
+        // keys past S get no weight
+        [ForceUnroll] for (uint j = 0; j < SC; j++)
+        {
+            if (c0 + tx * 4 + 32 * (j / 4) + j % 4 >= S)
+            {
+                [ForceUnroll] for (uint i = 0; i < 4; i++) s[i][j] = -1.0e30;
+            }
+        }
+
+        // online softmax in the exp2 domain; this thread's keys come in pairs (0,1) (2,3) ...
+        uint pw[4][SC / 2];
+        [ForceUnroll] for (uint i = 0; i < 4; i++)
+        {
+            float mx = s[i][0];
+            [ForceUnroll] for (uint j = 1; j < SC; j++) mx = max(mx, s[i][j]);
+            float m_new = max(m[i], rowMax8(mx) * scale_log2);
+            float alpha = exp2(m[i] - m_new);
+            float pv[SC];
+            float sum = 0.0;
+            [ForceUnroll] for (uint j = 0; j < SC; j++)
+            {
+                pv[j] = exp2(s[i][j] * scale_log2 - m_new);
+                sum += pv[j];
+            }
+            l[i] = l[i] * alpha + sum;
+            m[i] = m_new;
+            [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] *= alpha;
+            [ForceUnroll] for (uint q = 0; q < SC / 2; q++) pw[i][q] = packHalf2(pv[2 * q], pv[2 * q + 1]);
+        }
+        // key pair of this thread's pair q: keys tx * 4 + 32 (q / 2) + 2 (q % 2)
+        [ForceUnroll] for (uint q = 0; q < SC / 2; q++)
+        {
+            uint kp = (q / 2) * 16 + 2 * tx + q % 2;
+            sP[kp * (ROWP / 4) + ty] = uint4(pw[0][q], pw[1][q], pw[2][q], pw[3][q]);
+        }
+        GroupMemoryBarrierWithGroupSync(); // K is no longer read, P is written
+
+        [ForceUnroll] for (uint p = 0; p < V_ITEMS; p++)
+        {
+            uint item = t + p * WGT;
+            sKV[(item / 32) * (ROWV / 4) + item % 32] = packPairs(vr[2 * p], vr[2 * p + 1]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        // the next K block into registers while P V is computed
+        bool more = c0 + BC < S;
+        if (more)
+        {
+            [ForceUnroll] for (uint p = 0; p < K_ITEMS; p++)
+            {
+                uint item = t + p * WGT;
+                kr[p] = loadRun(k_base, pcs.k_row, min(c0 + BC + item % BC, S - 1), item / BC);
+            }
+        }
+
+        [loop] for (uint kp = 0; kp < KP; kp++)
+        {
+            uint4 pa = sP[kp * (ROWP / 4) + ty];
+            uint vb[16];
+            [ForceUnroll] for (uint jj = 0; jj < 4; jj++)
+            {
+                uint4 x = sKV[kp * (ROWV / 4) + tx + 8 * jj];
+                vb[4 * jj] = x.x; vb[4 * jj + 1] = x.y; vb[4 * jj + 2] = x.z; vb[4 * jj + 3] = x.w;
+            }
+            [ForceUnroll] for (uint i = 0; i < 4; i++)
+            {
+                [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] = dot2(pa[i], vb[j], o[i][j]);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync(); // V and P are no longer read
+
+        if (more)
+        {
+            [ForceUnroll] for (uint p = 0; p < K_ITEMS; p++)
+            {
+                uint item = t + p * WGT;
+                stashK(item % BC, item / BC, kr[p]);
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    const float LN2 = 0.6931471805599453;
+    [ForceUnroll] for (uint i = 0; i < 4; i++)
+    {
+        float total = rowSum8(l[i]);
+        uint row = row0 + 4 * ty + i;
+        if (row < L)
+        {
+            float inv = 1.0 / total;
+            uint64_t out = pcs.out + (uint64_t(b * pcs.out_batch + h * pcs.out_head) + uint64_t(row) * pcs.out_row) * 2;
+            [ForceUnroll] for (uint jj = 0; jj < 4; jj++)
+            {
+                uint col = tx * 4 + 32 * jj;
+                uint2 w = uint2(packHalf2(o[i][4 * jj] * inv, o[i][4 * jj + 1] * inv),
+                                packHalf2(o[i][4 * jj + 2] * inv, o[i][4 * jj + 3] * inv));
+                *(uint2*)(out + uint64_t(col) * 2) = w;
+            }
+            // natural-log logsumexp of the scaled scores, as the other attention kernels write it
+            if (tx == 0) ((float*)pcs.lse)[(b * pcs.heads + h) * L + row] = (m[i] + log2(total)) * LN2;
+        }
+    }
+}

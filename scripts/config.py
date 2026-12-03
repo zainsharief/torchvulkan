@@ -174,6 +174,9 @@ KERNELS = [
     Kernel('attention_simd_backward', 'ops/attention_simd.slang', [
         Entry('attention_simd_backward_main', FLOATS),
     ]),
+    Kernel('attention_dot2', 'ops/attention_dot2.slang', [
+        Entry('attention_dot2_main', [F16]),
+    ]),
     Kernel('nllloss', 'ops/nllloss.slang', [
         Entry('nllloss_main', ALL_FLOATS),
     ]),
