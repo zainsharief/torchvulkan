@@ -198,9 +198,16 @@ enum class Dot2Kind { None, Valve, Plain };
 // exposes it, else on AMD in plain float math, which AMD's Windows compiler turns into the same instruction
 Dot2Kind matmul_dot2_kind(DeviceContext* device, c10::ScalarType dtype)
 {
-    if (dtype != at::kHalf || !device->support_float16) return Dot2Kind::None;
-    if (device->support_dot2_f16_f32) return Dot2Kind::Valve;
-    return device->properties.vendorID == 0x1002 ? Dot2Kind::Plain : Dot2Kind::None;
+    // native float16 (not emulated), 16-bit loads for unaligned elements, and the shared memory of a 128-row tile:
+    // 32 halves of K as 16 pair rows of A and B, each padded by 4 words (d2A and d2B in matmul_simd.slang)
+    const uint64_t shared_bytes = 4 * 16 * ((MATMUL_MAX_TILE_M + 4) + (MATMUL_TILE_N + 4));
+    if (dtype != at::kHalf || !device->support_float16 || !device->support_int16) return Dot2Kind::None;
+    if (device->dtype_mode[static_cast<size_t>(dtype)] != torchvulkan::DtypeMode::NATIVE) return Dot2Kind::None;
+    if (shared_bytes > device->properties.limits.maxComputeSharedMemorySize) return Dot2Kind::None;
+    Dot2Kind kind = device->support_dot2_f16_f32 ? Dot2Kind::Valve
+                  : device->properties.vendorID == 0x1002 ? Dot2Kind::Plain : Dot2Kind::None;
+    torchvulkan::Kernel kernel = kind == Dot2Kind::Valve ? torchvulkan::Kernel::MATMUL_DOT2 : torchvulkan::Kernel::MATMUL_DOT2_PLAIN;
+    return kind != Dot2Kind::None && can_dispatch(device, kernel, dtype) ? kind : Dot2Kind::None;
 }
 
 // the tuners' dot2 parameter: 1 runs the dot2 kernel instead of the SIMD kernel, so devices where it is slower keep SIMD
@@ -256,14 +263,10 @@ TuneDispatch matmul_simd_dispatch(
         bool vec_a = strides_a[2] == 1 && strides_a[1] % 8 == 0 && strides_a[0] % 8 == 0 && address_a % 16 == 0;
         bool vec_b = b_kmajor ? strides_b[2] % 8 == 0 && strides_b[0] % 8 == 0 && address_b % 16 == 0
                               : strides_b[2] == 1 && strides_b[1] % 4 == 0 && strides_b[0] % 4 == 0 && address_b % 8 == 0;
-        // a K-major B with 64-row tiles reads its rows 32 halves (64 bytes) per tile instead of 16; with 128-row tiles,
-        // or an N-major B, the doubled shared memory costs more than it saves. Must match d2A and d2B in matmul_simd.slang.
-        uint32_t tile_k = 16;
-        uint64_t shared_32 = 4 * 2 * (32 / 2) * ((tile_m + 4) + (MATMUL_TILE_N + 4));
-        if (b_kmajor && tile_m == 64 && shared_32 <= get_device_context(out)->properties.limits.maxComputeSharedMemorySize) tile_k = 32;
-        // a B too large to stay cached is read again for every row tile; walking 8 row tiles per column tile reads
-        // it once per 8. These are set by size rather than tuned, because a tuning probe runs part of the grid and
-        // doesn't see what the whole grid does to the caches.
+        TORCH_INTERNAL_ASSERT(tile_m == 64 || tile_m == 128, "dot2 matmul tile_m ", tile_m, " is not 64 or 128");
+        // a B too large to stay cached is read again for every row tile; walking 8 row tiles per column tile reads it
+        // once per 8. Set by size rather than tuned: a tuning probe runs part of the grid and doesn't see what the whole
+        // grid does to the caches.
         uint32_t group_m = uint64_t(K) * N * c10::elementSize(result_dtype) >= (uint64_t(32) << 20) ? 8 : 1;
         d.key = ShaderKey{dot2 == Dot2Kind::Valve ? torchvulkan::Kernel::MATMUL_DOT2 : torchvulkan::Kernel::MATMUL_DOT2_PLAIN, result_dtype};
         d.spd.push(MATMUL_DOT2_WG_X)
@@ -276,7 +279,7 @@ TuneDispatch matmul_simd_dispatch(
              .push(b_kmajor)
              .at(9)
              .push(uint32_t(vec_a && vec_b))
-             .push(tile_k)
+             .at(11)
              .push(group_m);
     }
     else

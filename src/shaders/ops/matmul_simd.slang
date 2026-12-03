@@ -50,23 +50,21 @@ void matmul_simd_main<T : ITorchVulkan, let VEC : int>(
 //
 // The workgroup is 8 x 16 threads (WG_x along N, WG_y along M) and each thread computes 16 columns by TILE_M / 16 rows;
 // its columns are 4 runs of 4, 32 apart, so the 8 threads along N read 32 consecutive words of sB (no bank conflicts).
-// Shared memory holds two stages of the tile as K pairs, pair-major: sA[kp][m] and sB[kp][n] are uints of two halves, so
-// a thread reads its rows and columns of one pair as uint4s. The next tile's global loads go to registers while this one
-// computes, then into the other stage. IS_ALIGNED is ignored (the host passes 0 so the epilogue honours every stride);
-// VEC_LOADS says rows are 16-byte aligned along K (and, for an N-major B, 8-byte aligned along N), so tiles inside the
-// matrix load 8 halves at a time.
-//
-// DOT2_TILE_K (16 or 32): a K-major operand (A, and F.linear's weight) is read in runs of DOT2_TILE_K halves per row, and
-// 16 halves use a quarter of each 128-byte line per tile. DOT2_GROUP_M: workgroups walk DOT2_GROUP_M row tiles per column
-// tile, so a weight larger than the GPU's caches is read once per group instead of once per row tile.
+// Shared memory holds one K tile of 32 halves as K pairs, pair-major: sA[kp][m] and sB[kp][n] are uints of two halves,
+// so a thread reads its rows and columns of one pair as uint4s. The next tile's global loads go to registers while this
+// one computes, and are stored once every thread is past it. 32 halves per tile read a K-major operand (A, and
+// F.linear's weight) 64 bytes per row; one stage of them fits where two of 16 did. IS_ALIGNED is ignored (the host
+// passes 0 so the epilogue honours every stride); VEC_LOADS says rows are 16-byte aligned along K (and, for an N-major
+// B, 8-byte aligned along N), so tiles inside the matrix load 8 halves at a time. DOT2_GROUP_M: workgroups walk
+// DOT2_GROUP_M row tiles per column tile, so a weight larger than the GPU's caches is read once per group instead of
+// once per row tile.
 
 // id 9: gemm_simd's ids run to 8 (conv_simd uses 6)
 [[vk::constant_id(9)]] const uint VEC_LOADS = 0;
-[[vk::constant_id(10)]] const uint DOT2_TILE_K = 16;
 [[vk::constant_id(11)]] const uint DOT2_GROUP_M = 1;
 
 static const int D2_TILE_N = 128;
-static const int D2_TILE_K = DOT2_TILE_K;
+static const int D2_TILE_K = 32;
 static const int D2_RUNS = D2_TILE_K / 8; // 8-half load items per row along K
 static const int D2_ITEMS = 4; // load items per thread, at most
 static const int D2_KP = D2_TILE_K / 2;
@@ -79,8 +77,8 @@ static const int D2_ROW_B = D2_TILE_N + D2_PAD;
 static const int D2_STAGE_A = D2_KP * D2_ROW_A / 4;
 static const int D2_STAGE_B = D2_KP * D2_ROW_B / 4;
 
-static groupshared uint4 d2A[2 * D2_STAGE_A];
-static groupshared uint4 d2B[2 * D2_STAGE_B];
+static groupshared uint4 d2A[D2_STAGE_A];
+static groupshared uint4 d2B[D2_STAGE_B];
 
 interface IDot2
 {
@@ -135,9 +133,9 @@ uint4 packPairs(uint2 r0, uint2 r1)
                  (r0.y & 0xffffu) | (r1.y << 16), (r0.y >> 16) | (r1.y & 0xffff0000u));
 }
 
-void storePair(uint stage, bool is_a, uint kp, uint i, uint value)
+void storePair(bool is_a, uint kp, uint i, uint value)
 {
-    uint word = is_a ? stage * D2_STAGE_A * 4 + kp * D2_ROW_A + i : stage * D2_STAGE_B * 4 + kp * D2_ROW_B + i;
+    uint word = is_a ? kp * D2_ROW_A + i : kp * D2_ROW_B + i;
     if (is_a) d2A[word / 4][word % 4] = value;
     else d2B[word / 4][word % 4] = value;
 }
@@ -184,10 +182,8 @@ struct Dot2Loader
             if (B_KMAJOR == 1) pb[p] = b_address + uint64_t(batch * sb.batch + (n0 + item / D2_RUNS) * sb.col + 8 * (item % D2_RUNS)) * 2;
             else pb[p] = b_address + uint64_t(batch * sb.batch + 2 * (item / 32) * sb.row + n0 + 4 * (item % 32)) * 2;
         }
-        // in 32 bits first: slangc mis-encodes a 64-bit constant made from a specialization constant
-        uint k_bytes = uint(D2_TILE_K) * 2u;
-        a_step = uint64_t(k_bytes);
-        b_step = B_KMAJOR == 1 ? uint64_t(k_bytes) : uint64_t(k_bytes) * sb.row;
+        a_step = uint64_t(D2_TILE_K) * 2;
+        b_step = B_KMAJOR == 1 ? uint64_t(D2_TILE_K) * 2 : uint64_t(D2_TILE_K) * sb.row * 2;
     }
 
     // a tile wholly inside the matrix, with VEC_LOADS: no bounds checks, one 64-bit add per load
@@ -248,23 +244,23 @@ struct Dot2Loader
         }
     }
 
-    void stash(uint stage)
+    void stash()
     {
         [unroll] for (uint p = 0; p < D2_ITEMS; p++)
         {
             uint item = t + p * (WG_x * WG_y);
             if (active(p))
             {
-                [unroll] for (uint q = 0; q < 4; q++) storePair(stage, true, 4 * (item % D2_RUNS) + q, item / D2_RUNS, ra[p][q]);
+                [unroll] for (uint q = 0; q < 4; q++) storePair(true, 4 * (item % D2_RUNS) + q, item / D2_RUNS, ra[p][q]);
             }
             if (!activeB(p)) {}
             else if (B_KMAJOR == 1)
             {
-                [unroll] for (uint q = 0; q < 4; q++) storePair(stage, false, 4 * (item % D2_RUNS) + q, item / D2_RUNS, rb[p][q]);
+                [unroll] for (uint q = 0; q < 4; q++) storePair(false, 4 * (item % D2_RUNS) + q, item / D2_RUNS, rb[p][q]);
             }
             else
             {
-                d2B[stage * D2_STAGE_B + ((item / 32) * D2_ROW_B + 4 * (item % 32)) / 4] = packPairs(rb[p].xy, rb[p].zw);
+                d2B[((item / 32) * D2_ROW_B + 4 * (item % 32)) / 4] = packPairs(rb[p].xy, rb[p].zw);
             }
         }
     }
@@ -342,10 +338,9 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
 
     if (full_tiles > 0) ld.fetchFast(0);
     else ld.fetch(0);
-    ld.stash(0);
+    ld.stash();
     GroupMemoryBarrierWithGroupSync();
 
-    uint stage = 0;
     uint tile = 0;
     for (uint k0 = 0; k0 < K; k0 += D2_TILE_K)
     {
@@ -362,8 +357,8 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
         // compiler unrolls it either way
         // indices as a base plus kp times a row of uint4s plus constants, so the compiler keeps one running address
         // per operand and reaches the rest through the reads' offsets (row0, col0 and the pad are multiples of 4)
-        uint a_base = stage * D2_STAGE_A + row0 / 4;
-        uint b_base = stage * D2_STAGE_B + col0 / 4;
+        uint a_base = row0 / 4;
+        uint b_base = col0 / 4;
         [loop] for (uint kp = 0; kp < D2_KP; kp++)
         {
             uint a[D2_TM_MAX];
@@ -391,10 +386,13 @@ void matmulDot2<D : IDot2>(uint3 li, uint3 wg, MatmulPushConstants<float> pcs)
             }
         }
 
-        // the other stage was last read before the previous barrier, so it can be refilled now
-        if (more) ld.stash(stage ^ 1);
-        GroupMemoryBarrierWithGroupSync();
-        stage ^= 1;
+        // every thread is past this tile before the next one replaces it
+        if (more)
+        {
+            GroupMemoryBarrierWithGroupSync();
+            ld.stash();
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
 
     [ForceUnroll] for (int i = 0; i < D2_TM_MAX; i++)
