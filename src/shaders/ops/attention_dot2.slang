@@ -4,37 +4,46 @@ __exported import core.dtype;
 import helpers.attention;
 import helpers.dot2;
 
-// float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD), head size 128, no
-// bias, no causal mask. One workgroup of 128 threads takes 64 query rows of one head and walks the keys in blocks of BC:
-// S = Q Kᵀ over 64 pairs of D, an online softmax in the exp2 domain, O += P V over BC / 2 pairs of keys.
+// float16 attention forward on packed dot products (v_dot2_f32_f16 on AMD), head size 64 or 128 (HEAD), no bias, no
+// causal mask. One workgroup of 128 threads takes 64 query rows of one head and walks the keys in blocks of BC:
+// S = Q Kᵀ over D / 2 pairs of D, an online softmax in the exp2 domain, O += P V over BC / 2 pairs of keys.
 //
 // Thread t = 8 ty + tx owns query rows 4 ty .. 4 ty + 3, key columns tx * 4 + 32 (j / 4) + j % 4 (j < SC) of S and
-// output columns tx * 4 + 32 (j / 4) + j % 4 (j < 16) of O: a row's 8 owners are adjacent lanes of one subgroup, and
+// output columns tx * 4 + 32 (j / 4) + j % 4 (j < D / 8) of O: a row's 8 owners are adjacent lanes of one subgroup, and
 // the rescale of O stays in the thread. Shared memory holds half pairs: Q and K as [D pair][row | key], V as
 // [key pair][dim], P as [key pair][row]. V is loaded into registers while S is computed and the next K block while P V
 // is; V then replaces K in shared memory. Rows and keys past L and S read the last one; keys past S get no weight.
 // The host checks that q, k and v rows are 16-byte aligned with a contiguous last dim, and allocates out.
+// Arrays and shared memory are sized for D_MAX and loops bounded by it, with the head size as a guard: indexed under a
+// spec-constant bound, AMD's Windows compiler keeps arrays in scratch memory.
 
 [[vk::constant_id(0)]] const uint GROUP = 1;
+[[vk::constant_id(1)]] const uint HEAD = 128;
 
-static const uint D = 128;
+static const uint D_MAX = 128;
+static const uint D = HEAD;
 static const uint DP = D / 2;
 static const uint BR = 64;
 static const uint BC = 32; // keys per block: 64 would need more than the 32 KB of shared memory AMD's drivers allow
 static const uint KP = BC / 2;
 static const uint SC = BC / 8; // keys per thread
 static const uint WGT = 128;
-static const uint Q_ITEMS = BR * (D / 8) / WGT; // 8-half runs per thread
+static const uint OC_MAX = D_MAX / 8; // output columns per thread
+static const uint Q_ITEMS_MAX = BR * (D_MAX / 8) / WGT; // 8-half runs per thread
+static const uint K_ITEMS_MAX = BC * (D_MAX / 8) / WGT;
+static const uint V_ITEMS_MAX = KP * (D_MAX / 4) / WGT; // 4 dims of a key pair per item
+static const uint Q_ITEMS = BR * (D / 8) / WGT;
 static const uint K_ITEMS = BC * (D / 8) / WGT;
-static const uint V_ITEMS = KP * (D / 4) / WGT; // 4 dims of a key pair per item
+static const uint V_ITEMS = KP * (D / 4) / WGT;
+static const uint V_RUNS = D / 4; // V items per key pair
 // pair rows padded by 4 words: 16-byte aligned, and the transposing stores spread over the banks
 static const uint ROWQ = BR + 4;
 static const uint ROWK = BC + 4;
 static const uint ROWV = D + 4;
 static const uint ROWP = BR + 4;
-static const uint KV_WORDS = DP * ROWK > KP * ROWV ? DP * ROWK : KP * ROWV;
+static const uint KV_WORDS = (D_MAX / 2) * ROWK > KP * (D_MAX + 4) ? (D_MAX / 2) * ROWK : KP * (D_MAX + 4);
 
-static groupshared uint4 sQ[DP * ROWQ / 4];
+static groupshared uint4 sQ[(D_MAX / 2) * ROWQ / 4];
 static groupshared uint4 sKV[KV_WORDS / 4]; // K, then V
 static groupshared uint4 sP[KP * ROWP / 4];
 
@@ -135,40 +144,45 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
     float scale_log2 = pcs.scale * LOG2E;
 
     // item i: row (or key) i % rows, run i / rows, so a subgroup's stores go to consecutive words
-    [ForceUnroll] for (uint p = 0; p < Q_ITEMS; p++)
+    [ForceUnroll] for (uint p = 0; p < Q_ITEMS_MAX; p++)
     {
         uint item = t + p * WGT;
-        stashQ(item % BR, item / BR, loadRun(q_base, pcs.q_row, min(row0 + item % BR, L - 1), item / BR));
+        if (p < Q_ITEMS) stashQ(item % BR, item / BR, loadRun(q_base, pcs.q_row, min(row0 + item % BR, L - 1), item / BR));
     }
-    [ForceUnroll] for (uint p = 0; p < K_ITEMS; p++)
+    [ForceUnroll] for (uint p = 0; p < K_ITEMS_MAX; p++)
     {
         uint item = t + p * WGT;
-        stashK(item % BC, item / BC, loadRun(k_base, pcs.k_row, min(item % BC, S - 1), item / BC));
+        if (p < K_ITEMS) stashK(item % BC, item / BC, loadRun(k_base, pcs.k_row, min(item % BC, S - 1), item / BC));
     }
     GroupMemoryBarrierWithGroupSync();
 
-    float o[4][16];
+    float o[4][OC_MAX];
     float m[4], l[4];
     [ForceUnroll] for (uint i = 0; i < 4; i++)
     {
-        [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] = 0.0;
+        [ForceUnroll] for (uint j = 0; j < OC_MAX; j++) o[i][j] = 0.0;
         m[i] = -1.0e30;
         l[i] = 0.0;
     }
-    uint2 vr[2 * V_ITEMS];
-    uint4 kr[K_ITEMS];
-    [ForceUnroll] for (uint p = 0; p < K_ITEMS; p++) kr[p] = uint4(0);
+    uint2 vr[2 * V_ITEMS_MAX];
+    uint4 kr[K_ITEMS_MAX];
+    [ForceUnroll] for (uint p = 0; p < K_ITEMS_MAX; p++) kr[p] = uint4(0);
+    [ForceUnroll] for (uint p = 0; p < 2 * V_ITEMS_MAX; p++) vr[p] = uint2(0);
 
     for (uint c0 = 0; c0 < S; c0 += BC)
     {
-        // V of this block into registers while the scores are computed: item i is key pair i / 32, dims 4 (i % 32) .. +4
-        [ForceUnroll] for (uint p = 0; p < V_ITEMS; p++)
+        // V of this block into registers while the scores are computed: item i is key pair i / V_RUNS, dims
+        // 4 (i % V_RUNS) .. +4
+        [ForceUnroll] for (uint p = 0; p < V_ITEMS_MAX; p++)
         {
             uint item = t + p * WGT;
-            uint key = c0 + 2 * (item / 32);
-            uint64_t col = uint64_t((item % 32) * 4) * 2;
-            vr[2 * p] = loadAligned<8>((uint2*)(v_base + uint64_t(min(key, S - 1)) * pcs.v_row * 2 + col));
-            vr[2 * p + 1] = loadAligned<8>((uint2*)(v_base + uint64_t(min(key + 1, S - 1)) * pcs.v_row * 2 + col));
+            uint key = c0 + 2 * (item / V_RUNS);
+            uint64_t col = uint64_t((item % V_RUNS) * 4) * 2;
+            if (p < V_ITEMS)
+            {
+                vr[2 * p] = loadAligned<8>((uint2*)(v_base + uint64_t(min(key, S - 1)) * pcs.v_row * 2 + col));
+                vr[2 * p + 1] = loadAligned<8>((uint2*)(v_base + uint64_t(min(key + 1, S - 1)) * pcs.v_row * 2 + col));
+            }
         }
 
         float s[4][SC];
@@ -232,7 +246,10 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             // once a row's maximum settles, alpha is 1: skip the rescale when no row of the subgroup moved
             if (WaveActiveAnyTrue(alpha != 1.0))
             {
-                [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] *= alpha;
+                [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
+                {
+                    if (j < D / 8) o[i][j] *= alpha;
+                }
             }
         }
         // key pair of this thread's pair q: keys tx * 4 + 32 (q / 2) + 2 (q % 2)
@@ -243,10 +260,10 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
         }
         GroupMemoryBarrierWithGroupSync(); // K is no longer read, P is written
 
-        [ForceUnroll] for (uint p = 0; p < V_ITEMS; p++)
+        [ForceUnroll] for (uint p = 0; p < V_ITEMS_MAX; p++)
         {
             uint item = t + p * WGT;
-            sKV[(item / 32) * (ROWV / 4) + item % 32] = packPairs(vr[2 * p], vr[2 * p + 1]);
+            if (p < V_ITEMS) sKV[(item / V_RUNS) * (ROWV / 4) + item % V_RUNS] = packPairs(vr[2 * p], vr[2 * p + 1]);
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -254,35 +271,41 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
         bool more = c0 + BC < S;
         if (more)
         {
-            [ForceUnroll] for (uint p = 0; p < K_ITEMS; p++)
+            [ForceUnroll] for (uint p = 0; p < K_ITEMS_MAX; p++)
             {
                 uint item = t + p * WGT;
-                kr[p] = loadRun(k_base, pcs.k_row, min(c0 + BC + item % BC, S - 1), item / BC);
+                if (p < K_ITEMS) kr[p] = loadRun(k_base, pcs.k_row, min(c0 + BC + item % BC, S - 1), item / BC);
             }
         }
 
         [loop] for (uint kp = 0; kp < KP; kp++)
         {
             uint4 pa = sP[kp * (ROWP / 4) + ty];
-            uint vb[16];
-            [ForceUnroll] for (uint jj = 0; jj < 4; jj++)
+            uint vb[OC_MAX];
+            [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
             {
-                uint4 x = sKV[kp * (ROWV / 4) + tx + 8 * jj];
-                vb[4 * jj] = x.x; vb[4 * jj + 1] = x.y; vb[4 * jj + 2] = x.z; vb[4 * jj + 3] = x.w;
+                if (jj < D / 32)
+                {
+                    uint4 x = sKV[kp * (ROWV / 4) + tx + 8 * jj];
+                    vb[4 * jj] = x.x; vb[4 * jj + 1] = x.y; vb[4 * jj + 2] = x.z; vb[4 * jj + 3] = x.w;
+                }
             }
             [ForceUnroll] for (uint i = 0; i < 4; i++)
             {
-                [ForceUnroll] for (uint j = 0; j < 16; j++) o[i][j] = P.acc(pa[i], vb[j], o[i][j]);
+                [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
+                {
+                    if (j < D / 8) o[i][j] = P.acc(pa[i], vb[j], o[i][j]);
+                }
             }
         }
         GroupMemoryBarrierWithGroupSync(); // V and P are no longer read
 
         if (more)
         {
-            [ForceUnroll] for (uint p = 0; p < K_ITEMS; p++)
+            [ForceUnroll] for (uint p = 0; p < K_ITEMS_MAX; p++)
             {
                 uint item = t + p * WGT;
-                stashK(item % BC, item / BC, kr[p]);
+                if (p < K_ITEMS) stashK(item % BC, item / BC, kr[p]);
             }
             GroupMemoryBarrierWithGroupSync();
         }
@@ -297,8 +320,9 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
         {
             float inv = 1.0 / total;
             uint64_t out = pcs.out + (uint64_t(b * pcs.out_batch + h * pcs.out_head) + uint64_t(row) * pcs.out_row) * 2;
-            [ForceUnroll] for (uint jj = 0; jj < 4; jj++)
+            [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
             {
+                if (jj >= D / 32) continue;
                 uint col = tx * 4 + 32 * jj;
                 // rounded to nearest, as every float16 store is (the conversion's own rounding is the driver's)
                 uint2 w = uint2(halfBitsFromFloat(o[i][4 * jj] * inv) | (halfBitsFromFloat(o[i][4 * jj + 1] * inv) << 16),
