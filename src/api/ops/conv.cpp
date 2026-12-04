@@ -956,6 +956,22 @@ bool winograd_applies(const ConvProblem& p, const at::Tensor& src, int64_t chann
     return 16 * std::max(channels_in, channels_out) * tiles <= std::numeric_limits<int32_t>::max();
 }
 
+// Keep unfused Winograd's U/V/M buffers bounded. A full image can otherwise
+// turn a small convolution into a multi-GiB batched matmul during tuning.
+bool winograd_workspace_fits(const at::Tensor& src, int64_t channels_in, int64_t channels_out, int64_t tiles)
+{
+    DeviceContext* device = get_device_context(src);
+    uint64_t available = device->memoryFree() + device->cache.cachedDeviceBytes();
+    uint64_t budget = std::min<uint64_t>(256ull << 20, available / 2);
+    uint64_t remaining = budget / (16 * c10::elementSize(src.scalar_type()));
+    auto fits = [&](uint64_t a, uint64_t b) {
+        if (a != 0 && b > remaining / a) return false;
+        remaining -= a * b;
+        return true;
+    };
+    return fits(channels_out, channels_in) && fits(channels_in, tiles) && fits(channels_out, tiles);
+}
+
 // with flip, the input gradient: `src` is the output gradient
 at::Tensor winograd_conv(const ConvProblem& p, const at::Tensor& src, const at::Tensor& weight, const at::Tensor& bias, bool flip)
 {
@@ -979,6 +995,7 @@ at::Tensor winograd_conv(const ConvProblem& p, const at::Tensor& src, const at::
 
     bool fused = std::max(channels_in, channels_out) <= 32 && get_device_context(src)->support_coopmat;
     if (fused && dispatch_winograd_coop_shader(src, weight, bias, y, flip, uint32_t(channels_out), uint32_t(channels_in), input)) return y;
+    if (!winograd_workspace_fits(src, channels_in, channels_out, tiles)) return at::Tensor();
 
     at::Tensor U = at::empty({16, channels_out, channels_in}, options);
     at::Tensor V = at::empty({16, channels_in, tiles}, options);
@@ -995,6 +1012,7 @@ at::Tensor winograd_grad_weight(const ConvProblem& p, const at::Tensor& x, const
     int64_t tiles_h = ceil_div(p.out[0], 2);
     int64_t tiles_w = ceil_div(p.out[1], 2);
     int64_t tiles = p.n * tiles_h * tiles_w;
+    if (!winograd_workspace_fits(x, p.cx, p.cy, tiles)) return at::Tensor();
 
     at::TensorOptions options = x.options();
     at::Tensor V = at::empty({16, p.cx, tiles}, options);
