@@ -54,6 +54,13 @@ public struct MulOp<T : ITorchVulkan> : IBinaryOp<T>
     public static T eval(T a, T b, T alpha) { return T.ext_mul(a, b); }
 }
 
+// Scalar clamp uses alpha for its lower bound and b for its upper bound.
+// Keep the same max-then-min and NaN propagation as the two individual ops.
+public struct ClampOp<T : ITorchVulkan> : IBinaryOp<T>
+{
+    public static T eval(T a, T b, T alpha) { return T.ext_min(T.ext_max(a, alpha), b); }
+}
+
 public struct DivOp<T : ITorchVulkan> : IBinaryOp<T>
 {
     public static T eval(T a, T b, T alpha) { return T.ext_div(a, b); }
@@ -242,6 +249,7 @@ public void dispatchBinary<T : ITorchVulkan, let VEC_SIZE : int>(
     case 19: baseBinaryKernel<T, FloorDivideOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
     case 20: baseBinaryKernel<T, GeluBackwardOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
     case 21: baseBinaryKernel<T, GeluTanhBackwardOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
+    case 22: baseBinaryKernel<T, ClampOp<T>, VEC_SIZE>(gi, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel, alpha, scalar_value); break;
     default: break;
     }
 }
