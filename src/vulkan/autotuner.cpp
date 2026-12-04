@@ -341,6 +341,17 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDi
         };
         auto hopeless = [&]() { return considered.size() >= HOPELESS_AFTER && best_own > HOPELESS_FACTOR * best_time; };
 
+        // A sparse sample and coordinate descent can miss a good combination
+        // that requires changing several parameters together (e.g. a larger
+        // GEMM tile only fits after reducing its shared-memory buffer count).
+        std::vector<TuneConfig> seeds;
+        for (const TuneConfig& c : part.seeds) if (in_space(part, c)) seeds.push_back(c);
+        compile_new(seeds);
+        for (const TuneConfig& c : seeds) {
+            consider(c);
+            if (over_budget()) return std::pair{best, best_own};
+        }
+
         // samples in bit-reversed order, so each batch spreads over the whole space rather than covering one stretch of
         // it (configs() varies the last param fastest, so a stretch mostly differs in the last params)
         std::vector<TuneConfig> samples;
