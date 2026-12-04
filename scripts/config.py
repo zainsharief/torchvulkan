@@ -174,6 +174,18 @@ KERNELS = [
     Kernel('attention_simd_backward', 'ops/attention_simd.slang', [
         Entry('attention_simd_backward_main', FLOATS),
     ]),
+    Kernel('attention_dot2', 'ops/attention_dot2.slang', [
+        Entry('attention_dot2_main', [F16]),
+    ]),
+    Kernel('attention_dot2_plain', 'ops/attention_dot2.slang', [
+        Entry('attention_dot2_plain_main', [F16]),
+    ]),
+    Kernel('attention_dot2_backward', 'ops/attention_dot2_backward.slang', [
+        Entry('attention_dot2_backward_main', [F16]),
+    ]),
+    Kernel('attention_dot2_plain_backward', 'ops/attention_dot2_backward.slang', [
+        Entry('attention_dot2_plain_backward_main', [F16]),
+    ]),
     Kernel('nllloss', 'ops/nllloss.slang', [
         Entry('nllloss_main', ALL_FLOATS),
     ]),
@@ -247,6 +259,12 @@ KERNELS = [
     ]),
     Kernel('matmul_simd', 'ops/matmul_simd.slang', [
         Entry('matmul_simd_main', DTYPES + EMULATED_FLOATS + EMULATED_INTEGERS + FLOAT8, ('vec',)),
+    ]),
+    Kernel('matmul_dot2', 'ops/matmul_simd.slang', [
+        Entry('matmul_dot2_main', [F16]),
+    ]),
+    Kernel('matmul_dot2_plain', 'ops/matmul_simd.slang', [
+        Entry('matmul_dot2_plain_main', [F16]),
     ]),
     Kernel('conv_simd', 'ops/conv_simd.slang', [
         Entry('conv_simd_main', FLOATS, ('vec',)),
