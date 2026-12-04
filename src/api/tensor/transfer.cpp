@@ -34,6 +34,8 @@ bool dispatch_transpose_copy(const at::TensorIterator& iter, const at::Tensor& s
     constexpr uint64_t TILE = 64;
     if ((n0 + TILE - 1) / TILE > limits.maxComputeWorkGroupCount[0] || (n1 + TILE - 1) / TILE > limits.maxComputeWorkGroupCount[1] ||
         batch > limits.maxComputeWorkGroupCount[2] || limits.maxComputeWorkGroupInvocations < 256) return false;
+    // the shader's tile is TILE x (TILE + 1) elements: 33 KB for 8-byte elements, over Apple's 32 KB
+    if (TILE * (TILE + 1) * static_cast<uint64_t>(esize) > limits.maxComputeSharedMemorySize) return false;
 
     ShaderKey shader_key{torchvulkan::Kernel::TRANSPOSE_COPY, get_dtype_width_variant(dst.scalar_type())};
     if (!can_dispatch(device, torchvulkan::Kernel::TRANSPOSE_COPY, get_dtype_width_variant(dst.scalar_type()))) return false;
