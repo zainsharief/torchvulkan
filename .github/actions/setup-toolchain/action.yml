@@ -58,7 +58,9 @@ runs:
       shell: bash
       run: |
         sudo apt-get update
-        sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers
+        # Mesa 26.2's lavapipe keeps dead NIR alive per pipeline and the suite OOMs (#113,
+        # https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17114); 26.0.3 stays in the release pocket
+        sudo apt-get install -y libvulkan-dev mesa-vulkan-drivers=26.0.3-1ubuntu1
         if [ "${{ inputs.validation-layers }}" = "true" ]; then sudo apt-get install -y vulkan-validationlayers; fi
 
     - name: Install Vulkan (macOS)
