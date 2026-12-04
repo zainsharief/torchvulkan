@@ -572,6 +572,12 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     size_t t_bytes = c10::elementSize(a.dtype);
     size_t a_bytes = c10::elementSize(a.accumulate);
 
+    // a split candidate allocates its partial outputs to be timed, and the allocator keeps them cached: at
+    // long sequences the splits together reach several times the device's memory and page to the host.
+    // Splits pay off when few query rows are left to spread over the device, where their buffers are small.
+    const uint64_t split_budget = (device->memoryFree() + device->cache.cachedDeviceBytes()) / 8;
+    auto split_bytes = [&](uint64_t splits) { return splits * a.B * a.Hq * a.L * (a.Dv + 1) * a_bytes; };
+
     TuneSpace space;
     space.params = {
         {"kernel", kernels},
@@ -589,6 +595,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
         AttentionTiling t = attention_tiling(config);
         if (t.wg > max_threads || (!t.coop && t.bc > t.wg) || t.br > t.wg) return false;
         if (t.splits > 1 && ((t.splits - 1) * split_keys(a, t) >= a.S || t.splits > limits.maxComputeWorkGroupCount[2])) return false;
+        if (t.splits > 1 && split_bytes(t.splits) > split_budget) return false;
         if (t.br > std::max<uint64_t>(2 * max_l, 8) || ceil_div(a.L, t.br) > limits.maxComputeWorkGroupCount[0]) return false;
         if (!t.coop) {
             // the SIMD kernel takes only the first option of the cooperative-matrix params
