@@ -233,7 +233,7 @@ AttentionTiling attention_tiling(const TuneConfig& config)
 // attention_dot2.slang: float16, head size 64 or 128, no bias (causal or not), workgroups of 128 threads (subgroups of 32 or
 // 64) over 64 query rows and 32-key blocks. Its pair dot products are OpFDot2MixAcc32VALVE where the device exposes
 // VK_VALVE_shader_mixed_float_dot_product, else plain float math, which AMD's Windows compiler turns into
-// v_dot2_f32_f16 where the GPU has it.
+// v_dot2_f32_f16 where the GPU has it. Elsewhere it's an ordinary candidate: the tuner keeps it only where it's faster.
 const uint32_t ATTENTION_DOT2_ROWS = 64;
 const uint32_t ATTENTION_DOT2_THREADS = 128;
 const uint64_t ATTENTION_DOT2_SHARED = 4 * (64 * 68 + 64 * 36 + 16 * 68); // sQ, sKV, sP: must match attention_dot2.slang
@@ -245,7 +245,7 @@ torchvulkan::Kernel attention_dot2_kernel(const DeviceContext* device)
 
 bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
 {
-    if (a.dtype != at::kHalf || device->properties.vendorID != 0x1002 || !device->support_float16) return false;
+    if (a.dtype != at::kHalf || !device->support_float16) return false;
     if ((a.D != 64 && a.D != 128) || a.Dv != a.D || a.bias.defined()) return false;
     // keys past S are masked before scaling, which takes a positive scale; and a block of keys is read before the loop
     if (!(a.scale > 0) || a.L == 0 || a.S == 0) return false;

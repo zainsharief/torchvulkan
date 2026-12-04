@@ -195,7 +195,7 @@ bool matmul_simd_fits(DeviceContext* device, c10::ScalarType compute_type, uint3
 enum class Dot2Kind { None, Valve, Plain };
 
 // float16 matmuls can run on packed dot products: through VK_VALVE_shader_mixed_float_dot_product where the driver
-// exposes it, else on AMD in plain float math, which AMD's Windows compiler turns into the same instruction
+// exposes it, else in plain float math, which AMD's Windows compiler turns into the same instruction
 Dot2Kind matmul_dot2_kind(DeviceContext* device, c10::ScalarType dtype)
 {
     // native float16 (not emulated), 16-bit loads for unaligned elements, and the shared memory of a 128-row tile:
@@ -204,10 +204,9 @@ Dot2Kind matmul_dot2_kind(DeviceContext* device, c10::ScalarType dtype)
     if (dtype != at::kHalf || !device->support_float16 || !device->support_int16) return Dot2Kind::None;
     if (device->dtype_mode[static_cast<size_t>(dtype)] != torchvulkan::DtypeMode::NATIVE) return Dot2Kind::None;
     if (shared_bytes > device->properties.limits.maxComputeSharedMemorySize) return Dot2Kind::None;
-    Dot2Kind kind = device->support_dot2_f16_f32 ? Dot2Kind::Valve
-                  : device->properties.vendorID == 0x1002 ? Dot2Kind::Plain : Dot2Kind::None;
+    Dot2Kind kind = device->support_dot2_f16_f32 ? Dot2Kind::Valve : Dot2Kind::Plain;
     torchvulkan::Kernel kernel = kind == Dot2Kind::Valve ? torchvulkan::Kernel::MATMUL_DOT2 : torchvulkan::Kernel::MATMUL_DOT2_PLAIN;
-    return kind != Dot2Kind::None && can_dispatch(device, kernel, dtype) ? kind : Dot2Kind::None;
+    return can_dispatch(device, kernel, dtype) ? kind : Dot2Kind::None;
 }
 
 // the tuners' dot2 parameter: 1 runs the dot2 kernel instead of the SIMD kernel, so devices where it is slower keep SIMD
