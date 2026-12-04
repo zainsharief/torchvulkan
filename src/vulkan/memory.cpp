@@ -4,7 +4,7 @@
 #include "memory.h"
 #include "device_context.h"
 
-VkResult VulkanBuffer::createBuffer(size_t size, MemoryUsage usage)
+VkResult VulkanBuffer::createBuffer(size_t size, MemoryUsage usage, bool host_memory)
 {
     size_ = size;
     usage_ = usage;
@@ -25,6 +25,18 @@ VkResult VulkanBuffer::createBuffer(size_t size, MemoryUsage usage)
     {
         case MemoryUsage::DEVICE_ONLY:
             allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+            if (host_memory) {
+                // Without this, an allocation past the budget still goes to VRAM: the kernel driver makes room by
+                // evicting other processes' memory, and the desktop's framebuffer can fail to pin.
+                const VkPhysicalDeviceMemoryProperties* props = nullptr;
+                vmaGetMemoryProperties(owner_->allocator, &props);
+                uint32_t types = 0;
+                for (uint32_t i = 0; i < props->memoryTypeCount; i++)
+                    if (!(props->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) types |= 1u << i;
+                if (types == 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+                allocInfo.memoryTypeBits = types;
+            }
             break;
 
         case MemoryUsage::HOST_TO_DEVICE:
