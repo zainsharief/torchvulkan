@@ -78,6 +78,13 @@ T[V] fromWords<T : ITorchVulkan, let V : int>(uint4 w)
     return bit_cast<T[V]>(w.x);
 }
 
+uint4 toWords<T : ITorchVulkan, let V : int>(T v[V])
+{
+    if (V * sizeof(T) == 16) return bit_cast<uint4>(v);
+    if (V * sizeof(T) == 8) return uint4(bit_cast<uint2>(v), 0, 0);
+    return uint4(bit_cast<uint>(v), 0, 0, 0);
+}
+
 void storeWords<T : ITorchVulkan, let V : int>(uint64_t address, uint idx, T v[V])
 {
     if (V * sizeof(T) == 16) ((uint4*)address)[idx / V] = bit_cast<uint4>(v);
@@ -97,6 +104,14 @@ T[V] loadStepElems<T : ITorchVulkan, let V : int>(uint64_t address, uint start, 
     T w[V];
     [ForceUnroll] for (int u = 0; u < V; ++u) w[u] = T.load(address, start + min(stepIndex<V>(step, lane, u), length - 1));
     return w;
+}
+
+// a step to keep in registers, as words: 16-bit elements stay two to a register (as separate scalars, RADV's ACO gave
+// each its own and spilled)
+uint4 loadStepPacked<T : ITorchVulkan, let V : int>(uint64_t address, uint start, uint length, uint step, uint lane)
+{
+    if (VEC_ALIGNED == 1) return loadStepWords<T, V>(address, start, length, step, lane);
+    return toWords<T, V>(loadStepElems<T, V>(address, start, length, step, lane));
 }
 
 T[V] loadStep<T : ITorchVulkan, let V : int>(uint64_t address, uint start, uint length, uint step, uint lane)
@@ -253,24 +268,15 @@ void softmax_main<T : ITorchVulkan, let V : int>(
     float s = 0.0f;
     uint special = 0;
     uint4 words[MAX_STEPS];
-    T elems[MAX_STEPS][V];
     if (CACHED == 1)
     {
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
         {
-            if (st < steps)
-            {
-                if (VEC_ALIGNED == 1) words[st] = loadStepWords<T, V>(pcs.input, start, pcs.length, st, lane);
-                else elems[st] = loadStepElems<T, V>(pcs.input, start, pcs.length, st, lane);
-            }
+            if (st < steps) words[st] = loadStepPacked<T, V>(pcs.input, start, pcs.length, st, lane);
         }
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
         {
-            if (st < steps)
-            {
-                if (VEC_ALIGNED == 1) elems[st] = fromWords<T, V>(words[st]);
-                foldStep<V>(m, s, special, toFloat<T, V>(elems[st], pcs.length, st, lane));
-            }
+            if (st < steps) foldStep<V>(m, s, special, toFloat<T, V>(fromWords<T, V>(words[st]), pcs.length, st, lane));
         }
     }
     else
@@ -291,7 +297,7 @@ void softmax_main<T : ITorchVulkan, let V : int>(
         {
             if (st < steps)
             {
-                writeStep<T, V>(pcs.output, start, pcs.length, st, lane, toFloat<T, V>(elems[st], pcs.length, st, lane), m, s, log_s, nan_row);
+                writeStep<T, V>(pcs.output, start, pcs.length, st, lane, toFloat<T, V>(fromWords<T, V>(words[st]), pcs.length, st, lane), m, s, log_s, nan_row);
             }
         }
     }
@@ -360,20 +366,20 @@ void softmax_backward_main<T : ITorchVulkan, let V : int>(
     uint steps = (pcs.length + ROW_THREADS * V - 1) / (ROW_THREADS * V);
 
     float s = 0.0f;
-    T gs[MAX_STEPS][V], ys[MAX_STEPS][V];
+    uint4 gs[MAX_STEPS], ys[MAX_STEPS];
     if (CACHED == 1)
     {
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
         {
             if (st < steps)
             {
-                gs[st] = loadStep<T, V>(pcs.grad, start, pcs.length, st, lane);
-                ys[st] = loadStep<T, V>(pcs.output, start, pcs.length, st, lane);
+                gs[st] = loadStepPacked<T, V>(pcs.grad, start, pcs.length, st, lane);
+                ys[st] = loadStepPacked<T, V>(pcs.output, start, pcs.length, st, lane);
             }
         }
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
         {
-            if (st < steps) s += stepTerm<T, V>(gs[st], ys[st], pcs.length, st, lane);
+            if (st < steps) s += stepTerm<T, V>(fromWords<T, V>(gs[st]), fromWords<T, V>(ys[st]), pcs.length, st, lane);
         }
     }
     else
@@ -395,7 +401,7 @@ void softmax_backward_main<T : ITorchVulkan, let V : int>(
     {
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
         {
-            if (st < steps) writeGradStep<T, V>(pcs.result, start, pcs.length, st, lane, gs[st], ys[st], s);
+            if (st < steps) writeGradStep<T, V>(pcs.result, start, pcs.length, st, lane, fromWords<T, V>(gs[st]), fromWords<T, V>(ys[st]), s);
         }
     }
     else
