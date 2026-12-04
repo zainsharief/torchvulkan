@@ -70,8 +70,21 @@ size_t DeviceContext::memoryFree()
     return budget > used ? budget - used : 0;
 }
 
-void DeviceContext::recordAllocation(size_t bytes)
+namespace {
+template <typename T>
+void raise_peak(std::atomic<T>& peak, T now)
 {
+    T old = peak.load();
+    while (now > old && !peak.compare_exchange_weak(old, now)) {}
+}
+}
+
+void DeviceContext::recordAllocation(size_t bytes, size_t requested)
+{
+    raise_peak(peak_requested_bytes, requested_bytes.fetch_add(requested) + requested);
+    total_requested_bytes.fetch_add(requested);
+    raise_peak(peak_allocation_count, allocation_count.fetch_add(1) + 1);
+    total_allocation_count.fetch_add(1);
     size_t now = allocated_bytes.fetch_add(bytes) + bytes;
     total_allocated_bytes.fetch_add(bytes);
     size_t peak = peak_allocated_bytes.load();
@@ -81,14 +94,23 @@ void DeviceContext::recordAllocation(size_t bytes)
     while (reserved > peak_reserved && !peak_reserved_bytes.compare_exchange_weak(peak_reserved, reserved)) {}
 }
 
-void DeviceContext::recordFree(size_t bytes)
+void DeviceContext::recordFree(size_t bytes, size_t requested)
 {
+    requested_bytes.fetch_sub(requested);
+    total_requested_freed_bytes.fetch_add(requested);
+    allocation_count.fetch_sub(1);
+    total_free_count.fetch_add(1);
     allocated_bytes.fetch_sub(bytes);
     total_freed_bytes.fetch_add(bytes);
 }
 
 void DeviceContext::trackBuffer(VulkanBuffer* buffer)
 {
+    if (buffer->usage() == MemoryUsage::DEVICE_ONLY && !buffer->imported()) {
+        raise_peak(peak_buffer_count, buffer_count.fetch_add(1) + 1);
+        total_buffer_count.fetch_add(1);
+        total_buffer_bytes.fetch_add(buffer->size());
+    }
     std::lock_guard<std::mutex> lock(live_mutex);
     buffer->live_next_ = live_head;
     if (live_head != nullptr) live_head->live_prev_ = buffer;
@@ -97,6 +119,11 @@ void DeviceContext::trackBuffer(VulkanBuffer* buffer)
 
 void DeviceContext::untrackBuffer(VulkanBuffer* buffer)
 {
+    if (buffer->usage() == MemoryUsage::DEVICE_ONLY && !buffer->imported()) {
+        buffer_count.fetch_sub(1);
+        total_buffer_free_count.fetch_add(1);
+        total_buffer_freed_bytes.fetch_add(buffer->size());
+    }
     std::lock_guard<std::mutex> lock(live_mutex);
     if (buffer->live_prev_ != nullptr) buffer->live_prev_->live_next_ = buffer->live_next_;
     else live_head = buffer->live_next_;

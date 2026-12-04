@@ -26,16 +26,29 @@ c10::CachingDeviceAllocator::DeviceStats VulkanAllocator::getDeviceStats(c10::De
     DeviceContext* device = VulkanContext::Instance().GetDeviceContext(index);
     c10::CachingDeviceAllocator::DeviceStats stats;
     auto aggregate = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
-    for (c10::CachingAllocator::StatArray* stat : {&stats.allocated_bytes, &stats.active_bytes, &stats.requested_bytes}) {
-        c10::CachingAllocator::Stat& s = (*stat)[aggregate];
-        s.current = static_cast<int64_t>(device->allocated_bytes.load());
-        s.peak = static_cast<int64_t>(device->peak_allocated_bytes.load());
-        s.allocated = static_cast<int64_t>(device->total_allocated_bytes.load());
-        s.freed = static_cast<int64_t>(device->total_freed_bytes.load());
+    auto set = [&](c10::CachingAllocator::StatArray& stat, int64_t current, int64_t peak, int64_t allocated, int64_t freed) {
+        stat[aggregate] = {current, std::max(current, peak), allocated, freed};
+    };
+    // each tensor allocation is its own buffer (no block splitting), so active equals allocated and nothing is inactive
+    for (c10::CachingAllocator::StatArray* stat : {&stats.allocated_bytes, &stats.active_bytes}) {
+        set(*stat, static_cast<int64_t>(device->allocated_bytes.load()), static_cast<int64_t>(device->peak_allocated_bytes.load()),
+            static_cast<int64_t>(device->total_allocated_bytes.load()), static_cast<int64_t>(device->total_freed_bytes.load()));
     }
-    c10::CachingAllocator::Stat& reserved = stats.reserved_bytes[aggregate];
-    reserved.current = static_cast<int64_t>(device->reservedBytes());
-    reserved.peak = std::max(reserved.current, static_cast<int64_t>(device->peak_reserved_bytes.load()));
+    set(stats.requested_bytes, static_cast<int64_t>(device->requested_bytes.load()), static_cast<int64_t>(device->peak_requested_bytes.load()),
+        static_cast<int64_t>(device->total_requested_bytes.load()), static_cast<int64_t>(device->total_requested_freed_bytes.load()));
+    for (c10::CachingAllocator::StatArray* stat : {&stats.allocation, &stats.active}) {
+        set(*stat, device->allocation_count.load(), device->peak_allocation_count.load(), device->total_allocation_count.load(),
+            device->total_free_count.load());
+    }
+    // a segment is a device buffer, in use or cached
+    set(stats.segment, device->buffer_count.load(), device->peak_buffer_count.load(), device->total_buffer_count.load(),
+        device->total_buffer_free_count.load());
+    set(stats.reserved_bytes, static_cast<int64_t>(device->reservedBytes()), static_cast<int64_t>(device->peak_reserved_bytes.load()),
+        static_cast<int64_t>(device->total_buffer_bytes.load()), static_cast<int64_t>(device->total_buffer_freed_bytes.load()));
+    stats.num_alloc_retries = device->alloc_retries.load();
+    stats.num_ooms = device->ooms.load();
+    stats.num_device_alloc = device->total_buffer_count.load();
+    stats.num_device_free = device->total_buffer_free_count.load();
     return stats;
 }
 
@@ -44,6 +57,16 @@ void VulkanAllocator::resetAccumulatedStats(c10::DeviceIndex index)
     DeviceContext* device = VulkanContext::Instance().GetDeviceContext(index);
     device->total_allocated_bytes.store(0);
     device->total_freed_bytes.store(0);
+    device->total_requested_bytes.store(0);
+    device->total_requested_freed_bytes.store(0);
+    device->total_allocation_count.store(0);
+    device->total_free_count.store(0);
+    device->total_buffer_count.store(0);
+    device->total_buffer_free_count.store(0);
+    device->total_buffer_bytes.store(0);
+    device->total_buffer_freed_bytes.store(0);
+    device->alloc_retries.store(0);
+    device->ooms.store(0);
 }
 
 void VulkanAllocator::resetPeakStats(c10::DeviceIndex index)
@@ -51,6 +74,9 @@ void VulkanAllocator::resetPeakStats(c10::DeviceIndex index)
     DeviceContext* device = VulkanContext::Instance().GetDeviceContext(index);
     device->peak_allocated_bytes.store(device->allocated_bytes.load());
     device->peak_reserved_bytes.store(device->reservedBytes());
+    device->peak_requested_bytes.store(device->requested_bytes.load());
+    device->peak_allocation_count.store(device->allocation_count.load());
+    device->peak_buffer_count.store(device->buffer_count.load());
 }
 
 std::pair<size_t, size_t> VulkanAllocator::getMemoryInfo(c10::DeviceIndex index)
@@ -66,7 +92,8 @@ c10::DataPtr VulkanAllocator::allocate(size_t nbytes)
 
     DeviceContext* context = VulkanContext::Instance().CurrentDeviceContext();
     VulkanBuffer* buffer = allocateBuffer(context, nbytes, MemoryUsage::DEVICE_ONLY);
-    context->recordAllocation(buffer->size());
+    buffer->setRequested(nbytes);
+    context->recordAllocation(buffer->size(), nbytes);
     c10::reportMemoryUsageToProfiler(buffer, static_cast<int64_t>(buffer->size()), context->allocated_bytes.load(), context->reservedBytes(), device);
     return {buffer, buffer, &VulkanAllocator::deleter, device};
 }
@@ -77,7 +104,7 @@ void VulkanAllocator::deleter(void* ptr)
     if (ptr == nullptr || VulkanContext::IsInBadFork() || VulkanContext::IsShutDown()) return;
     VulkanBuffer* buffer = static_cast<VulkanBuffer*>(ptr);
     DeviceContext* owner = buffer->owner();
-    owner->recordFree(buffer->size());
+    owner->recordFree(buffer->size(), buffer->requested());
     c10::reportMemoryUsageToProfiler(buffer, -static_cast<int64_t>(buffer->size()), owner->allocated_bytes.load(), owner->reservedBytes(),
                                      c10::Device(c10::DeviceType::PrivateUse1, owner->index));
 
@@ -212,6 +239,7 @@ VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size
         if (VulkanBuffer* buffer = createBuffer(device, size, usage)) return buffer;
     }
 
+    if (usage == MemoryUsage::DEVICE_ONLY) device->alloc_retries.fetch_add(1);
     if (device->releaseCachedBuffers(size, usage))
     {
         if (VulkanBuffer* buffer = createBuffer(device, size, usage)) return buffer;
@@ -236,6 +264,7 @@ VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size
         }
     }
 
+    device->ooms.fetch_add(1);
     TORCH_CHECK_WITH(OutOfMemoryError, false, "torchvulkan [ERROR]: Out of memory on ", device->properties.deviceName, ". Tried to allocate ",
         size, " bytes with ", device->memoryUsage(), " of ", device->memoryBudget(), " bytes in use."
     );

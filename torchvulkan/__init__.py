@@ -84,16 +84,7 @@ def reset_peak_memory_stats(device=None) -> None:
     _C._reset_peak_memory_stats(_device_index(device))
 
 def memory_stats(device=None) -> dict:
-    index = _device_index(device)
-    allocated = _C._memory_allocated(index)
-    peak = _C._max_memory_allocated(index)
-    return {
-        "active_bytes.all.current": allocated,
-        "active_bytes.all.peak": peak,
-        "allocated_bytes.all.current": allocated,
-        "allocated_bytes.all.peak": peak,
-        "reserved_bytes.all.current": _C._memory_reserved(index),
-    }
+    return dict(torch.accelerator.memory_stats(_device_index(device)))
 
 DeviceProperties = namedtuple("DeviceProperties", ["name", "total_memory", "vendor_id", "device_id", "api_version", "driver_version", "subgroup_size", "has_fp64", "has_int64", "has_fp16", "has_bf16", "has_int16", "has_int8"])
 
