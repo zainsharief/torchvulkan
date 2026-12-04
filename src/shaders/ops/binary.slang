@@ -156,7 +156,7 @@ public void baseBinaryKernel<T : ITorchVulkan, Op : IBinaryOp<T>, let VEC_SIZE :
 {
     uint idx = flat_thread(gi, WG_x);
 
-    if (IS_CONTIG != 0)
+    if (IS_CONTIG == 1)
     {
         if (idx * VEC_SIZE >= numel) return;
 
@@ -179,6 +179,42 @@ public void baseBinaryKernel<T : ITorchVulkan, Op : IBinaryOp<T>, let VEC_SIZE :
         uint count = (remainder >= VEC_SIZE) ? VEC_SIZE : uint(remainder);
         T.storeVec<VEC_SIZE>(address_out, idx * VEC_SIZE, res, count);
 
+        return;
+    }
+
+    // strided, with every operand's innermost dimension contiguous or broadcast (stride 1 or 0) and a
+    // multiple of VEC_SIZE long: a thread walks the index once for VEC_SIZE elements of one inner row
+    if (IS_CONTIG == 2)
+    {
+        if (idx * VEC_SIZE >= numel) return;
+
+        Metadata md = *(Metadata*)address_metadata;
+        uint* strides_a = (uint*)md.strides_a;
+        uint* strides_b = (uint*)md.strides_b;
+        uint* strides_out = (uint*)md.strides_out;
+
+        uint idx_a = 0;
+        uint idx_b = 0;
+        uint idx_out = 0;
+        var walker = IndexWalker(md.sizes, NDIM, idx * VEC_SIZE);
+        for (uint i = 0; i < NDIM; i++)
+        {
+            uint coord = walker.next(i);
+            idx_a += coord * strides_a[i];
+            if (USE_SCALAR == 0) idx_b += coord * strides_b[i];
+            idx_out += coord * strides_out[i];
+        }
+        uint inner_a = strides_a[0];
+        uint inner_b = (USE_SCALAR == 0) ? strides_b[0] : 0;
+
+        T res[VEC_SIZE];
+        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++)
+        {
+            T v1 = T.load(address_a, idx_a + k * inner_a);
+            T v2 = (USE_SCALAR == 0) ? T.load(address_b, idx_b + k * inner_b) : scalar_value;
+            res[k] = Op.eval(v1, v2, alpha);
+        }
+        T.storeVec<VEC_SIZE>(address_out, idx_out, res, VEC_SIZE);
         return;
     }
 
