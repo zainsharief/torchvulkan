@@ -248,6 +248,9 @@ KERNELS = [
     Kernel('matmul_simd', 'ops/matmul_simd.slang', [
         Entry('matmul_simd_main', DTYPES + EMULATED_FLOATS + EMULATED_INTEGERS + FLOAT8, ('vec',)),
     ]),
+    Kernel('matmul_simd_f16', 'ops/matmul_simd_f16.slang', [
+        Entry('matmul_simd_f16_main', [F16], ('vec',)),
+    ]),
     Kernel('conv_simd', 'ops/conv_simd.slang', [
         Entry('conv_simd_main', FLOATS, ('vec',)),
     ]),

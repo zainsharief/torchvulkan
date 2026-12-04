@@ -189,6 +189,19 @@ bool matmul_simd_fits(DeviceContext* device, c10::ScalarType compute_type, uint3
     return !device->support_subgroup_control || MATMUL_WG * MATMUL_WG <= subgroup * device->max_workgroup_subgroups;
 }
 
+// float16 runs on matmul_simd_f16 (packed float16 FMAs, float32 accumulation per TILE_K slice)
+// unless TORCHVULKAN_F16_GEMM=0
+torchvulkan::Kernel matmul_simd_kernel(const DeviceContext* device, c10::ScalarType dtype)
+{
+    static const bool f16_gemm = [] {
+        const char* v = std::getenv("TORCHVULKAN_F16_GEMM");
+        return !(v && std::string(v) == "0");
+    }();
+    if (dtype == at::kHalf && f16_gemm && can_dispatch(device, torchvulkan::Kernel::MATMUL_SIMD_F16, dtype))
+        return torchvulkan::Kernel::MATMUL_SIMD_F16;
+    return torchvulkan::Kernel::MATMUL_SIMD;
+}
+
 // the cooperative-matrix tuner times this too: emulated cooperative matrices can lose to it by far
 TuneDispatch matmul_simd_dispatch(
     const MatmulOperands& ops,
@@ -222,7 +235,7 @@ TuneDispatch matmul_simd_dispatch(
 
     TORCH_INTERNAL_ASSERT(tile_m <= MATMUL_MAX_TILE_M, "SIMD matmul tile_m ", tile_m, " is over ", MATMUL_MAX_TILE_M);
     TuneDispatch d;
-    d.key = ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype};
+    d.key = ShaderKey{matmul_simd_kernel(get_device_context(out), result_dtype), result_dtype};
     d.subgroupSize = subgroup;
     d.spd.push(MATMUL_WG)
          .push(MATMUL_WG)
@@ -318,7 +331,7 @@ at::Tensor dispatch_matmul_simd_shader(
 
     const int64_t max_batch = limits.maxComputeWorkGroupCount[2];
     const TuneConfig& config = device->tuner->select(
-        ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype},
+        ShaderKey{matmul_simd_kernel(device, result_dtype), result_dtype},
         matmul_tune_key(ops, M, N, K, B),
         space,
         [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); }
