@@ -17,8 +17,12 @@ import core.indexing;
 [[vk::constant_id(4)]] const uint VEC_ALIGNED = 0;
 // the row fits in MAX_STEPS steps and is kept in registers
 [[vk::constant_id(5)]] const uint CACHED = 0;
-// rows per workgroup, each taken by one subgroup (the host only sets more than 1 with SUBGROUP_REDUCE)
+// rows per workgroup: with SUBGROUP_REDUCE each taken by one subgroup, else by ROW_THREADS threads reducing through their
+// own part of shared memory
 [[vk::constant_id(6)]] const uint ROWS = 1;
+// an emulated dtype packs its elements into words, so they're reached only through T.load and T.storeVec, V in a row
+// per thread (the host never sets VEC_ALIGNED with it)
+[[vk::constant_id(7)]] const uint EMULATED = 0;
 static const uint ROW_THREADS = WG_x / ROWS;
 
 struct SoftmaxPushConstants
@@ -52,10 +56,11 @@ groupshared uint smem_special[SOFTMAX_SMEM];
 
 bool isFinite(float x) { return (asuint(x) & 0x7fffffffu) < POS_INF; }
 
-// element u of a thread's step: V in a row when aligned, else V loads ROW_THREADS apart (each coalesced across the row)
+// element u of a thread's step within its row: V in a row when aligned or emulated, else V loads ROW_THREADS apart
+// (each coalesced across the row)
 uint stepIndex<let V : int>(uint step, uint lane, int u)
 {
-    return VEC_ALIGNED == 1 ? (step * ROW_THREADS + lane) * V + u : (step * V + u) * ROW_THREADS + lane;
+    return VEC_ALIGNED == 1 || EMULATED == 1 ? (step * ROW_THREADS + lane) * V + u : (step * V + u) * ROW_THREADS + lane;
 }
 
 // word pointers come from the address: AMD's Windows compiler misreads 16-bit pointers cast to wider ones
@@ -66,41 +71,42 @@ uint4 loadWords<T : ITorchVulkan, let V : int>(uint64_t address, uint idx)
     return uint4(((uint*)address)[idx / V], 0, 0, 0);
 }
 
-vector<T, V> fromWords<T : ITorchVulkan, let V : int>(uint4 w)
+T[V] fromWords<T : ITorchVulkan, let V : int>(uint4 w)
 {
-    if (V * sizeof(T) == 16) return bit_cast<vector<T, V>>(w);
-    if (V * sizeof(T) == 8) return bit_cast<vector<T, V>>(w.xy);
-    return bit_cast<vector<T, V>>(w.x);
+    if (V * sizeof(T) == 16) return bit_cast<T[V]>(w);
+    if (V * sizeof(T) == 8) return bit_cast<T[V]>(w.xy);
+    return bit_cast<T[V]>(w.x);
 }
 
-void storeWords<T : ITorchVulkan, let V : int>(uint64_t address, uint idx, vector<T, V> v)
+void storeWords<T : ITorchVulkan, let V : int>(uint64_t address, uint idx, T v[V])
 {
     if (V * sizeof(T) == 16) ((uint4*)address)[idx / V] = bit_cast<uint4>(v);
     else if (V * sizeof(T) == 8) ((uint2*)address)[idx / V] = bit_cast<uint2>(v);
     else ((uint*)address)[idx / V] = bit_cast<uint>(v);
 }
 
+// a row's elements are start + its indices (start is a multiple of V when aligned)
 // loads are clamped into the row, not branched around, so they can all be in flight before the first wait
-uint4 loadStepWords<T : ITorchVulkan, let V : int>(uint64_t row_in, uint length, uint step, uint lane)
+uint4 loadStepWords<T : ITorchVulkan, let V : int>(uint64_t address, uint start, uint length, uint step, uint lane)
 {
-    return loadWords<T, V>(row_in, min(stepIndex<V>(step, lane, 0), length - V));
+    return loadWords<T, V>(address, start + min(stepIndex<V>(step, lane, 0), length - V));
 }
 
-vector<T, V> loadStepElems<T : ITorchVulkan, let V : int>(uint64_t row_in, uint length, uint step, uint lane)
+T[V] loadStepElems<T : ITorchVulkan, let V : int>(uint64_t address, uint start, uint length, uint step, uint lane)
 {
-    vector<T, V> w;
-    [ForceUnroll] for (int u = 0; u < V; ++u) w[u] = ((T*)row_in)[min(stepIndex<V>(step, lane, u), length - 1)];
+    T w[V];
+    [ForceUnroll] for (int u = 0; u < V; ++u) w[u] = T.load(address, start + min(stepIndex<V>(step, lane, u), length - 1));
     return w;
 }
 
-vector<T, V> loadStep<T : ITorchVulkan, let V : int>(uint64_t row_in, uint length, uint step, uint lane)
+T[V] loadStep<T : ITorchVulkan, let V : int>(uint64_t address, uint start, uint length, uint step, uint lane)
 {
-    if (VEC_ALIGNED == 1) return fromWords<T, V>(loadStepWords<T, V>(row_in, length, step, lane));
-    return loadStepElems<T, V>(row_in, length, step, lane);
+    if (VEC_ALIGNED == 1) return fromWords<T, V>(loadStepWords<T, V>(address, start, length, step, lane));
+    return loadStepElems<T, V>(address, start, length, step, lane);
 }
 
 // the step in float32; past the end of the row the elements read as -inf, which adds nothing and isn't written
-vector<float, V> toFloat<T : ITorchVulkan, let V : int>(vector<T, V> w, uint length, uint step, uint lane)
+vector<float, V> toFloat<T : ITorchVulkan, let V : int>(T w[V], uint length, uint step, uint lane)
     where T.Accum == float
 {
     vector<float, V> v;
@@ -136,8 +142,8 @@ void combine(inout float m, inout float s, float m2, float s2)
     m = mx;
 }
 
-// every thread gets its row's (m, s, special)
-void reduceRow(uint lane, inout float m, inout float s, inout uint special)
+// every thread gets its row's (m, s, special); index is the thread's in the workgroup, lane its in the row
+void reduceRow(uint index, uint lane, inout float m, inout float s, inout uint special)
 {
     if (SUBGROUP_REDUCE == 1)
     {
@@ -165,32 +171,33 @@ void reduceRow(uint lane, inout float m, inout float s, inout uint special)
         return;
     }
 
-    smem_max[lane] = m;
-    smem_sum[lane] = s;
-    smem_special[lane] = special;
+    if (ROW_THREADS == 1) return;
+    smem_max[index] = m;
+    smem_sum[index] = s;
+    smem_special[index] = special;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = ROW_THREADS / 2; stride > 0; stride /= 2)
     {
         if (lane < stride)
         {
-            combine(m, s, smem_max[lane + stride], smem_sum[lane + stride]);
-            special |= smem_special[lane + stride];
-            smem_max[lane] = m;
-            smem_sum[lane] = s;
-            smem_special[lane] = special;
+            combine(m, s, smem_max[index + stride], smem_sum[index + stride]);
+            special |= smem_special[index + stride];
+            smem_max[index] = m;
+            smem_sum[index] = s;
+            smem_special[index] = special;
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    m = smem_max[0];
-    s = smem_sum[0];
-    special = smem_special[0];
+    m = smem_max[index - lane];
+    s = smem_sum[index - lane];
+    special = smem_special[index - lane];
 }
 
-void writeStep<T : ITorchVulkan, let V : int>(
-    uint64_t row_out, uint length, uint step, uint lane, vector<float, V> v, float m, float s, float log_s, bool nan_row)
+void writeStep<T : ITorchVulkan, let V : int>(uint64_t address, uint start, uint length, uint step, uint lane,
+    vector<float, V> v, float m, float s, float log_s, bool nan_row)
     where T.Accum == float
 {
-    vector<float, V> r;
+    float r[V];
     [ForceUnroll] for (int u = 0; u < V; ++u)
     {
         // the min stops NVIDIA's compiler reassociating (v - m) - log_s, which loses log_s for large |m|
@@ -199,18 +206,19 @@ void writeStep<T : ITorchVulkan, let V : int>(
         if (asuint(v[u]) == NEG_INF) r[u] = LOG == 1 ? asfloat(NEG_INF) : 0.0f;
         if (nan_row) r[u] = asfloat(QNAN);
     }
-    if (VEC_ALIGNED == 1)
+    if (VEC_ALIGNED == 1 || (EMULATED == 1 && OUT_ACCUM == 0))
     {
         uint i = stepIndex<V>(step, lane, 0);
         if (i >= length) return;
         if (OUT_ACCUM == 1)
         {
-            storeWords<float, V>(row_out, i, r);
+            storeWords<float, V>(address, start + i, r);
             return;
         }
-        vector<T, V> t;
+        T t[V];
         [ForceUnroll] for (int u = 0; u < V; ++u) t[u] = T.fromAccum(r[u]);
-        storeWords<T, V>(row_out, i, t);
+        if (EMULATED == 1) T.storeVec<V>(address, start + i, t, min(uint(V), length - i));
+        else storeWords<T, V>(address, start + i, t);
         return;
     }
     [ForceUnroll] for (int u = 0; u < V; ++u)
@@ -218,8 +226,8 @@ void writeStep<T : ITorchVulkan, let V : int>(
         uint i = stepIndex<V>(step, lane, u);
         if (i < length)
         {
-            if (OUT_ACCUM == 1) ((float*)row_out)[i] = r[u];
-            else ((T*)row_out)[i] = T.fromAccum(r[u]);
+            if (OUT_ACCUM == 1) float.store(address, start + i, r[u]);
+            else T.store(address, start + i, T.fromAccum(r[u]));
         }
     }
 }
@@ -231,27 +239,29 @@ void softmax_main<T : ITorchVulkan, let V : int>(
     uint3 li : SV_GroupThreadID,
     uniform SoftmaxPushConstants pcs) where T.Accum == float
 {
-    // with several rows a workgroup, a row's subgroup returns as a whole and the rest don't meet at a barrier
+    // past the last row: a subgroup's row returns as a whole, and one reducing through shared memory reads the last row
+    // to meet the others at its barriers, writing nothing
     uint row = flat_group(group) * ROWS + li.x / ROW_THREADS;
-    if (row >= pcs.rows) return;
+    bool live = row < pcs.rows;
+    if (!live && (SUBGROUP_REDUCE == 1 || ROW_THREADS == 1)) return;
+    row = min(row, pcs.rows - 1);
     uint lane = li.x % ROW_THREADS;
-    uint64_t row_in = pcs.input + uint64_t(row) * pcs.length * uint64_t(sizeof(T));
-    uint64_t row_out = pcs.output + uint64_t(row) * pcs.length * uint64_t(OUT_ACCUM == 1 ? 4 : sizeof(T));
+    uint start = row * pcs.length;
     uint steps = (pcs.length + ROW_THREADS * V - 1) / (ROW_THREADS * V);
 
     float m = LOWEST;
     float s = 0.0f;
     uint special = 0;
     uint4 words[MAX_STEPS];
-    vector<T, V> elems[MAX_STEPS];
+    T elems[MAX_STEPS][V];
     if (CACHED == 1)
     {
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
         {
             if (st < steps)
             {
-                if (VEC_ALIGNED == 1) words[st] = loadStepWords<T, V>(row_in, pcs.length, st, lane);
-                else elems[st] = loadStepElems<T, V>(row_in, pcs.length, st, lane);
+                if (VEC_ALIGNED == 1) words[st] = loadStepWords<T, V>(pcs.input, start, pcs.length, st, lane);
+                else elems[st] = loadStepElems<T, V>(pcs.input, start, pcs.length, st, lane);
             }
         }
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
@@ -266,10 +276,11 @@ void softmax_main<T : ITorchVulkan, let V : int>(
     else
     {
         for (uint st = 0; st < steps; ++st)
-            foldStep<V>(m, s, special, toFloat<T, V>(loadStep<T, V>(row_in, pcs.length, st, lane), pcs.length, st, lane));
+            foldStep<V>(m, s, special, toFloat<T, V>(loadStep<T, V>(pcs.input, start, pcs.length, st, lane), pcs.length, st, lane));
     }
 
-    reduceRow(lane, m, s, special);
+    reduceRow(li.x, lane, m, s, special);
+    if (!live) return;
     // s >= 1 once the row has a finite value (its max adds exp(0)), so s == 0 means every value is -inf
     bool nan_row = special != 0 || s == 0.0f;
     float log_s = log(s);
@@ -280,7 +291,7 @@ void softmax_main<T : ITorchVulkan, let V : int>(
         {
             if (st < steps)
             {
-                writeStep<T, V>(row_out, pcs.length, st, lane, toFloat<T, V>(elems[st], pcs.length, st, lane), m, s, log_s, nan_row);
+                writeStep<T, V>(pcs.output, start, pcs.length, st, lane, toFloat<T, V>(elems[st], pcs.length, st, lane), m, s, log_s, nan_row);
             }
         }
     }
@@ -288,14 +299,14 @@ void softmax_main<T : ITorchVulkan, let V : int>(
     {
         for (uint st = 0; st < steps; ++st)
         {
-            vector<float, V> v = toFloat<T, V>(loadStep<T, V>(row_in, pcs.length, st, lane), pcs.length, st, lane);
-            writeStep<T, V>(row_out, pcs.length, st, lane, v, m, s, log_s, nan_row);
+            vector<float, V> v = toFloat<T, V>(loadStep<T, V>(pcs.input, start, pcs.length, st, lane), pcs.length, st, lane);
+            writeStep<T, V>(pcs.output, start, pcs.length, st, lane, v, m, s, log_s, nan_row);
         }
     }
 }
 
 // a step's sum term: g y (softmax) or g (log_softmax); past the end of the row 0
-float stepTerm<T : ITorchVulkan, let V : int>(vector<T, V> g, vector<T, V> y, uint length, uint step, uint lane)
+float stepTerm<T : ITorchVulkan, let V : int>(T g[V], T y[V], uint length, uint step, uint lane)
     where T.Accum == float
 {
     float t = 0.0f;
@@ -309,25 +320,27 @@ float stepTerm<T : ITorchVulkan, let V : int>(vector<T, V> g, vector<T, V> y, ui
 }
 
 void writeGradStep<T : ITorchVulkan, let V : int>(
-    uint64_t row_out, uint length, uint step, uint lane, vector<T, V> g, vector<T, V> y, float s)
+    uint64_t address, uint start, uint length, uint step, uint lane, T g[V], T y[V], float s)
     where T.Accum == float
 {
-    vector<T, V> r;
+    T r[V];
     [ForceUnroll] for (int u = 0; u < V; ++u)
     {
         float gu = g[u].toAccum(), yu = y[u].toAccum();
         r[u] = T.fromAccum(LOG == 1 ? gu - exp(yu) * s : yu * (gu - s));
     }
-    if (VEC_ALIGNED == 1)
+    if (VEC_ALIGNED == 1 || EMULATED == 1)
     {
         uint i = stepIndex<V>(step, lane, 0);
-        if (i < length) storeWords<T, V>(row_out, i, r);
+        if (i >= length) return;
+        if (EMULATED == 1) T.storeVec<V>(address, start + i, r, min(uint(V), length - i));
+        else storeWords<T, V>(address, start + i, r);
         return;
     }
     [ForceUnroll] for (int u = 0; u < V; ++u)
     {
         uint i = stepIndex<V>(step, lane, u);
-        if (i < length) ((T*)row_out)[i] = r[u];
+        if (i < length) T.store(address, start + i, r[u]);
     }
 }
 
@@ -339,22 +352,23 @@ void softmax_backward_main<T : ITorchVulkan, let V : int>(
     uniform SoftmaxBackwardPushConstants pcs) where T.Accum == float
 {
     uint row = flat_group(group) * ROWS + li.x / ROW_THREADS;
-    if (row >= pcs.rows) return;
+    bool live = row < pcs.rows;
+    if (!live && (SUBGROUP_REDUCE == 1 || ROW_THREADS == 1)) return;
+    row = min(row, pcs.rows - 1);
     uint lane = li.x % ROW_THREADS;
-    uint64_t offset = uint64_t(row) * pcs.length * uint64_t(sizeof(T));
-    uint64_t row_g = pcs.grad + offset, row_y = pcs.output + offset, row_out = pcs.result + offset;
+    uint start = row * pcs.length;
     uint steps = (pcs.length + ROW_THREADS * V - 1) / (ROW_THREADS * V);
 
     float s = 0.0f;
-    vector<T, V> gs[MAX_STEPS], ys[MAX_STEPS];
+    T gs[MAX_STEPS][V], ys[MAX_STEPS][V];
     if (CACHED == 1)
     {
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
         {
             if (st < steps)
             {
-                gs[st] = loadStep<T, V>(row_g, pcs.length, st, lane);
-                ys[st] = loadStep<T, V>(row_y, pcs.length, st, lane);
+                gs[st] = loadStep<T, V>(pcs.grad, start, pcs.length, st, lane);
+                ys[st] = loadStep<T, V>(pcs.output, start, pcs.length, st, lane);
             }
         }
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
@@ -366,29 +380,30 @@ void softmax_backward_main<T : ITorchVulkan, let V : int>(
     {
         for (uint st = 0; st < steps; ++st)
         {
-            s += stepTerm<T, V>(loadStep<T, V>(row_g, pcs.length, st, lane), loadStep<T, V>(row_y, pcs.length, st, lane),
-                                pcs.length, st, lane);
+            s += stepTerm<T, V>(loadStep<T, V>(pcs.grad, start, pcs.length, st, lane),
+                                loadStep<T, V>(pcs.output, start, pcs.length, st, lane), pcs.length, st, lane);
         }
     }
 
     // a plain sum through the softmax reduction: with every max 0 its rescales are exp(0) = 1
     float m = 0.0f;
     uint special = 0;
-    reduceRow(lane, m, s, special);
+    reduceRow(li.x, lane, m, s, special);
+    if (!live) return;
 
     if (CACHED == 1)
     {
         [ForceUnroll] for (uint st = 0; st < MAX_STEPS; ++st)
         {
-            if (st < steps) writeGradStep<T, V>(row_out, pcs.length, st, lane, gs[st], ys[st], s);
+            if (st < steps) writeGradStep<T, V>(pcs.result, start, pcs.length, st, lane, gs[st], ys[st], s);
         }
     }
     else
     {
         for (uint st = 0; st < steps; ++st)
         {
-            writeGradStep<T, V>(row_out, pcs.length, st, lane, loadStep<T, V>(row_g, pcs.length, st, lane),
-                                loadStep<T, V>(row_y, pcs.length, st, lane), s);
+            writeGradStep<T, V>(pcs.result, start, pcs.length, st, lane, loadStep<T, V>(pcs.grad, start, pcs.length, st, lane),
+                                loadStep<T, V>(pcs.output, start, pcs.length, st, lane), s);
         }
     }
 }

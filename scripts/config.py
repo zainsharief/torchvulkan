@@ -249,10 +249,10 @@ KERNELS = [
         Entry('matmul_simd_main', DTYPES + EMULATED_FLOATS + EMULATED_INTEGERS + FLOAT8, ('vec',)),
     ]),
     Kernel('softmax', 'ops/softmax.slang', [
-        Entry('softmax_main', [F32, F16, BF16], ('vec',)),
+        Entry('softmax_main', [F32, F16, BF16] + EMULATED_FLOATS, ('vec',)),
     ]),
     Kernel('softmax_backward', 'ops/softmax.slang', [
-        Entry('softmax_backward_main', [F32, F16, BF16], ('vec',)),
+        Entry('softmax_backward_main', [F32, F16, BF16] + EMULATED_FLOATS, ('vec',)),
     ]),
     Kernel('conv_simd', 'ops/conv_simd.slang', [
         Entry('conv_simd_main', FLOATS, ('vec',)),
