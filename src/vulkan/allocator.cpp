@@ -223,10 +223,10 @@ void VulkanAllocator::copy_device_to_device(void* dest, uint64_t dest_offset, co
     dstDevice->shader_manager->dispatchCopy(upload, /* srcOffset = */ 0, dstBuffer, dest_offset, count, /* release_after = */ upload);
 }
 
-VulkanBuffer* VulkanAllocator::createBuffer(DeviceContext* device, size_t size, MemoryUsage usage)
+VulkanBuffer* VulkanAllocator::createBuffer(DeviceContext* device, size_t size, MemoryUsage usage, bool host_memory)
 {
     auto buffer = std::make_unique<VulkanBuffer>(device);
-    if (buffer->createBuffer(size, usage) != VK_SUCCESS) return nullptr;
+    if (buffer->createBuffer(size, usage, host_memory) != VK_SUCCESS) return nullptr;
     buffer->setTuning(usage == MemoryUsage::DEVICE_ONLY && TuningScratch::active());
     return buffer.release();
 }
@@ -269,7 +269,11 @@ VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size
 
     if (!VulkanContext::Instance().strictAllocationEnabled()) 
     {
-        if (VulkanBuffer* buffer = createBuffer(device, size, usage))
+        // past the budget, take system RAM rather than VRAM that other processes (the desktop) are using;
+        // only if that fails too, ask for device memory as before
+        VulkanBuffer* buffer = usage == MemoryUsage::DEVICE_ONLY ? createBuffer(device, size, usage, /* host_memory = */ true) : nullptr;
+        if (!buffer) buffer = createBuffer(device, size, usage);
+        if (buffer)
         {
             TORCH_WARN_ONCE("torchvulkan [WARNING]: Vulkan memory may be allocated using host memory, which may cause performance degradation. Set TORCHVULKAN_STRICT_ALLOCATION=1 to raise an out-of-memory error instead.");
             return buffer;
