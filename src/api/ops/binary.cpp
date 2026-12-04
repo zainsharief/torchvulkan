@@ -60,7 +60,7 @@ bool is_cpu_scalar(const at::Tensor& t)
 // every operand of the iterator moves by 0 or 1 element along dimension 0, which is a whole number of vectors
 bool inner_vectorizable(const at::TensorIterator& iter, uint32_t vec)
 {
-    if (iter.ndim() < 1 || iter.shape()[0] % vec != 0 || std::getenv("TORCHVULKAN_INNER_VEC_OFF")) return false;
+    if (iter.ndim() < 1 || iter.shape()[0] % vec != 0) return false;
     for (int i = 0; i < iter.ntensors(); i++)
     {
         int64_t stride = iter.strides(i)[0];
