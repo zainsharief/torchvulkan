@@ -3,6 +3,8 @@
 #include <limits>
 #include <optional>
 #include <tuple>
+#include <string>
+#include <cstdlib>
 #include "vulkan/memory.h"
 #include "vulkan/vulkan_context.h"
 #include "vulkan/allocator.h"
@@ -16,8 +18,13 @@ enum class NormMode : uint32_t {
     BATCH_BACKWARD = 1,
     ROW_FORWARD = 2,
     ROW_BACKWARD_INPUT = 3,
-    ROW_BACKWARD_PARAMS = 4
+    ROW_BACKWARD_PARAMS = 4,
+    GROUP_PARTIAL = 5,
+    GROUP_COMBINE = 6,
+    GROUP_APPLY = 7
 };
+
+const uint32_t NORM_GROUP_CHUNK = 16384; // GROUP_CHUNK in norm.slang
 
 const uint32_t NORM_PARAM_COLUMNS = 32; // PARAM_COLUMNS in norm.slang
 
@@ -43,6 +50,9 @@ struct NormArgs {
     bool rms = false;
     bool stats_accum = false;
     uint32_t outputs = 0; // bit 0 grad_input, bit 1 grad_weight, bit 2 grad_bias
+    uint32_t groups = 0;  // group norm: groups per sample
+    uint32_t chunks = 0;  // group norm: partial sums per row, or the apply pass's workgroups
+    bool channels_last = false;
 };
 
 uint64_t address_or_zero(const at::Tensor& t)
@@ -63,7 +73,9 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
 {
     DeviceContext* device = get_device_context(a.x);
     uint32_t workgroupSizeX = norm_workgroup_size(device);
-    bool forward = mode == NormMode::BATCH_FORWARD || mode == NormMode::ROW_FORWARD;
+    bool forward = mode == NormMode::BATCH_FORWARD || mode == NormMode::ROW_FORWARD || mode == NormMode::GROUP_COMBINE;
+    // the group norm passes keep their partial sums in the running_mean and running_var slots
+    bool writes_running = a.update_running || mode == NormMode::GROUP_PARTIAL;
 
     SpecializationBuilder spd{};
     spd.push(static_cast<uint32_t>(mode))
@@ -74,7 +86,8 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
        .push(static_cast<uint32_t>(a.update_running))
        .push(static_cast<uint32_t>(a.rms))
        .push(static_cast<uint32_t>(a.stats_accum))
-       .push(a.outputs);
+       .push(a.outputs)
+       .push(static_cast<uint32_t>(a.channels_last));
 
     PushConstantBuilder pcs{};
     pcs.push(address_or_zero(a.x))
@@ -92,7 +105,9 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
        .push(a.channels)
        .push(a.inner)
        .push(static_cast<float>(a.eps))
-       .push(static_cast<float>(a.momentum));
+       .push(static_cast<float>(a.momentum))
+       .push(a.groups)
+       .push(a.chunks);
 
     std::vector<at::Tensor> reads, writes;
     auto add = [](std::vector<at::Tensor>& list, const at::Tensor& t) { if (t.defined()) list.push_back(t); };
@@ -100,12 +115,14 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
     add(reads, a.dy);
     add(reads, a.weight);
     add(reads, a.bias);
-    add(reads, a.running_mean);
-    add(reads, a.running_var);
+    if (!writes_running || a.update_running) {
+        add(reads, a.running_mean);
+        add(reads, a.running_var);
+    }
     add(writes, a.y);
     add(forward ? writes : reads, a.mean);
     add(forward ? writes : reads, a.rstd);
-    if (a.update_running) {
+    if (writes_running) {
         add(writes, a.running_mean);
         add(writes, a.running_var);
     }
@@ -322,6 +339,56 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::layer
     bool want_bias = output_mask[2] && bias.defined();
     if (want_weight || want_bias) std::tie(grad_weight, grad_bias) = row_backward_params(args, weight, bias, want_weight, want_bias);
     return std::make_tuple(grad_input, grad_weight, grad_bias);
+}
+
+std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::group_norm_shader(
+    const at::Tensor& input,
+    const at::Tensor& weight,
+    const at::Tensor& bias,
+    int64_t n,
+    int64_t c,
+    int64_t hw,
+    int64_t group,
+    double eps)
+{
+    static const bool disabled = [] { const char* v = std::getenv("TORCHVULKAN_GROUP_NORM_SHADER"); return v && std::string(v) == "0"; }();
+    if (disabled || !can_use_norm_shader(input) || n * hw == 0 || group <= 0 || c % group != 0) return std::nullopt;
+    if ((weight.defined() && weight.device() != input.device()) || (bias.defined() && bias.device() != input.device())) return std::nullopt;
+
+    at::ScalarType dtype = input.scalar_type();
+    at::ScalarType compute = reduce_accumulate_dtype(dtype);
+    // a channels_last input is read and written in place of layout (a VAE's activations are), anything else contiguous
+    bool channels_last = input.dim() == 4 && !input.is_contiguous() && input.is_contiguous(at::MemoryFormat::ChannelsLast);
+    NormArgs args;
+    args.x = channels_last ? input : input.contiguous();
+    args.weight = as_dtype(weight, dtype);
+    args.bias = as_dtype(bias, dtype);
+    args.outer = static_cast<uint32_t>(n * group);
+    args.channels = static_cast<uint32_t>(c / group);
+    args.inner = static_cast<uint32_t>(hw);
+    args.groups = static_cast<uint32_t>(group);
+    args.channels_last = channels_last;
+    args.eps = eps;
+    args.stats_accum = compute != dtype;
+    uint64_t row_size = uint64_t(args.channels) * args.inner;
+    args.chunks = static_cast<uint32_t>((row_size + NORM_GROUP_CHUNK - 1) / NORM_GROUP_CHUNK);
+    at::TensorOptions stats = args.x.options().dtype(compute);
+    args.running_mean = at::empty({int64_t(args.outer) * args.chunks}, stats);
+    args.running_var = at::empty({int64_t(args.outer) * args.chunks}, stats);
+    args.mean = at::empty({n, group}, stats);
+    args.rstd = at::empty({n, group}, stats);
+    args.y = at::empty_like(args.x);
+    dispatch_norm_shader(NormMode::GROUP_PARTIAL, args, args.outer * args.chunks);
+    dispatch_norm_shader(NormMode::GROUP_COMBINE, args, args.outer);
+
+    uint32_t wg = norm_workgroup_size(get_device_context(input));
+    uint64_t needed = (uint64_t(args.outer) * row_size + wg - 1) / wg;
+    args.chunks = static_cast<uint32_t>(std::min<uint64_t>(needed, 65536));
+    dispatch_norm_shader(NormMode::GROUP_APPLY, args, args.chunks);
+    // statistics in the input's dtype, as the decomposition this replaces (and the CPU) returns them
+    at::Tensor mean = compute != dtype ? args.mean.to(dtype) : args.mean;
+    at::Tensor rstd = compute != dtype ? args.rstd.to(dtype) : args.rstd;
+    return std::make_tuple(args.y, mean, rstd);
 }
 
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::batch_norm_shader(

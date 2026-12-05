@@ -1,4 +1,7 @@
 #include <torch/extension.h>
+#include <ATen/native/Resize.h>
+#include <cstdlib>
+#include <string>
 #include <ATen/native/UpSample.h>
 #include <algorithm>
 #include <cmath>
@@ -324,13 +327,56 @@ at::Tensor resample_backward(
     return current.to(grad_output.scalar_type());
 }
 
+// Nearest resampling by whole-number factors (a VAE decoder's 2x): output element o reads input element o / f on
+// every axis, for NEAREST and NEAREST_EXACT alike. Split each output axis into (input, factor) and copy a broadcast
+// view of the input into it: one strided copy in the out tensor's own layout, instead of a float32 round trip and a
+// pass per axis. Returns false where that doesn't hold (then the separable path runs).
+bool nearest_by_factor(const at::Tensor& self, const std::vector<int64_t>& output_size, const Scales& scales, at::Tensor& out)
+{
+    static const bool disabled = [] { const char* v = std::getenv("TORCHVULKAN_NEAREST_COPY"); return v && std::string(v) == "0"; }();
+    int64_t dims = static_cast<int64_t>(output_size.size());
+    if (disabled || self.dim() != dims + 2 || self.numel() == 0 || !out.is_privateuseone() || out.scalar_type() != self.scalar_type()) return false;
+    check_resample_dtype(self, ResampleMode::NEAREST, dims); // the same dtypes as the separable path
+    std::vector<int64_t> factors;
+    for (int64_t a = 0; a < dims; a++) {
+        int64_t in = self.size(2 + a), o = output_size[a];
+        if (o <= 0 || o % in != 0) return false;
+        int64_t f = o / in;
+        if (scales[a].has_value() && *scales[a] > 0 && *scales[a] != static_cast<double>(f)) return false;
+        factors.push_back(f);
+    }
+    std::vector<int64_t> out_shape = {self.size(0), self.size(1)};
+    out_shape.insert(out_shape.end(), output_size.begin(), output_size.end());
+    // a freshly sized out takes the input's channels_last layout, as the CPU's
+    if (at::native::resize_output(out, out_shape) && dims == 2 && self.suggest_memory_format() == at::MemoryFormat::ChannelsLast) {
+        out.resize_(out_shape, at::MemoryFormat::ChannelsLast);
+    }
+    if (!out.is_non_overlapping_and_dense()) return false;
+
+    // out as [N, C, in0, f0, in1, f1, ...] and the input broadcast over the factor axes
+    std::vector<int64_t> split_sizes = {out.size(0), out.size(1)}, split_strides = {out.stride(0), out.stride(1)};
+    std::vector<int64_t> src_shape = {self.size(0), self.size(1)};
+    at::Tensor src = self;
+    for (int64_t a = 0; a < dims; a++) {
+        int64_t in = self.size(2 + a), stride = out.stride(2 + a);
+        split_sizes.insert(split_sizes.end(), {in, factors[a]});
+        split_strides.insert(split_strides.end(), {stride * factors[a], stride});
+        src = src.unsqueeze(3 + 2 * a);
+        src_shape.insert(src_shape.end(), {in, factors[a]});
+    }
+    out.as_strided(split_sizes, split_strides, out.storage_offset()).copy_(src.expand(src_shape));
+    return true;
+}
+
 at::Tensor& upsample_nearest1d_out_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
 {
+    if (nearest_by_factor(self, to_ints(output_size), {scales}, out)) return out;
     return fill_out(out, resample_forward(self, to_ints(output_size), {scales}, ResampleMode::NEAREST, false));
 }
 
 at::Tensor& upsample_nearest_exact1d_out_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
 {
+    if (nearest_by_factor(self, to_ints(output_size), {scales}, out)) return out;
     return fill_out(out, resample_forward(self, to_ints(output_size), {scales}, ResampleMode::NEAREST_EXACT, false));
 }
 
@@ -341,6 +387,7 @@ at::Tensor& upsample_nearest2d_out_vulkan(
     c10::optional<double> scales_w,
     at::Tensor& out)
 {
+    if (nearest_by_factor(self, to_ints(output_size), {scales_h, scales_w}, out)) return out;
     return fill_out(out, resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST, false));
 }
 
@@ -351,6 +398,7 @@ at::Tensor& upsample_nearest_exact2d_out_vulkan(
     c10::optional<double> scales_w,
     at::Tensor& out)
 {
+    if (nearest_by_factor(self, to_ints(output_size), {scales_h, scales_w}, out)) return out;
     return fill_out(out, resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false));
 }
 
@@ -362,6 +410,7 @@ at::Tensor& upsample_nearest3d_out_vulkan(
     c10::optional<double> scales_w,
     at::Tensor& out)
 {
+    if (nearest_by_factor(self, to_ints(output_size), {scales_d, scales_h, scales_w}, out)) return out;
     return fill_out(out, resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST, false));
 }
 
@@ -373,6 +422,7 @@ at::Tensor& upsample_nearest_exact3d_out_vulkan(
     c10::optional<double> scales_w,
     at::Tensor& out)
 {
+    if (nearest_by_factor(self, to_ints(output_size), {scales_d, scales_h, scales_w}, out)) return out;
     return fill_out(out, resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false));
 }
 
