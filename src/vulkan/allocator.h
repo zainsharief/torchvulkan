@@ -36,7 +36,7 @@ public:
     static VulkanBuffer* allocateBuffer(DeviceContext* device, size_t size, MemoryUsage usage);
 
 private:
-    static VulkanBuffer* createBuffer(DeviceContext* device, size_t size, MemoryUsage usage);
+    static VulkanBuffer* createBuffer(DeviceContext* device, size_t size, MemoryUsage usage, bool host_memory = false);
 };
 
 extern VulkanAllocator globalVulkanAllocator;
