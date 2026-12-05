@@ -19,6 +19,9 @@ set_source_files_properties(${TORCHVULKAN_SHADER_REGISTRY_CPP} PROPERTIES GENERA
 python3_add_library(torchvulkan_lib MODULE ${SOURCES} ${TORCHVULKAN_SHADER_REGISTRY_CPP} WITH_SOABI)
 add_dependencies(torchvulkan_lib compile_shaders)
 
+# parsing torch/extension.h is most of each file's compile time
+target_precompile_headers(torchvulkan_lib PRIVATE <torch/extension.h>)
+
 set_target_properties(torchvulkan_lib PROPERTIES OUTPUT_NAME "_C")
 find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" REQUIRED)
 target_link_libraries(torchvulkan_lib PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} Python3::Module ${CMAKE_DL_LIBS})
