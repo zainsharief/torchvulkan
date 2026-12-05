@@ -25,6 +25,22 @@ struct CoopMatShape {
     uint32_t k;
 };
 
+// while one is alive on a thread, the device buffers that thread creates are tuning scratch (a candidate's outputs,
+// workspaces sized per split count or chunk): they stay cached for reuse within the search, and are freed when the
+// outermost scope ends, so the sizes a search tried don't stay cached until they fill the device's memory
+struct TuningScratch
+{
+    explicit TuningScratch(DeviceContext* device);
+    ~TuningScratch();
+    static bool active();
+
+    TuningScratch(const TuningScratch&) = delete;
+    TuningScratch& operator=(const TuningScratch&) = delete;
+
+private:
+    DeviceContext* device_;
+};
+
 struct DeviceContext {
     c10::DeviceIndex index = -1;
     VkDevice device = VK_NULL_HANDLE;
@@ -87,6 +103,7 @@ struct DeviceContext {
     size_t memoryFree();
     
     bool releaseCachedBuffers(size_t size, MemoryUsage usage);
+    void releaseTuningBuffers();
     size_t reservedBytes() { return allocated_bytes.load() + cache.cachedDeviceBytes(); }
     void recordAllocation(size_t bytes);
     void recordFree(size_t bytes);

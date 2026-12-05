@@ -48,6 +48,36 @@ bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
     return size <= budget && memoryUsage() <= budget - size;
 }
 
+void DeviceContext::releaseTuningBuffers()
+{
+    // no cached buffer is in use once pending work has run
+    shader_manager->flush();
+    vmaSetCurrentFrameIndex(allocator, 0);
+    size_t driver = driverBudget();
+    if (cache.releaseTuningBuffers()) {
+        held_budget.store(std::max(held_budget.load(), driver));
+        vmaSetCurrentFrameIndex(allocator, 0);
+    }
+}
+
+namespace {
+thread_local int tuning_depth = 0;
+}
+
+TuningScratch::TuningScratch(DeviceContext* device) : device_(device) { tuning_depth++; }
+
+TuningScratch::~TuningScratch()
+{
+    if (--tuning_depth > 0) return;
+    try {
+        device_->releaseTuningBuffers();
+    } catch (...) {
+        // a lost device fails the next call anyway; the buffers stay cached until then
+    }
+}
+
+bool TuningScratch::active() { return tuning_depth > 0; }
+
 size_t DeviceContext::memoryUsage()
 {
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
