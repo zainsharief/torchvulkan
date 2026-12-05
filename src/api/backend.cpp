@@ -93,8 +93,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     });
 
     m.def("_reset_peak_memory_stats", [](int64_t device_index) {
-        DeviceContext* device = VulkanContext::Instance().GetDeviceContext(static_cast<c10::DeviceIndex>(device_index));
-        device->peak_allocated_bytes.store(device->allocated_bytes.load());
+        globalVulkanAllocator.resetPeakStats(static_cast<c10::DeviceIndex>(device_index));
     });
 
     m.def("_record_storage_slice_deleter", [](const at::Tensor& slice) {
