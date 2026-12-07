@@ -91,7 +91,7 @@ struct DeviceContext {
     std::atomic<int64_t> total_buffer_free_count{0};
     std::atomic<size_t> total_buffer_bytes{0};
     std::atomic<size_t> total_buffer_freed_bytes{0};
-    std::atomic<int64_t> alloc_retries{0}; // allocations that had to free cached buffers to fit
+    std::atomic<int64_t> alloc_retries{0}; // device allocations that freed cached buffers and tried again
     std::atomic<int64_t> ooms{0};
 
     DeviceContext() { cache.setOwner(this); }
@@ -111,6 +111,7 @@ struct DeviceContext {
     void flush();
 
     void trackBuffer(VulkanBuffer* buffer);
+    void recordBufferFree(VulkanBuffer* buffer);
     void untrackBuffer(VulkanBuffer* buffer);
     void destroy();
 

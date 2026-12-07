@@ -84,6 +84,7 @@ def reset_peak_memory_stats(device=None) -> None:
     _C._reset_peak_memory_stats(_device_index(device))
 
 def memory_stats(device=None) -> dict:
+    _C._lazy_init()  # torch.accelerator.memory_stats() is empty until the allocator is initialized
     return dict(torch.accelerator.memory_stats(_device_index(device)))
 
 DeviceProperties = namedtuple("DeviceProperties", ["name", "total_memory", "vendor_id", "device_id", "api_version", "driver_version", "subgroup_size", "has_fp64", "has_int64", "has_fp16", "has_bf16", "has_int16", "has_int8"])

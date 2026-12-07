@@ -110,7 +110,11 @@ void VulkanAllocator::deleter(void* ptr)
 
     // a buffer that spilled into system RAM is freed, not cached
     if (buffer->deviceLocal()) buffer->owner()->cache.deleteBuffer(buffer);
-    else buffer->owner()->shader_manager->destroyAfterFlush(buffer);
+    else
+    {
+        owner->recordBufferFree(buffer);
+        owner->shader_manager->destroyAfterFlush(buffer);
+    }
 }
 
 void VulkanAllocator::copy_data(void* dest, const void* src, std::size_t count) const
@@ -239,9 +243,15 @@ VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size
         if (VulkanBuffer* buffer = createBuffer(device, size, usage)) return buffer;
     }
 
-    if (usage == MemoryUsage::DEVICE_ONLY) device->alloc_retries.fetch_add(1);
+    bool retried = false;
+    auto countRetry = [&]() {
+        if (usage == MemoryUsage::DEVICE_ONLY && !retried) device->alloc_retries.fetch_add(1);
+        retried = true;
+    };
+
     if (device->releaseCachedBuffers(size, usage))
     {
+        countRetry();
         if (VulkanBuffer* buffer = createBuffer(device, size, usage)) return buffer;
     }
 
@@ -251,6 +261,7 @@ VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size
     {        
         if (m != usage && device->releaseCachedBuffers(size, m))
         {
+            countRetry();
             if (VulkanBuffer* buffer = createBuffer(device, size, usage)) return buffer;
         }
     }
@@ -264,7 +275,7 @@ VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size
         }
     }
 
-    device->ooms.fetch_add(1);
+    if (usage == MemoryUsage::DEVICE_ONLY) device->ooms.fetch_add(1);
     TORCH_CHECK_WITH(OutOfMemoryError, false, "torchvulkan [ERROR]: Out of memory on ", device->properties.deviceName, ". Tried to allocate ",
         size, " bytes with ", device->memoryUsage(), " of ", device->memoryBudget(), " bytes in use."
     );
