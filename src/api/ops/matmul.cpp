@@ -158,6 +158,9 @@ const uint32_t MATMUL_TILE_N = 128;
 const uint32_t MATMUL_TILE_K = 16;
 const uint32_t MATMUL_MAX_TILE_M = 128;
 const uint32_t MATMUL_WG = 16;
+// matmul_dot2_main: 8 threads along N (16 columns each) by 16 along M
+const uint32_t MATMUL_DOT2_WG_X = 8;
+const uint32_t MATMUL_DOT2_WG_Y = 16;
 
 void strides_of(const at::Tensor& t, uint32_t (&strides)[4])
 {
@@ -189,6 +192,49 @@ bool matmul_simd_fits(DeviceContext* device, c10::ScalarType compute_type, uint3
     return !device->support_subgroup_control || MATMUL_WG * MATMUL_WG <= subgroup * device->max_workgroup_subgroups;
 }
 
+enum class Dot2Kind { None, Valve, Plain };
+
+// float16 matmuls can run on packed dot products: through VK_VALVE_shader_mixed_float_dot_product where the driver
+// exposes it, else in plain float math, which AMD's Windows compiler turns into the same instruction
+Dot2Kind matmul_dot2_kind(DeviceContext* device, c10::ScalarType dtype)
+{
+    // native float16 (not emulated), 16-bit loads for unaligned elements, and the shared memory of a 128-row tile:
+    // 32 halves of K as 16 pair rows of A and B, each padded by 4 words (d2A and d2B in matmul_simd.slang)
+    const uint64_t shared_bytes = 4 * 16 * ((MATMUL_MAX_TILE_M + 4) + (MATMUL_TILE_N + 4));
+    if (dtype != at::kHalf || !device->support_float16 || !device->support_int16) return Dot2Kind::None;
+    if (device->dtype_mode[static_cast<size_t>(dtype)] != torchvulkan::DtypeMode::NATIVE) return Dot2Kind::None;
+    if (shared_bytes > device->properties.limits.maxComputeSharedMemorySize) return Dot2Kind::None;
+    Dot2Kind kind = device->support_dot2_f16_f32 ? Dot2Kind::Valve : Dot2Kind::Plain;
+    torchvulkan::Kernel kernel = kind == Dot2Kind::Valve ? torchvulkan::Kernel::MATMUL_DOT2 : torchvulkan::Kernel::MATMUL_DOT2_PLAIN;
+    return can_dispatch(device, kernel, dtype) ? kind : Dot2Kind::None;
+}
+
+// the tuners' dot2 parameter: 1 runs the dot2 kernel instead of the SIMD kernel, so devices where it is slower keep SIMD
+std::vector<uint32_t> matmul_dot2_options(DeviceContext* device, c10::ScalarType dtype)
+{
+    if (matmul_dot2_kind(device, dtype) == Dot2Kind::None) return {0};
+    return {0, 1};
+}
+
+// matmul_dot2_main loads 8 halves along K at a time (16 bytes), and an N-major B 4 halves along N (8 bytes), where
+// every row start is aligned for it; otherwise it loads element by element
+bool matmul_dot2_vec_loads(const MatmulOperands& ops, int64_t b0)
+{
+    uint32_t strides_a[4], strides_b[4];
+    strides_of(ops.self_b, strides_a);
+    strides_of(ops.other_b, strides_b);
+    uint64_t address_a = get_batch_address(ops.self_b, b0);
+    uint64_t address_b = get_batch_address(ops.other_b, b0);
+    bool b_kmajor = strides_b[1] == 1 && strides_b[2] != 1;
+    bool a_mmajor = strides_a[1] == 1 && strides_a[2] != 1;
+    // a K-major A loads 8 halves along K; an M-major one 4 halves along M from each of two K rows, like an N-major B
+    bool vec_a = a_mmajor ? strides_a[2] % 4 == 0 && strides_a[0] % 4 == 0 && address_a % 8 == 0
+                          : strides_a[2] == 1 && strides_a[1] % 8 == 0 && strides_a[0] % 8 == 0 && address_a % 16 == 0;
+    bool vec_b = b_kmajor ? strides_b[2] % 8 == 0 && strides_b[0] % 8 == 0 && address_b % 16 == 0
+                          : strides_b[2] == 1 && strides_b[1] % 4 == 0 && strides_b[0] % 4 == 0 && address_b % 8 == 0;
+    return vec_a && vec_b;
+}
+
 // the cooperative-matrix tuner times this too: emulated cooperative matrices can lose to it by far
 TuneDispatch matmul_simd_dispatch(
     const MatmulOperands& ops,
@@ -199,6 +245,7 @@ TuneDispatch matmul_simd_dispatch(
     const at::Scalar& beta,
     uint32_t tile_m,
     uint32_t subgroup,
+    uint32_t use_dot2,
     int64_t b0,
     int64_t batch)
 {
@@ -222,14 +269,42 @@ TuneDispatch matmul_simd_dispatch(
 
     TORCH_INTERNAL_ASSERT(tile_m <= MATMUL_MAX_TILE_M, "SIMD matmul tile_m ", tile_m, " is over ", MATMUL_MAX_TILE_M);
     TuneDispatch d;
-    d.key = ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype};
     d.subgroupSize = subgroup;
-    d.spd.push(MATMUL_WG)
-         .push(MATMUL_WG)
-         .push(isAligned)
-         .push(has_bias)
-         .push(static_cast<uint32_t>(activation))
-         .push(tile_m);
+    Dot2Kind dot2 = use_dot2 ? matmul_dot2_kind(get_device_context(out), result_dtype) : Dot2Kind::None;
+    if (dot2 != Dot2Kind::None)
+    {
+        uint32_t b_kmajor = strides_b[1] == 1 && strides_b[2] != 1;
+        uint32_t a_mmajor = strides_a[1] == 1 && strides_a[2] != 1;
+        TORCH_INTERNAL_ASSERT(tile_m == 64 || tile_m == 128, "dot2 matmul tile_m ", tile_m, " is not 64 or 128");
+        // a B too large to stay cached is read again for every row tile; walking 8 row tiles per column tile reads it
+        // once per 8. Set by size rather than tuned: a tuning probe runs part of the grid and doesn't see what the whole
+        // grid does to the caches.
+        uint32_t group_m = uint64_t(K) * N * c10::elementSize(result_dtype) >= (uint64_t(32) << 20) ? 8 : 1;
+        d.key = ShaderKey{dot2 == Dot2Kind::Valve ? torchvulkan::Kernel::MATMUL_DOT2 : torchvulkan::Kernel::MATMUL_DOT2_PLAIN, result_dtype};
+        d.spd.push(MATMUL_DOT2_WG_X)
+             .push(MATMUL_DOT2_WG_Y)
+             .push(uint32_t(0)) // IS_ALIGNED: the epilogue reads the bias and writes the output through their strides
+             .push(has_bias)
+             .push(static_cast<uint32_t>(activation))
+             .push(tile_m)
+             .at(7)
+             .push(b_kmajor)
+             .at(9)
+             .push(uint32_t(matmul_dot2_vec_loads(ops, b0)))
+             .push(a_mmajor)
+             .at(11)
+             .push(group_m);
+    }
+    else
+    {
+        d.key = ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype};
+        d.spd.push(MATMUL_WG)
+             .push(MATMUL_WG)
+             .push(isAligned)
+             .push(has_bias)
+             .push(static_cast<uint32_t>(activation))
+             .push(tile_m);
+    }
 
     d.pcs.push(get_batch_address(ops.self_b, b0))
          .push(get_batch_address(ops.other_b, b0))
@@ -306,20 +381,24 @@ at::Tensor dispatch_matmul_simd_shader(
 
     materialize_cow(out);
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
-        return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[0], config[1], b0, batch);
+        return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[0], config[1], config[2], b0, batch);
     };
 
     TuneSpace space;
     space.params = {
         {"tile_m", {128, 64}},
         {"subgroup", subgroup_size_options(device)},
+        {"dot2", matmul_dot2_options(device, result_dtype)},
     };
     space.valid = [&](const TuneConfig& config) { return matmul_simd_fits(device, compute_type, config[0], config[1], M, N); };
 
     const int64_t max_batch = limits.maxComputeWorkGroupCount[2];
+    // the dot2 kernel runs about half as fast on operands it can't load in vectors, so those calls are tuned on their own
+    // (the bit is 0 for aligned calls and where dot2 isn't offered, which keep the keys they had)
+    uint64_t dot2_unaligned = matmul_dot2_kind(device, result_dtype) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
     const TuneConfig& config = device->tuner->select(
         ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype},
-        matmul_tune_key(ops, M, N, K, B),
+        matmul_tune_key(ops, M, N, K, B) | (dot2_unaligned << 47),
         space,
         [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); }
     );
@@ -446,7 +525,7 @@ at::Tensor dispatch_matmul_coop_shader(
 
     materialize_cow(out);
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
-        if (!matmul_coop_kernel(config)) return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[9], config[7], b0, batch);
+        if (!matmul_coop_kernel(config)) return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[9], config[7], config[10], b0, batch);
         CoopTiling t = matmul_coop_tiling(config);
         uint32_t tile_m = coop_tile_m(t);
         uint32_t tile_n = coop_tile_n(t);
@@ -517,6 +596,7 @@ at::Tensor dispatch_matmul_coop_shader(
         {"subgroup", subgroup_size_options(device)},
         {"kernel", {0, 1}},
         {"simd_tile_m", {128, 64}},
+        {"simd_dot2", matmul_dot2_options(device, promoted_type)},
     };
     space.kernel_param = 8;
     space.valid = [&](const TuneConfig& config) {
@@ -525,7 +605,7 @@ at::Tensor dispatch_matmul_coop_shader(
             if (i != 7 && !matmul_coop_kernel(config) && config[i] != space.params[i].options.front()) return false;
         }
         if (!matmul_coop_kernel(config)) return matmul_simd_fits(device, accumulate_type, config[9], config[7], M, N);
-        if (config[9] != space.params[9].options.front()) return false;
+        if (config[9] != space.params[9].options.front() || config[10] != space.params[10].options.front()) return false;
 
         CoopTiling t = matmul_coop_tiling(config);
         uint64_t subgroups = t.warps_m * t.warps_n;
@@ -547,9 +627,11 @@ at::Tensor dispatch_matmul_coop_shader(
     };
 
     const int64_t max_batch = limits.maxComputeWorkGroupCount[2];
+    // as in the SIMD tuner, operands the dot2 kernel can't load in vectors are tuned on their own
+    uint64_t dot2_unaligned = matmul_dot2_kind(device, promoted_type) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
     const TuneConfig& config = device->tuner->select(
         ShaderKey{torchvulkan::Kernel::MATMUL_COOP, promoted_type},
-        matmul_tune_key(ops, M, N, K, B) | (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46),
+        matmul_tune_key(ops, M, N, K, B) | (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46) | (dot2_unaligned << 47),
         space,
         [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); }
     );
