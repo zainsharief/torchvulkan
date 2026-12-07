@@ -627,9 +627,11 @@ at::Tensor dispatch_matmul_coop_shader(
     };
 
     const int64_t max_batch = limits.maxComputeWorkGroupCount[2];
+    // as in the SIMD tuner, operands the dot2 kernel can't load in vectors are tuned on their own
+    uint64_t dot2_unaligned = matmul_dot2_kind(device, promoted_type) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
     const TuneConfig& config = device->tuner->select(
         ShaderKey{torchvulkan::Kernel::MATMUL_COOP, promoted_type},
-        matmul_tune_key(ops, M, N, K, B) | (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46),
+        matmul_tune_key(ops, M, N, K, B) | (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46) | (dot2_unaligned << 47),
         space,
         [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); }
     );
