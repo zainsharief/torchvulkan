@@ -235,7 +235,8 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             float m_new = max(m[i], rowMax8(mx) * scale_log2);
             float alpha = exp2(m[i] - m_new);
             float pv[SC];
-            [ForceUnroll] for (uint j = 0; j < SC; j++) pv[j] = exp2(s[i][j] * scale_log2 - m_new);
+            // a masked key's -1e30 times a tiny scale is not far below the scores: its weight is 0 outright
+            [ForceUnroll] for (uint j = 0; j < SC; j++) pv[j] = s[i][j] == -1.0e30 ? 0.0 : exp2(s[i][j] * scale_log2 - m_new);
             // the row sum adds P as rounded for P V: AMD's conversion rounds toward zero, and dividing by the sum of
             // the same rounded weights keeps that from biasing the output low
             float sum = 0.0;
