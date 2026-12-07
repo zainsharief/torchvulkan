@@ -265,6 +265,7 @@ KERNELS = [
     ]),
     Kernel('matmul_dot2_plain', 'ops/matmul_simd.slang', [
         Entry('matmul_dot2_plain_main', [F16]),
+    ]),
     Kernel('softmax', 'ops/softmax.slang', [
         Entry('softmax_main', [F32, F16, BF16] + EMULATED_FLOATS, ('vec',)),
     ]),
