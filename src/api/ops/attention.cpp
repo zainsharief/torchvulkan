@@ -652,6 +652,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
             // its tiling is fixed: the other params take one value
             return t.wg == ATTENTION_DOT2_THREADS && t.br == ATTENTION_DOT2_ROWS && t.bc == 32 && t.block == blocks.front() &&
                    (t.subgroup == 32 || t.subgroup == 64) && t.splits == 1 && t.lanes == 2 && t.vg == 1 &&
+                   fits_workgroup_size(device, ATTENTION_DOT2_THREADS, t.subgroup) &&
                    ceil_div(a.L, t.br) <= limits.maxComputeWorkGroupCount[0];
         }
         if (t.wg > max_threads || (!t.coop && t.bc > t.wg) || t.br > t.wg) return false;
@@ -858,6 +859,7 @@ bool run_backward(
             // take one value
             return t.wg == ATTENTION_DOT2_THREADS && t.br == ATTENTION_DOT2_BACKWARD_OWN && t.bc == ATTENTION_DOT2_BACKWARD_OWN &&
                    t.block == blocks.front() && (t.subgroup == 32 || t.subgroup == 64) &&
+                   fits_workgroup_size(device, ATTENTION_DOT2_THREADS, t.subgroup) &&
                    ceil_div(length, ATTENTION_DOT2_BACKWARD_OWN) <= limits.maxComputeWorkGroupCount[0];
         }
         if (t.wg > max_threads || t.bc > t.wg || t.wg % t.bc != 0) return false;
