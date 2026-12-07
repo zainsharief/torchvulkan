@@ -572,10 +572,8 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     size_t t_bytes = c10::elementSize(a.dtype);
     size_t a_bytes = c10::elementSize(a.accumulate);
 
-    // a split candidate allocates its partial outputs to be timed, and the allocator keeps them cached: at
-    // long sequences the splits together reach several times the device's memory and page to the host.
-    // Splits pay off when few query rows are left to spread over the device, where their buffers are small.
-    const uint64_t split_budget = (device->memoryFree() + device->cache.cachedDeviceBytes()) / 8;
+    // a search caches every split count's partial outputs, and splits only pay off where those are small
+    const uint64_t split_budget = device->memoryTotal() / 16;
     auto split_bytes = [&](uint64_t splits) { return splits * a.B * a.Hq * a.L * (a.Dv + 1) * a_bytes; };
 
     TuneSpace space;
