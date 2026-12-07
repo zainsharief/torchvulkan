@@ -625,7 +625,8 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     } else {
         kernels.push_back(1);
     }
-    if (attention_dot2_fits(a, device) && can_dispatch(device, attention_dot2_kernel(device), a.dtype)) kernels.push_back(2);
+    // rows reduce through subgroup xor shuffles and the rescale skip votes
+    if (attention_dot2_fits(a, device) && device->support_subgroup_shuffle_vote && can_dispatch(device, attention_dot2_kernel(device), a.dtype)) kernels.push_back(2);
 
     uint64_t max_threads = std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
     uint64_t max_l = uint64_t(1) << log2_ceil(a.L);

@@ -430,6 +430,11 @@ void VulkanContext::createDeviceContexts()
             subgroupProps.subgroupSize > 0 &&
             context->support_subgroup_control;
 
+        const VkSubgroupFeatureFlags shuffleVoteOps = VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT;
+        context->support_subgroup_shuffle_vote =
+            (subgroupProps.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+            (subgroupProps.supportedOperations & shuffleVoteOps) == shuffleVoteOps;
+
         VkPhysicalDeviceMemoryProperties memProperties;
         vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
 

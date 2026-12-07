@@ -61,6 +61,7 @@ struct DeviceContext {
     bool support_subgroup_control = false;
     bool support_subgroup_extended_types = false;
     bool support_subgroup_arithmetic = false;
+    bool support_subgroup_shuffle_vote = false;
     bool support_pipeline_statistics = false;
     bool support_memory_budget = false;
     bool support_external_memory_host = false;
