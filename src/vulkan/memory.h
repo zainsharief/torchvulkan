@@ -27,6 +27,8 @@ public:
 
     void* data() { return mappedData_; }
     size_t size() const { return size_; }
+    size_t requested() const { return requested_; }
+    void setRequested(size_t bytes) { requested_ = bytes; }
     MemoryUsage usage() const { return usage_; }
     VkBuffer buffer() const { return buffer_; }
     uint64_t bufferAddress() const { return bufferAddress_; }
@@ -51,6 +53,7 @@ private:
     VmaAllocationInfo allocInfo_{};
     VkBuffer buffer_ = VK_NULL_HANDLE;
     size_t size_ = 0;
+    size_t requested_ = 0; // the tensor allocation's size before rounding up to a cache size
     MemoryUsage usage_ = MemoryUsage::DEVICE_ONLY;
     void* mappedData_ = nullptr;
     uint64_t bufferAddress_ = 0;

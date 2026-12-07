@@ -92,6 +92,24 @@ struct DeviceContext {
     std::atomic<size_t> total_freed_bytes{0};
     std::atomic<size_t> peak_reserved_bytes{0};
 
+    // for torch.accelerator.memory_stats(): tensor allocations, and the device buffers that hold them (cached ones too)
+    std::atomic<size_t> requested_bytes{0};
+    std::atomic<size_t> peak_requested_bytes{0};
+    std::atomic<size_t> total_requested_bytes{0};
+    std::atomic<size_t> total_requested_freed_bytes{0};
+    std::atomic<int64_t> allocation_count{0};
+    std::atomic<int64_t> peak_allocation_count{0};
+    std::atomic<int64_t> total_allocation_count{0};
+    std::atomic<int64_t> total_free_count{0};
+    std::atomic<int64_t> buffer_count{0};
+    std::atomic<int64_t> peak_buffer_count{0};
+    std::atomic<int64_t> total_buffer_count{0};
+    std::atomic<int64_t> total_buffer_free_count{0};
+    std::atomic<size_t> total_buffer_bytes{0};
+    std::atomic<size_t> total_buffer_freed_bytes{0};
+    std::atomic<int64_t> alloc_retries{0}; // device allocations that freed cached buffers and tried again
+    std::atomic<int64_t> ooms{0};
+
     DeviceContext() { cache.setOwner(this); }
     DeviceContext(const DeviceContext&) = delete;
     DeviceContext& operator=(const DeviceContext&) = delete;
@@ -105,11 +123,12 @@ struct DeviceContext {
     bool releaseCachedBuffers(size_t size, MemoryUsage usage);
     void releaseTuningBuffers();
     size_t reservedBytes() { return allocated_bytes.load() + cache.cachedDeviceBytes(); }
-    void recordAllocation(size_t bytes);
-    void recordFree(size_t bytes);
+    void recordAllocation(size_t bytes, size_t requested);
+    void recordFree(size_t bytes, size_t requested);
     void flush();
 
     void trackBuffer(VulkanBuffer* buffer);
+    void recordBufferFree(VulkanBuffer* buffer);
     void untrackBuffer(VulkanBuffer* buffer);
     void destroy();
 
