@@ -39,18 +39,21 @@ public struct SumWaveOp<T : __BuiltinFloatingPointType> : IWaveReduceOp<T>
     public static T wave_reduce(T a) { return WaveActiveSum(a); }
 }
 
+// not WaveActiveAnyTrue(isnan(a)): AMD's GCN compiler aborts on a ballot of an unordered compare
+bool wave_any_nan<T : __BuiltinFloatingPointType>(T a) { return WaveActiveMax(isnan(a) ? 1u : 0u) != 0u; }
+
 public struct AmaxWaveOp<T : __BuiltinFloatingPointType> : IWaveReduceOp<T>
 {
     public static T identity() { return T.ext_lowest(); }
     public static T combine(T a, T b) { return T.ext_max(a, b); }
-    public static T wave_reduce(T a) { return WaveActiveAnyTrue(isnan(a)) ? WaveActiveSum(a) : WaveActiveMax(a); }
+    public static T wave_reduce(T a) { return wave_any_nan(a) ? WaveActiveSum(a) : WaveActiveMax(a); }
 }
 
 public struct AminWaveOp<T : __BuiltinFloatingPointType> : IWaveReduceOp<T>
 {
     public static T identity() { return T.ext_highest(); }
     public static T combine(T a, T b) { return T.ext_min(a, b); }
-    public static T wave_reduce(T a) { return WaveActiveAnyTrue(isnan(a)) ? WaveActiveSum(a) : WaveActiveMin(a); }
+    public static T wave_reduce(T a) { return wave_any_nan(a) ? WaveActiveSum(a) : WaveActiveMin(a); }
 }
 
 public void baseSubgroupReduceKernel<T : __BuiltinFloatingPointType, Op : IWaveReduceOp<T>>(
