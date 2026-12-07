@@ -196,6 +196,7 @@ VulkanBuffer* VulkanAllocator::createBuffer(DeviceContext* device, size_t size, 
 {
     auto buffer = std::make_unique<VulkanBuffer>(device);
     if (buffer->createBuffer(size, usage) != VK_SUCCESS) return nullptr;
+    buffer->setTuning(usage == MemoryUsage::DEVICE_ONLY && TuningScratch::active());
     return buffer.release();
 }
 
