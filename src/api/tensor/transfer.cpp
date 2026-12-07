@@ -24,6 +24,9 @@ bool dispatch_transpose_copy(const at::TensorIterator& iter, const at::Tensor& s
     auto out_strides = iter.strides(0);
     auto in_strides = iter.strides(1);
     if (out_strides[0] != esize || in_strides[1] != esize || in_strides[0] == esize) return false;
+    // a broadcast input (stride 0, e.g. x.unsqueeze(-1).expand(..., 2).contiguous()) isn't a transpose: with a short
+    // broadcast dimension most of each 64-row tile would sit idle, so the generic copy is faster
+    if (in_strides[0] == 0) return false;
     for (int i = 0; i < ndim; i++)
         if (out_strides[i] % esize != 0 || in_strides[i] % esize != 0 || in_strides[i] < 0 || out_strides[i] < 0) return false;
 
