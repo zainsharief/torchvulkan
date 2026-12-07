@@ -878,8 +878,10 @@ bool run_backward(
     };
 
     int64_t max_batch = limits.maxComputeWorkGroupCount[2];
+    // keyed on the dot2 kernel where it's offered, as in fused_forward: the tune key leaves out the alignment it needs
     const TuneConfig& config = device->tuner->select(
-        ShaderKey{kernels.size() > 1 ? torchvulkan::Kernel::ATTENTION_COOP_BACKWARD : torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype},
+        ShaderKey{kernels.back() == 2 ? attention_dot2_backward_kernel(device)
+                  : kernels.size() > 1 ? torchvulkan::Kernel::ATTENTION_COOP_BACKWARD : torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype},
         attention_tune_key(a) | (static_cast<uint64_t>(mode) << 46),
         space,
         [&](const TuneConfig& c) { return attention_backward_dispatch(mode, a, c, dout, lse, delta, grad_a, grad_b, 0, std::min(max_batch, a.B)); }
