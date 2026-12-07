@@ -6,9 +6,85 @@ on:
   pull_request:
     branches: [ main ]
 
+# a new push to a PR cancels its older run; runs on main each get their own group
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    name: detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      # docs, media, benchmarks and examples never reach the build or the tests; "testing success" still
+      # reports for such changes, since it is the required check
+      - id: diff
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          code=true
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            files=$(git diff --name-only --no-renames "$BASE" HEAD)
+            if [ -n "$files" ] && ! grep -qvE '\.md$|^media/|^benchmark/|^examples/' <<< "$files"; then code=false; fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  # SPIR-V is the same on every platform: compile it once, and only when the shaders change
+  shaders:
+    name: compile shaders
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: spv
+          key: shaders-${{ hashFiles('src/shaders/**', 'scripts/**', '.github/actions/setup-toolchain/action.yml') }}
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/setup-toolchain
+
+      - name: Compile shaders
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
+        run: |
+          python -m pip install --upgrade pip
+          pip install $(python -c 'import tomllib; print(" ".join(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"]))') ninja
+          cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')"
+          cmake --build build --target compile_shaders
+          mkdir spv
+          cp build/shaders/*.spv spv/
+          rm -f spv/*.raw.spv
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shaders
+          path: spv/
+          retention-days: 1
+          if-no-files-found: error
+
   build-and-test:
     name: ${{ matrix.os }} / Py${{ matrix.python-version }}
+    needs: [changes, shaders]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
     env:
       SKBUILD_CMAKE_GENERATOR: Ninja
@@ -17,6 +93,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
         python-version: ["3.11", "3.13", "3.15"]
+        event: ["${{ github.event_name }}"]
+        # PRs test the oldest and newest Python on Linux and one on macOS and Windows; main runs them all
+        exclude:
+          - { event: pull_request, os: ubuntu-latest, python-version: "3.13" }
+          - { event: pull_request, os: macos-15, python-version: "3.11" }
+          - { event: pull_request, os: macos-15, python-version: "3.15" }
+          - { event: pull_request, os: windows-latest, python-version: "3.11" }
+          - { event: pull_request, os: windows-latest, python-version: "3.15" }
 
     steps:
       - name: Checkout Code
@@ -32,6 +116,11 @@ jobs:
       - name: Install toolchain (Slang, Vulkan)
         uses: ./.github/actions/setup-toolchain
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: shaders
+          path: ${{ runner.temp }}/spv
+
       - name: Install Tox
         run: |
           python -m pip install --upgrade pip
@@ -41,6 +130,7 @@ jobs:
         env:
           PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
           SKBUILD_CMAKE_GENERATOR: Ninja
+          TORCHVULKAN_PREBUILT_SHADERS: ${{ runner.temp }}/spv
           MVK_CONFIG_LOG_LEVEL: 3
           VK_LOADER_DEBUG: all
           MKL_ENABLE_INSTRUCTIONS: AVX2   # cap MKL's fp32 GEMM to AVX2; AVX-512 faults on some GHA runner CPUs
@@ -49,10 +139,12 @@ jobs:
           DNNL_MAX_CPU_ISA: AVX2          # legacy name for the same oneDNN ISA cap (older bundled oneDNN)
           LP_NATIVE_VECTOR_WIDTH: "256"   # cap lavapipe's LLVM JIT to AVX2; AVX-512 codegen faults (0xc000001d) on GHA runners
         run: |
-          tox -e py
+          tox -e py -- -n auto
 
   emulated:
     name: emulated dtypes (lavapipe)
+    needs: [changes, shaders]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -66,11 +158,17 @@ jobs:
       - name: Install toolchain (Slang, Vulkan)
         uses: ./.github/actions/setup-toolchain
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: shaders
+          path: ${{ runner.temp }}/spv
+
       # lavapipe runs every dtype natively, so the emulated float16 and 8- and 16-bit integer kernels only run when forced
       - name: Run tests with every dtype emulated
         env:
           PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
           SKBUILD_CMAKE_GENERATOR: Ninja
+          TORCHVULKAN_PREBUILT_SHADERS: ${{ runner.temp }}/spv
           TORCHVULKAN_EMULATE: "1"
           MKL_ENABLE_INSTRUCTIONS: AVX2
           ATEN_CPU_CAPABILITY: avx2
@@ -80,10 +178,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install tox
-          tox -e py
+          tox -e py -- -n auto
 
   validation:
     name: validation layers (lavapipe, debug)
+    needs: [changes, shaders]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -99,11 +199,17 @@ jobs:
         with:
           validation-layers: "true"
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: shaders
+          path: ${{ runner.temp }}/spv
+
       - name: Run tests under the validation layer
         env:
           PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
           SKBUILD_CMAKE_GENERATOR: Ninja
           SKBUILD_CMAKE_BUILD_TYPE: Debug
+          TORCHVULKAN_PREBUILT_SHADERS: ${{ runner.temp }}/spv
           TORCHVULKAN_VALIDATION: sync
           MKL_ENABLE_INSTRUCTIONS: AVX2
           ATEN_CPU_CAPABILITY: avx2
@@ -117,6 +223,8 @@ jobs:
 
   sanitizers:
     name: ASan + UBSan (lavapipe)
+    needs: [changes, shaders]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -130,12 +238,18 @@ jobs:
       - name: Install toolchain (Slang, Vulkan)
         uses: ./.github/actions/setup-toolchain
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: shaders
+          path: ${{ runner.temp }}/spv
+
       - name: Build with sanitizers
         env:
           PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
           SKBUILD_CMAKE_GENERATOR: Ninja
           SKBUILD_CMAKE_BUILD_TYPE: RelWithDebInfo
           SKBUILD_CMAKE_ARGS: "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer;-DCMAKE_MODULE_LINKER_FLAGS=-fsanitize=address,undefined"
+          TORCHVULKAN_PREBUILT_SHADERS: ${{ runner.temp }}/spv
         run: |
           python -m pip install --upgrade pip
           pip install $(python -c 'import tomllib; print(" ".join(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"]))') pytest expecttest numpy ninja
@@ -157,12 +271,22 @@ jobs:
 
   testing-success:
     name: testing success
-    needs: [build-and-test, emulated, validation, sanitizers]
+    needs: [changes, shaders, build-and-test, emulated, validation, sanitizers]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Verify all test jobs passed
-        if: needs.build-and-test.result != 'success' || needs.emulated.result != 'success' || needs.validation.result != 'success' || needs.sanitizers.result != 'success'
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          RESULTS: >-
+            shaders=${{ needs.shaders.result }}
+            build-and-test=${{ needs.build-and-test.result }}
+            emulated=${{ needs.emulated.result }}
+            validation=${{ needs.validation.result }}
+            sanitizers=${{ needs.sanitizers.result }}
         run: |
-          echo "build-and-test: ${{ needs.build-and-test.result }}, emulated: ${{ needs.emulated.result }}, validation: ${{ needs.validation.result }}, sanitizers: ${{ needs.sanitizers.result }}"
-          exit 1
+          echo "changes: $CHANGES (code=$CODE); $RESULTS"
+          [ "$CHANGES" = success ] || exit 1
+          [ "$CODE" = false ] && exit 0
+          for r in $RESULTS; do [ "${r#*=}" = success ] || exit 1; done

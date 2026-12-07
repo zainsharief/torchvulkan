@@ -30,7 +30,24 @@ file(GLOB_RECURSE SHADER_MODULES CONFIGURE_DEPENDS
 
 set(SPV_FILES "")
 
+# SPIR-V is the same on every platform, so CI compiles it once and points every build at the .spv files
+set(SPV_DIR ${SHADER_OUT_DIR})
+set(SPV_PREBUILT OFF)
+if (NOT "$ENV{TORCHVULKAN_PREBUILT_SHADERS}" STREQUAL "")
+    file(TO_CMAKE_PATH "$ENV{TORCHVULKAN_PREBUILT_SHADERS}" SPV_DIR)
+    set(SPV_PREBUILT ON)
+    message(STATUS "Using prebuilt shaders from ${SPV_DIR}")
+endif()
+
 function(torchvulkan_add_shader NAME SOURCE ENTRY)
+    if (SPV_PREBUILT)
+        if (NOT EXISTS "${SPV_DIR}/${NAME}.spv")
+            message(FATAL_ERROR "Prebuilt shader ${SPV_DIR}/${NAME}.spv is missing")
+        endif()
+        set(SPV_FILES ${SPV_FILES} "${SPV_DIR}/${NAME}.spv" PARENT_SCOPE)
+        return()
+    endif()
+
     cmake_parse_arguments(SHADER "" "" "COOP_DIMS;SPECIALIZE" ${ARGN})
     set(SPECIALIZE_ARGS "")
     foreach(ARG ${SHADER_SPECIALIZE})
@@ -73,7 +90,7 @@ include("${SHADER_OUT_DIR}/variants.cmake")
 add_custom_command(
     OUTPUT ${TORCHVULKAN_SHADER_REGISTRY_CPP} ${TORCHVULKAN_GENERATED_DIR}/shader_registry.h
     COMMAND ${Python3_EXECUTABLE} ${SHADER_PACKER}
-        --build ${SHADER_OUT_DIR}
+        --build ${SPV_DIR}
         --variants ${SHADER_OUT_DIR}/variants.json
         --out ${TORCHVULKAN_SHADER_REGISTRY_CPP}
         --header ${TORCHVULKAN_GENERATED_DIR}/shader_registry.h
