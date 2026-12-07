@@ -34,6 +34,8 @@ public:
     bool imported() const { return imported_; }
     uint64_t hostOffset() const { return hostOffset_; }
     DeviceContext* owner() const { return owner_; }
+    bool tuning() const { return tuning_; }
+    void setTuning(bool tuning) { tuning_ = tuning; }
 
     void invalidate();
     void flush();
@@ -54,6 +56,7 @@ private:
     uint64_t bufferAddress_ = 0;
     bool deviceLocal_ = true;
     bool imported_ = false;
+    bool tuning_ = false; // created while a tuner timed its candidates
     uint64_t hostOffset_ = 0;
 };
 

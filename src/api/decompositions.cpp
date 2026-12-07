@@ -501,6 +501,7 @@ at::Tensor isnan_vulkan(const at::Tensor& self)
 
 at::Tensor log_softmax_vulkan(const at::Tensor& self, int64_t dim, bool half_to_float)
 {
+    if (auto fused = torchvulkan::softmax_shader(self, dim, half_to_float, true)) return *fused;
     // contiguous, as the CPU's output is whatever the input's strides; half and bfloat16 accumulate in float32 and round
     // once, as CUDA's (so the result equals log_softmax(x, dtype=float32).to(half))
     bool low = is_low_prec(self.scalar_type());
@@ -525,9 +526,10 @@ at::Tensor log_softmax_backward_vulkan(
     const at::Tensor& grad_output,
     const at::Tensor& output,
     int64_t dim,
-    at::ScalarType /* input_dtype */)
+    at::ScalarType input_dtype)
 {
     if (grad_output.numel() == 0) return grad_output.clone();
+    if (auto fused = torchvulkan::softmax_backward_shader(grad_output, output, dim, input_dtype, true)) return *fused;
 
     // half and bfloat16 in float32, rounded once, as softmax_backward_vulkan and the CPU's opmath
     at::ScalarType out_type = grad_output.scalar_type();
@@ -541,6 +543,7 @@ at::Tensor log_softmax_backward_vulkan(
 
 at::Tensor softmax_vulkan(const at::Tensor& self, int64_t dim, bool half_to_float)
 {
+    if (auto fused = torchvulkan::softmax_shader(self, dim, half_to_float, false)) return *fused;
     bool low = is_low_prec(self.scalar_type());
     at::Tensor input = (low ? self.to(at::kFloat) : self).contiguous();
     if (input.numel() == 0) return (low && !half_to_float) ? input.to(self.scalar_type()) : input.clone();
@@ -552,9 +555,10 @@ at::Tensor softmax_backward_vulkan(
     const at::Tensor& grad_output,
     const at::Tensor& output,
     int64_t dim,
-    at::ScalarType /* input_dtype */)
+    at::ScalarType input_dtype)
 {
     if (grad_output.numel() == 0) return grad_output.clone();
+    if (auto fused = torchvulkan::softmax_backward_shader(grad_output, output, dim, input_dtype, false)) return *fused;
 
     at::ScalarType out_type = grad_output.scalar_type();
     bool upcast = is_low_prec(out_type);

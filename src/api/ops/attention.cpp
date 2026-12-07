@@ -593,6 +593,7 @@ double chunked_ns(const Attention& a)
     if (it != cache.end()) return it->second;
 
     // both runs take the same chunks (they follow free memory), so the first tunes every matmul the second times
+    TuningScratch scratch(device);
     at::Tensor out = attention_output(a);
     int64_t step = chunk_rows(a);
     chunked_forward(a, out, step);

@@ -138,6 +138,8 @@ const TuneConfig& Autotuner::select(
         }
     }
 
+    TuningScratch scratch(device);
+
     // cached before its time was recorded: estimate the time, so a dispatch too long for one submission is still split
     if (!cached.empty()) {
         try {

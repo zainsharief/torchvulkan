@@ -154,6 +154,30 @@ bool VulkanCache::releaseOldestBuffer(MemoryUsage usage)
     return releaseOldestLocked(poolFor(usage));
 }
 
+bool VulkanCache::releaseTuningBuffers()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    BufferPool& pool = deviceBufferPool;
+    bool freed = false;
+    for (auto entry = pool.lru.begin(); entry != pool.lru.end();)
+    {
+        VulkanBuffer* buffer = *entry;
+        if (!buffer->tuning()) {
+            ++entry;
+            continue;
+        }
+        auto it = pool.by_size.find(buffer->size());
+        auto& same = it->second;
+        same.erase(std::find(same.begin(), same.end(), entry));
+        if (same.empty()) pool.by_size.erase(it);
+        entry = pool.lru.erase(entry);
+        countCached(buffer, false);
+        delete buffer;
+        freed = true;
+    }
+    return freed;
+}
+
 bool VulkanCache::releaseOldestLocked(BufferPool& pool)
 {
     if (pool.lru.empty()) return false;

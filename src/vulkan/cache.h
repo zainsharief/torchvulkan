@@ -35,6 +35,7 @@ public:
     VulkanBuffer* allocateBuffer(size_t size, MemoryUsage usage);
     void deleteBuffer(VulkanBuffer* buffer);
     bool releaseOldestBuffer(MemoryUsage usage);
+    bool releaseTuningBuffers();
     void releaseBuffers();
     size_t cachedDeviceBytes() const { return cached_device_bytes.load(); }
 
