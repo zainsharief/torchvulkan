@@ -573,6 +573,10 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     size_t t_bytes = c10::elementSize(a.dtype);
     size_t a_bytes = c10::elementSize(a.accumulate);
 
+    // a search caches every split count's partial outputs, and splits only pay off where those are small
+    const uint64_t split_budget = device->memoryTotal() / 16;
+    auto split_bytes = [&](uint64_t splits) { return splits * a.B * a.Hq * a.L * (a.Dv + 1) * a_bytes; };
+
     TuneSpace space;
     space.params = {
         {"kernel", kernels},
@@ -590,6 +594,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
         AttentionTiling t = attention_tiling(config);
         if (t.wg > max_threads || (!t.coop && t.bc > t.wg) || t.br > t.wg) return false;
         if (t.splits > 1 && ((t.splits - 1) * split_keys(a, t) >= a.S || t.splits > limits.maxComputeWorkGroupCount[2])) return false;
+        if (t.splits > 1 && split_bytes(t.splits) > split_budget) return false;
         if (t.br > std::max<uint64_t>(2 * max_l, 8) || ceil_div(a.L, t.br) > limits.maxComputeWorkGroupCount[0]) return false;
         if (!t.coop) {
             // the SIMD kernel takes only the first option of the cooperative-matrix params
