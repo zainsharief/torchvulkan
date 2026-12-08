@@ -29,6 +29,11 @@ target_include_directories(torchvulkan_lib PRIVATE src/ ${CMAKE_BINARY_DIR} exte
 
 target_compile_definitions(torchvulkan_lib PRIVATE VK_NO_PROTOTYPES TORCH_EXTENSION_NAME=_C)
 
+if(WIN32)
+    # D3DKMTQueryStatistics: how much VRAM the OS really has left (src/vulkan/os_memory.cpp)
+    target_link_libraries(torchvulkan_lib PRIVATE gdi32)
+endif()
+
 target_compile_features(torchvulkan_lib PRIVATE cxx_std_20)
 
 install(TARGETS torchvulkan_lib DESTINATION torchvulkan)

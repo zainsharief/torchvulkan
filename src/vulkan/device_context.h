@@ -10,6 +10,7 @@
 
 #include "vk_mem_alloc.h"
 #include "cache.h"
+#include "os_memory.h"
 #include "generated/shader_kernels.h"
 
 class VulkanShaderManager;
@@ -80,6 +81,7 @@ struct DeviceContext {
     bool support_subgroup_shuffle_vote = false;
     bool support_pipeline_statistics = false;
     bool support_memory_budget = false;
+    OsMemory os_memory; // discrete GPUs only
     bool support_external_memory_host = false;
     uint64_t host_pointer_alignment = 0;
     uint64_t host_import_max_size = 0;
@@ -140,6 +142,8 @@ private:
     std::mutex live_mutex;
     VulkanBuffer* live_head = nullptr;
     std::atomic<int64_t> budget_read_at{0}; // steady-clock ns
+    std::atomic<uint64_t> resident_limit{UINT64_MAX};
+    void refreshBudget();
     size_t allocatedBlockBytes();
     bool budgetExhausted();
     void waitForFreedMemory(size_t budget, size_t block_bytes, bool exhausted);

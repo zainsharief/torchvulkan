@@ -19,7 +19,15 @@ size_t DeviceContext::memoryBudget()
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(allocator, budgets);
     double limit = support_memory_budget ? VRAM_USAGE_LIMIT : 1.0;
-    return static_cast<size_t>(budgets[vram_heap_index].budget * limit);
+    uint64_t budget = std::min<uint64_t>(budgets[vram_heap_index].budget, resident_limit.load());
+    return static_cast<size_t>(budget * limit);
+}
+
+// VMA reads the budget again, and the OS says how much VRAM is really left
+void DeviceContext::refreshBudget()
+{
+    vmaSetCurrentFrameIndex(allocator, 0);
+    if (std::optional<uint64_t> limit = os_memory.residentLimit()) resident_limit = *limit;
 }
 
 // a driver may report a budget no lower than our usage however far past it we are (NVIDIA on Windows does), so a budget we
@@ -41,13 +49,13 @@ size_t DeviceContext::allocatedBlockBytes()
 void DeviceContext::waitForFreedMemory(size_t budget, size_t block_bytes, bool exhausted)
 {
     if (exhausted) return;
-    vmaSetCurrentFrameIndex(allocator, 0);
+    refreshBudget();
     size_t freed = block_bytes - std::min(block_bytes, allocatedBlockBytes());
     size_t target = std::min(budget, memoryBudget() + freed);
     auto deadline = std::chrono::steady_clock::now() + FREED_MEMORY_TIMEOUT;
     while (memoryBudget() < target && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        vmaSetCurrentFrameIndex(allocator, 0);
+        refreshBudget();
     }
 }
 
@@ -57,7 +65,7 @@ bool DeviceContext::overBudget()
 {
     int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     int64_t last = budget_read_at.load();
-    if (now - last >= 1000000 && budget_read_at.compare_exchange_strong(last, now)) vmaSetCurrentFrameIndex(allocator, 0);
+    if (now - last >= 1000000 && budget_read_at.compare_exchange_strong(last, now)) refreshBudget();
     return memoryUsage() > memoryBudget();
 }
 
@@ -77,7 +85,7 @@ bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
 {
     // no cached buffer is in use once pending work has run
     shader_manager->flush();
-    vmaSetCurrentFrameIndex(allocator, 0);
+    refreshBudget();
     size_t budget = memoryBudget();
     size_t block_bytes = allocatedBlockBytes();
     bool exhausted = budgetExhausted();
@@ -97,7 +105,7 @@ void DeviceContext::releaseTuningBuffers()
 {
     // no cached buffer is in use once pending work has run
     shader_manager->flush();
-    vmaSetCurrentFrameIndex(allocator, 0);
+    refreshBudget();
     size_t budget = memoryBudget();
     size_t block_bytes = allocatedBlockBytes();
     bool exhausted = budgetExhausted();
@@ -138,7 +146,7 @@ size_t DeviceContext::memoryTotal()
 
 size_t DeviceContext::memoryFree()
 {
-    vmaSetCurrentFrameIndex(allocator, 0);
+    refreshBudget();
     size_t budget = memoryBudget();
     size_t used = memoryUsage();
     return budget > used ? budget - used : 0;
