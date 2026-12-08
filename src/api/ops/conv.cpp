@@ -1098,6 +1098,10 @@ at::Tensor convolution_vulkan(
     c10::SymIntArrayRef output_padding_,
     c10::SymInt groups_)
 {
+    for (const at::Tensor* t : {&weight, bias.has_value() ? &*bias : nullptr}) {
+        TORCH_CHECK(!t || !t->defined() || t->device() == input.device(), "Expected all tensors to be on the same device, but found at least two devices, ",
+            input.device(), " and ", t->device(), "!");
+    }
     int64_t groups = groups_.guard_int(__FILE__, __LINE__);
     std::vector<int64_t> kernel = spatial_kernel(weight);
     int64_t dims = static_cast<int64_t>(kernel.size());
