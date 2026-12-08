@@ -227,6 +227,7 @@ VulkanBuffer* VulkanAllocator::createBuffer(DeviceContext* device, size_t size, 
 VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size, MemoryUsage usage)
 {
     size = VulkanCache::roundBufferSize(size);
+    if (usage == MemoryUsage::DEVICE_ONLY && device->overBudget()) device->releaseCachedBuffers(0, usage);
     if (VulkanBuffer* buffer = device->cache.allocateBuffer(size, usage)) return buffer;
 
     size_t budget = device->memoryBudget();

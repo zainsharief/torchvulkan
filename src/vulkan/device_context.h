@@ -124,6 +124,8 @@ struct DeviceContext {
     
     bool releaseCachedBuffers(size_t size, MemoryUsage usage);
     void releaseTuningBuffers();
+    bool overBudget();
+    void trimToBudget();
     size_t reservedBytes() { return allocated_bytes.load() + cache.cachedDeviceBytes(); }
     void recordAllocation(size_t bytes, size_t requested);
     void recordFree(size_t bytes, size_t requested);
@@ -135,8 +137,10 @@ struct DeviceContext {
     void destroy();
 
 private:
-    std::atomic<size_t> held_budget{0};
     std::mutex live_mutex;
     VulkanBuffer* live_head = nullptr;
-    size_t driverBudget();
+    std::atomic<int64_t> budget_read_at{0}; // steady-clock ns
+    size_t allocatedBlockBytes();
+    bool budgetExhausted();
+    void waitForFreedMemory(size_t budget, size_t block_bytes, bool exhausted);
 };

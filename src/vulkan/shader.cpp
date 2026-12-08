@@ -110,6 +110,7 @@ void VulkanShaderManager::submit()
     dispatcher.dispatch(batch);
 
     for (VulkanBuffer* buffer : release) device->cache.deleteBuffer(buffer);
+    device->trimToBudget();
 }
 
 OpInfo* VulkanShaderManager::buildComputeOp(
