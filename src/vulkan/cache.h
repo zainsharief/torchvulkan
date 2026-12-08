@@ -16,6 +16,8 @@
 #define VK_CHECK(x)                                                                         \
     do {                                                                                    \
         VkResult vk_check_result_ = (x);                                                    \
+        TORCH_CHECK_WITH(OutOfMemoryError, vk_check_result_ != VK_ERROR_DEVICE_LOST,        \
+            "torchvulkan [ERROR]: Out of memory.");                                         \
         TORCH_CHECK(vk_check_result_ == VK_SUCCESS,                                         \
             "torchvulkan [ERROR]: ", #x, " failed with VkResult ", vk_check_result_, ".");  \
     } while (0)
