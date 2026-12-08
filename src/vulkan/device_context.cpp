@@ -156,8 +156,7 @@ void DeviceContext::recordBufferFree(VulkanBuffer* buffer)
 
 void DeviceContext::untrackBuffer(VulkanBuffer* buffer)
 {
-    // a spilled buffer leaves the stats when its tensor is freed, as it does reservedBytes(), not when destroyed after the flush
-    if (buffer->usage() == MemoryUsage::DEVICE_ONLY && !buffer->imported() && buffer->deviceLocal()) recordBufferFree(buffer);
+    if (buffer->usage() == MemoryUsage::DEVICE_ONLY && !buffer->imported()) recordBufferFree(buffer);
     std::lock_guard<std::mutex> lock(live_mutex);
     if (buffer->live_prev_ != nullptr) buffer->live_prev_->live_next_ = buffer->live_next_;
     else live_head = buffer->live_next_;

@@ -98,7 +98,6 @@ torchvulkan.__version__               # package version
 | Variable | Description |
 | --- | --- |
 | `TORCHVULKAN_STRICT=1` | Error instead of falling back to the CPU |
-| `TORCHVULKAN_STRICT_ALLOCATION=1` | Error instead of allocating past the VRAM budget |
 | `TORCHVULKAN_TUNE_BUDGET_S` | Autotuning time limit per operation in seconds (default `20`, `0` for none) |
 | `TORCHVULKAN_TUNE_LOG=1` | Log autotuner decisions |
 | `TORCHVULKAN_CACHE_DIR` | Pipeline and tuning cache directory (default `~/.cache/torchvulkan`, `%LOCALAPPDATA%\torchvulkan` on Windows) |
