@@ -48,7 +48,7 @@ size_t DeviceContext::allocatedBlockBytes()
 
 void DeviceContext::waitForFreedMemory(size_t budget, size_t block_bytes, bool exhausted)
 {
-    if (exhausted) return;
+    if (exhausted || properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return;
     refreshBudget();
     size_t freed = block_bytes - std::min(block_bytes, allocatedBlockBytes());
     size_t target = std::min(budget, memoryBudget() + freed);
@@ -59,13 +59,16 @@ void DeviceContext::waitForFreedMemory(size_t budget, size_t block_bytes, bool e
     }
 }
 
-// an OS takes back memory a process holds past its budget (Windows moves it to system memory, where shaders can run slowly
-// enough to trip the GPU watchdog), so the budget is read fresh, at most once a millisecond, rather than VMA's cached value
+// an OS takes back VRAM a process holds past its budget (Windows moves it to system memory, where shaders can run slowly
+// enough to trip the GPU watchdog), so a discrete GPU's budget is read fresh, at most once a millisecond, rather than VMA's
+// cached value
 bool DeviceContext::overBudget()
 {
     int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     int64_t last = budget_read_at.load();
-    if (now - last >= 1000000 && budget_read_at.compare_exchange_strong(last, now)) refreshBudget();
+    bool refresh = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && now - last >= 1000000 && 
+                   budget_read_at.compare_exchange_strong(last, now);
+    if (refresh) refreshBudget();
     return memoryUsage() > memoryBudget();
 }
 
