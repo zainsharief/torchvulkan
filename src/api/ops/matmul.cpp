@@ -1042,8 +1042,11 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
         return round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
     };
 
+    // Separate the lower and upper halves of each power-of-two width bin: they can prefer different tiles.
+    // The nonzero high tag also retunes choices cached with the old, coarse width bins.
+    uint64_t n_bucket = ((static_cast<uint64_t>(N) * 4 - 1) >> log2_ceil(N));
     uint64_t key = a_transposed | (b_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) |
-        (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46);
+        (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46) | (n_bucket << 47);
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, key, space, make_dispatch);
     if (config.empty() || config[9] == 0) return run_scalar();
     dispatch_tuned_shader(device, make_dispatch(config));
