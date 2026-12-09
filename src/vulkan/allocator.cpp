@@ -107,14 +107,7 @@ void VulkanAllocator::deleter(void* ptr)
     owner->recordFree(buffer->size(), buffer->requested());
     c10::reportMemoryUsageToProfiler(buffer, -static_cast<int64_t>(buffer->size()), owner->allocated_bytes.load(), owner->reservedBytes(),
                                      c10::Device(c10::DeviceType::PrivateUse1, owner->index));
-
-    // a buffer that spilled into system RAM is freed, not cached
-    if (buffer->deviceLocal()) buffer->owner()->cache.deleteBuffer(buffer);
-    else
-    {
-        owner->recordBufferFree(buffer);
-        owner->shader_manager->destroyAfterFlush(buffer);
-    }
+    owner->cache.deleteBuffer(buffer);
 }
 
 void VulkanAllocator::copy_data(void* dest, const void* src, std::size_t count) const
@@ -234,6 +227,7 @@ VulkanBuffer* VulkanAllocator::createBuffer(DeviceContext* device, size_t size, 
 VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size, MemoryUsage usage)
 {
     size = VulkanCache::roundBufferSize(size);
+    if (usage == MemoryUsage::DEVICE_ONLY && device->overBudget()) device->releaseCachedBuffers(0, usage);
     if (VulkanBuffer* buffer = device->cache.allocateBuffer(size, usage)) return buffer;
 
     size_t budget = device->memoryBudget();
@@ -264,15 +258,6 @@ VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size
         {
             countRetry();
             if (VulkanBuffer* buffer = createBuffer(device, size, usage)) return buffer;
-        }
-    }
-
-    if (!VulkanContext::Instance().strictAllocationEnabled()) 
-    {
-        if (VulkanBuffer* buffer = createBuffer(device, size, usage))
-        {
-            TORCH_WARN_ONCE("torchvulkan [WARNING]: Vulkan memory may be allocated using host memory, which may cause performance degradation. Set TORCHVULKAN_STRICT_ALLOCATION=1 to raise an out-of-memory error instead.");
-            return buffer;
         }
     }
 

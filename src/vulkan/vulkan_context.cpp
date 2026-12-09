@@ -328,7 +328,6 @@ void VulkanContext::initVulkan()
 
     isStrict_ = isEnvSet("TORCHVULKAN_STRICT");
     enableProfiling_ = isEnvSet("TORCHVULKAN_PROFILE");
-    strictAllocation_ = isEnvSet("TORCHVULKAN_STRICT_ALLOCATION");
 }
 
 void VulkanContext::createDeviceContexts()
@@ -387,13 +386,31 @@ void VulkanContext::createDeviceContexts()
         VkPhysicalDeviceVulkan13Properties props13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
         VkPhysicalDeviceVulkan12Properties props12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
         props12.pNext = &props13;
+        VkPhysicalDeviceIDProperties idProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        idProps.pNext = &props12;
+        VkPhysicalDeviceDrmPropertiesEXT drmProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
+        uint32_t extCount = 0;
+        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> exts(extCount);
+        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, exts.data());
+        for (const VkExtensionProperties& ext : exts) {
+            if (strcmp(ext.extensionName, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME) == 0) {
+                drmProps.pNext = idProps.pNext;
+                idProps.pNext = &drmProps;
+            }
+        }
         VkPhysicalDeviceSubgroupProperties subgroupProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-        subgroupProps.pNext = &props12;
+        subgroupProps.pNext = &idProps;
 
         VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         props2.pNext = &subgroupProps;
 
         vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
+        // an integrated GPU's memory is system memory already
+        if (props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            if (idProps.deviceLUIDValid) context->os_memory.openAdapter(idProps.deviceLUID);
+            if (drmProps.hasRender) context->os_memory.openRenderNode(drmProps.renderMajor, drmProps.renderMinor);
+        }
 
         VkPhysicalDeviceVulkan13Features features13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceFeatures2 features2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};

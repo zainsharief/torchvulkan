@@ -16,6 +16,9 @@
 #define VK_CHECK(x)                                                                         \
     do {                                                                                    \
         VkResult vk_check_result_ = (x);                                                    \
+        TORCH_CHECK(vk_check_result_ != VK_ERROR_DEVICE_LOST,                               \
+            "torchvulkan [ERROR]: The GPU was lost (VK_ERROR_DEVICE_LOST). It may have "    \
+            "run out of memory, or a shader ran past the GPU watchdog timeout.");           \
         TORCH_CHECK(vk_check_result_ == VK_SUCCESS,                                         \
             "torchvulkan [ERROR]: ", #x, " failed with VkResult ", vk_check_result_, ".");  \
     } while (0)

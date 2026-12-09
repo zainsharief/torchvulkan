@@ -61,7 +61,6 @@ VulkanShaderManager::VulkanShaderManager(DeviceContext* device)
 
 VulkanShaderManager::~VulkanShaderManager()
 {
-    for (VulkanBuffer* buffer : destroy_after_flush) delete buffer;
     clearCache();
 }
 
@@ -93,13 +92,6 @@ void VulkanShaderManager::flush()
     submit();
 }
 
-void VulkanShaderManager::destroyAfterFlush(VulkanBuffer* buffer)
-{
-    std::lock_guard<std::mutex> lock(record_mutex_);
-    if (pending_buffers.count(reinterpret_cast<uint64_t>(buffer)) == 0) delete buffer;
-    else destroy_after_flush.push_back(buffer);
-}
-
 void VulkanShaderManager::submit()
 {
     // assume active mutex
@@ -109,10 +101,8 @@ void VulkanShaderManager::submit()
 
     std::vector<std::unique_ptr<OpInfo>> batch = std::move(operations);
     std::vector<VulkanBuffer*> release = std::move(release_after_flush);
-    std::vector<VulkanBuffer*> destroy = std::move(destroy_after_flush);
     operations.clear();
     release_after_flush.clear();
-    destroy_after_flush.clear();
     pending_buffers.clear();
     pending_bytes = 0;
 
@@ -120,7 +110,7 @@ void VulkanShaderManager::submit()
     dispatcher.dispatch(batch);
 
     for (VulkanBuffer* buffer : release) device->cache.deleteBuffer(buffer);
-    for (VulkanBuffer* buffer : destroy) delete buffer;
+    device->trimToBudget();
 }
 
 OpInfo* VulkanShaderManager::buildComputeOp(
@@ -294,12 +284,12 @@ double VulkanShaderManager::getTimestamp(
     if (submit_result != VK_SUCCESS) {
         device->cache.deleteCommandBuffer(cmd);
         device->cache.deleteFence(fence);
-        TORCH_CHECK(submit_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). This may be fixed by increasing the GPU watchdog timeout.");
+        TORCH_CHECK(submit_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). It may have run out of memory, or a shader ran past the GPU watchdog timeout.");
         TORCH_CHECK(false, "torchvulkan [ERROR]: vkQueueSubmit failed with VkResult ", submit_result, ".");
     }
 
     VkResult wait_result = device->device_table.vkWaitForFences(device->device, 1, &fence, VK_TRUE, UINT64_MAX);
-    TORCH_CHECK(wait_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). This may be fixed by increasing the GPU watchdog timeout.");
+    TORCH_CHECK(wait_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). It may have run out of memory, or a shader ran past the GPU watchdog timeout.");
     TORCH_CHECK(wait_result == VK_SUCCESS, "torchvulkan [ERROR]: Wait for fence failed with VkResult ", wait_result, ".");
     device->cache.deleteCommandBuffer(cmd);
     device->cache.deleteFence(fence);

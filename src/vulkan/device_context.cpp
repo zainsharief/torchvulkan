@@ -2,49 +2,105 @@
 #include "shader.h"
 #include "autotuner.h"
 
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
 static constexpr double VRAM_USAGE_LIMIT = 0.95;
+static constexpr auto FREED_MEMORY_TIMEOUT = std::chrono::seconds(2);
 
 void DeviceContext::flush()
 {
     shader_manager->flush();
 }
 
-size_t DeviceContext::driverBudget()
+size_t DeviceContext::memoryBudget()
 {
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(allocator, budgets);
     double limit = support_memory_budget ? VRAM_USAGE_LIMIT : 1.0;
-    return static_cast<size_t>(budgets[vram_heap_index].budget * limit);
+    uint64_t budget = std::min<uint64_t>(budgets[vram_heap_index].budget, resident_limit.load());
+    return static_cast<size_t>(budget * limit);
 }
 
-size_t DeviceContext::memoryBudget()
+// VMA reads the budget again, and the OS says how much VRAM is really left
+void DeviceContext::refreshBudget()
 {
-    size_t budget = driverBudget();
-    size_t held = held_budget.load();
-    if (budget < held) return held;
-    if (held != 0) held_budget.compare_exchange_strong(held, 0); // the driver has caught up with our last free
-    return budget;
+    vmaSetCurrentFrameIndex(allocator, 0);
+    if (std::optional<uint64_t> limit = os_memory.residentLimit()) resident_limit = *limit;
+}
+
+// a driver may report a budget no lower than our usage however far past it we are (NVIDIA on Windows does), so a budget we
+// have reached says only that we are over it by an unknown amount
+bool DeviceContext::budgetExhausted()
+{
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(allocator, budgets);
+    return support_memory_budget && budgets[vram_heap_index].budget <= budgets[vram_heap_index].usage;
+}
+
+size_t DeviceContext::allocatedBlockBytes()
+{
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(allocator, budgets);
+    return budgets[vram_heap_index].statistics.blockBytes;
+}
+
+void DeviceContext::waitForFreedMemory(size_t budget, size_t block_bytes, bool exhausted)
+{
+    if (exhausted || properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return;
+    refreshBudget();
+    size_t freed = block_bytes - std::min(block_bytes, allocatedBlockBytes());
+    size_t target = std::min(budget, memoryBudget() + freed);
+    auto deadline = std::chrono::steady_clock::now() + FREED_MEMORY_TIMEOUT;
+    while (memoryBudget() < target && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        refreshBudget();
+    }
+}
+
+// an OS takes back VRAM a process holds past its budget (Windows moves it to system memory, where shaders can run slowly
+// enough to trip the GPU watchdog), so a discrete GPU's budget is read fresh, at most once a millisecond, rather than VMA's
+// cached value
+bool DeviceContext::overBudget()
+{
+    int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t last = budget_read_at.load();
+    bool refresh = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && now - last >= 1000000 && 
+                   budget_read_at.compare_exchange_strong(last, now);
+    if (refresh) refreshBudget();
+    return memoryUsage() > memoryBudget();
+}
+
+// called once submitted work has finished, so no cached buffer is in use
+void DeviceContext::trimToBudget()
+{
+    if (!overBudget()) return;
+    size_t budget = memoryBudget();
+    size_t block_bytes = allocatedBlockBytes();
+    bool exhausted = budgetExhausted();
+    bool freed = false;
+    while ((exhausted || memoryUsage() > budget) && cache.releaseOldestBuffer(MemoryUsage::DEVICE_ONLY)) freed = true;
+    if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
 }
 
 bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
 {
     // no cached buffer is in use once pending work has run
     shader_manager->flush();
-    vmaSetCurrentFrameIndex(allocator, 0);
+    refreshBudget();
     size_t budget = memoryBudget();
-    size_t driver = driverBudget();
+    size_t block_bytes = allocatedBlockBytes();
+    bool exhausted = budgetExhausted();
 
     bool freed = false;
-    while (size > budget || memoryUsage() > budget - size) {
+    while (exhausted || size > budget || memoryUsage() > budget - size) {
         if (!cache.releaseOldestBuffer(usage)) break; // pool empty
         freed = true;
     }
+    if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
 
-    if (freed) {
-        held_budget.store(std::max(held_budget.load(), driver));
-        vmaSetCurrentFrameIndex(allocator, 0);
-    }
-
+    budget = memoryBudget();
     return size <= budget && memoryUsage() <= budget - size;
 }
 
@@ -52,12 +108,11 @@ void DeviceContext::releaseTuningBuffers()
 {
     // no cached buffer is in use once pending work has run
     shader_manager->flush();
-    vmaSetCurrentFrameIndex(allocator, 0);
-    size_t driver = driverBudget();
-    if (cache.releaseTuningBuffers()) {
-        held_budget.store(std::max(held_budget.load(), driver));
-        vmaSetCurrentFrameIndex(allocator, 0);
-    }
+    refreshBudget();
+    size_t budget = memoryBudget();
+    size_t block_bytes = allocatedBlockBytes();
+    bool exhausted = budgetExhausted();
+    if (cache.releaseTuningBuffers()) waitForFreedMemory(budget, block_bytes, exhausted);
 }
 
 namespace {
@@ -94,7 +149,7 @@ size_t DeviceContext::memoryTotal()
 
 size_t DeviceContext::memoryFree()
 {
-    vmaSetCurrentFrameIndex(allocator, 0);
+    refreshBudget();
     size_t budget = memoryBudget();
     size_t used = memoryUsage();
     return budget > used ? budget - used : 0;
@@ -156,8 +211,7 @@ void DeviceContext::recordBufferFree(VulkanBuffer* buffer)
 
 void DeviceContext::untrackBuffer(VulkanBuffer* buffer)
 {
-    // a spilled buffer leaves the stats when its tensor is freed, as it does reservedBytes(), not when destroyed after the flush
-    if (buffer->usage() == MemoryUsage::DEVICE_ONLY && !buffer->imported() && buffer->deviceLocal()) recordBufferFree(buffer);
+    if (buffer->usage() == MemoryUsage::DEVICE_ONLY && !buffer->imported()) recordBufferFree(buffer);
     std::lock_guard<std::mutex> lock(live_mutex);
     if (buffer->live_prev_ != nullptr) buffer->live_prev_->live_next_ = buffer->live_next_;
     else live_head = buffer->live_next_;

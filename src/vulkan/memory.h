@@ -32,7 +32,6 @@ public:
     MemoryUsage usage() const { return usage_; }
     VkBuffer buffer() const { return buffer_; }
     uint64_t bufferAddress() const { return bufferAddress_; }
-    bool deviceLocal() const { return deviceLocal_; }
     bool imported() const { return imported_; }
     uint64_t hostOffset() const { return hostOffset_; }
     DeviceContext* owner() const { return owner_; }
@@ -57,7 +56,6 @@ private:
     MemoryUsage usage_ = MemoryUsage::DEVICE_ONLY;
     void* mappedData_ = nullptr;
     uint64_t bufferAddress_ = 0;
-    bool deviceLocal_ = true;
     bool imported_ = false;
     bool tuning_ = false; // created while a tuner timed its candidates
     uint64_t hostOffset_ = 0;
