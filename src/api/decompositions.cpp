@@ -785,6 +785,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_vulkan(
     const c10::optional<at::Tensor>& bias,
     double eps)
 {
+    for (const c10::optional<at::Tensor>* t : {&weight, &bias}) {
+        TORCH_CHECK(!t->has_value() || !(*t)->defined() || (*t)->device() == input.device(), "Expected all tensors to be on the same device, but found at least two devices, ",
+            input.device(), " and ", (**t).device(), "!");
+    }
     int64_t ndim = input.dim();
     int64_t nnorm = static_cast<int64_t>(normalized_shape.size());
     // torch's _check_layer_norm_inputs

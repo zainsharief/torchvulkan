@@ -702,6 +702,8 @@ at::Tensor mm_vulkan(
     const at::Tensor& self,
     const at::Tensor& other)
 {
+    TORCH_CHECK(self.device() == other.device(), "Expected all tensors to be on the same device, but found at least two devices, ", self.device(),
+        " and ", other.device(), "!");
     check_matrix_product("mm", self, other);
     return dispatch_matmul_shader(
         self, other, {}, 1, 0, MatmulActivation::NONE,

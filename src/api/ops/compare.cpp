@@ -152,6 +152,10 @@ at::Tensor where_vulkan(
     c10::ScalarType promoted = at::result_type(self, other);
     c10::Device device = condition.device().type() == c10::DeviceType::PrivateUse1 ? condition.device()
         : self.device().type() == c10::DeviceType::PrivateUse1 ? self.device() : other.device();
+    for (const at::Tensor* t : {&condition, &self, &other}) {
+        TORCH_CHECK(t->device().type() != c10::DeviceType::PrivateUse1 || t->device() == device,
+            "Expected all tensors to be on the same device, but found at least two devices, ", device, " and ", t->device(), "!");
+    }
 
     // complex values are moved as integer pairs of their width
     if (at::isComplexType(promoted)) 
