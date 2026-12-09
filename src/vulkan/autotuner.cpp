@@ -123,7 +123,11 @@ const TuneConfig& Autotuner::select(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = results_.find(key);
-        if (it != results_.end()) return it->second;
+        if (it != results_.end()) {
+            // Shapes sharing a tuning bucket can have different validity constraints.
+            if (it->second.empty() || in_space(space, it->second)) return it->second;
+            results_.erase(it);
+        }
     }
 
     const uint64_t hash = torchvulkan::SHADER_BINARIES[binary].hash;
