@@ -113,3 +113,37 @@ void reduce_subgroup_main<T : __BuiltinFloatingPointType>(
 {
     dispatchSubgroupReduce<T>(flat_group(group_id), group_thread_id.x, pcs);
 }
+
+// BF16 extrema select input values; use F32 wave arithmetic for comparisons.
+// Load/store through ITorchVulkan to support both native and emulated BF16,
+// without requiring 16-bit subgroup arithmetic or a full F32 tensor copy.
+[shader("compute")]
+[numthreads(WG_x, 1, 1)]
+void extrema_subgroup_main<T : ITorchVulkan>(
+    uint3 group_id : SV_GroupID,
+    uint3 group_thread_id : SV_GroupThreadID,
+    uniform SubgroupReducePushConstants pcs)
+{
+    uint group = flat_group(group_id);
+    uint lane = group_thread_id.x;
+    if (uint64_t(group) >= pcs.numel_out * pcs.split) return;
+
+    uint out_idx = group / pcs.split;
+    uint r_begin = (group % pcs.split) * pcs.chunk;
+    uint r_end = min(pcs.reduce_size, r_begin + pcs.chunk);
+
+    Metadata md = *(Metadata*)pcs.metadata;
+    uint* strides_in = (uint*)md.strides_in;
+    uint idx_in = 0;
+    var walker = IndexWalker(md.sizes, NDIM, out_idx);
+    for (uint i = 0; i < NDIM; i++) idx_in += walker.next(i) * strides_in[i];
+
+    float acc = OP_TYPE == 1 ? float.ext_lowest() : float.ext_highest();
+    for (uint r = r_begin + lane; r < r_end; r += WG_x)
+    {
+        float value = castValue<T, float>(T.load(pcs.tensor_in, idx_in + r * pcs.reduce_stride));
+        acc = OP_TYPE == 1 ? float.ext_max(acc, value) : float.ext_min(acc, value);
+    }
+    acc = OP_TYPE == 1 ? AmaxWaveOp<float>.wave_reduce(acc) : AminWaveOp<float>.wave_reduce(acc);
+    if (lane == 0) T.store(pcs.tensor_out, group, castValue<float, T>(acc));
+}
