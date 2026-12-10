@@ -32,7 +32,7 @@ jobs:
           code=true
           if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
             files=$(git diff --name-only --no-renames "$BASE" HEAD)
-            if [ -n "$files" ] && ! grep -qvE '\.md$|^media/|^docs/|^benchmark/|^examples/' <<< "$files"; then code=false; fi
+            if [ -n "$files" ] && ! grep -qvE '\.md$|^docs/|^benchmark/|^examples/' <<< "$files"; then code=false; fi
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
