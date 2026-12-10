@@ -45,6 +45,8 @@ def main():
     template = (ROOT / "docs" / "template.html").read_text()
     (out / "index.html").write_text(template.replace("<!-- README -->", html))
     shutil.copy(ROOT / "docs" / "sitemap.xml", out / "sitemap.xml")
+    for verification in (ROOT / "docs").glob("google*.html"):
+        shutil.copy(verification, out / verification.name)
 
 
 if __name__ == "__main__":
