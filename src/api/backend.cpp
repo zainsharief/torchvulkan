@@ -68,6 +68,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         std::vector<py::object> dtypes;
         dtypes.push_back(py::reinterpret_borrow<py::object>(reinterpret_cast<PyObject*>(torch::getTHPDtype(at::kHalf))));
         dtypes.push_back(py::reinterpret_borrow<py::object>(reinterpret_cast<PyObject*>(torch::getTHPDtype(at::kBFloat16))));
+        // torch.autocast drops any dtype missing from this list (with only a warning), so models that run
+        // part of an fp16 region at full precision via autocast(dtype=float32) silently stayed in fp16
+        dtypes.push_back(py::reinterpret_borrow<py::object>(reinterpret_cast<PyObject*>(torch::getTHPDtype(at::kFloat))));
         return dtypes;
     });
 
