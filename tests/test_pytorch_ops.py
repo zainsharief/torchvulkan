@@ -540,6 +540,37 @@ class TestVulkanOps(TestCase):
 instantiate_device_type_tests(TestVulkanOps, globals(), only_for='privateuse1')
 
 
+# The CPU has no float16/bfloat16 antialiased resampling, so OpInfo only lists float32/float64 for it and the
+# tests above never run these dtypes. CUDA does support them (SAM3's mask prompts take this path in float16),
+# so they are checked here against the CPU in float32.
+
+ANTIALIAS_SIZES = [((2, 3, 64, 48), (23, 17)), ((2, 3, 16, 12), (40, 30)), ((1, 1, 288, 288), (256, 256))]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["bilinear", "bicubic"])
+@pytest.mark.parametrize("in_shape,out_size", ANTIALIAS_SIZES)
+def test_antialias_low_precision_matches_float32(dtype, mode, in_shape, out_size):
+    x = torch.randn(in_shape).to(dtype)
+    out = torch.nn.functional.interpolate(x.to("vulkan"), size=out_size, mode=mode, align_corners=False, antialias=True)
+    assert out.dtype == dtype
+    ref = torch.nn.functional.interpolate(x.float(), size=out_size, mode=mode, align_corners=False, antialias=True)
+    torch.testing.assert_close(out.cpu(), ref.to(dtype), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("mode", ["bilinear", "bicubic"])
+def test_antialias_low_precision_backward(dtype, mode):
+    x = torch.randn(2, 3, 32, 24).to(dtype)
+    grad = torch.randn(2, 3, 13, 11).to(dtype)
+    xv = x.to("vulkan").requires_grad_()
+    torch.nn.functional.interpolate(xv, size=(13, 11), mode=mode, antialias=True).backward(grad.to("vulkan"))
+    xr = x.float().requires_grad_()
+    torch.nn.functional.interpolate(xr, size=(13, 11), mode=mode, antialias=True).backward(grad.float())
+    assert xv.grad.dtype == dtype
+    torch.testing.assert_close(xv.grad.cpu(), xr.grad.to(dtype), atol=1e-2, rtol=1e-2)
+
+
 def run_script(source, env=None):
     """runs `source` in a fresh interpreter, outside this process's Vulkan state"""
     return subprocess.run([sys.executable, "-c", textwrap.dedent(source)], capture_output=True, text=True,

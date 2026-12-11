@@ -245,7 +245,6 @@ void check_resample_dtype(const at::Tensor& self, ResampleMode mode, int64_t dim
     bool nearest = mode == ResampleMode::NEAREST || mode == ResampleMode::NEAREST_EXACT;
     bool allowed = floating;
     if (dtype == at::kByte) allowed = nearest || dims == 2;
-    if (is_aa(mode) && is_low_prec(dtype)) allowed = false;
     TORCH_CHECK_NOT_IMPLEMENTED(allowed, "\"upsample\" not implemented for '", dtype, "'");
 }
 
