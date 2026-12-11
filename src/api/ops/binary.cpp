@@ -58,6 +58,18 @@ bool is_cpu_scalar(const at::Tensor& t)
     return t.unsafeGetTensorImpl()->is_wrapped_number() || (t.dim() == 0 && t.device().is_cpu());
 }
 
+// every operand of the iterator moves by 0 or 1 element along dimension 0, which is a whole number of vectors
+bool inner_vectorizable(const at::TensorIterator& iter, uint32_t vec)
+{
+    if (iter.ndim() < 1 || iter.shape()[0] % vec != 0) return false;
+    for (int i = 0; i < iter.ntensors(); i++)
+    {
+        int64_t stride = iter.strides(i)[0];
+        if (stride != 0 && stride != iter.element_size(i)) return false;
+    }
+    return iter.strides(0)[0] != 0;
+}
+
 std::optional<at::Tensor> dispatch_binary_shader(
     const at::Tensor& self,
     const at::Tensor& other,
@@ -92,6 +104,8 @@ std::optional<at::Tensor> dispatch_binary_shader(
     uint32_t vecSize = get_dtype_vec_size(promoted_type);
     uint32_t workgroupSizeX = get_dtype_workgroup_size(promoted_type, vecSize, device);
     uint32_t contiguous = iter.is_contiguous() ? 1 : 0;
+    // broadcast or strided, but every operand's innermost dimension has stride 1 or 0 and divides into vectors
+    uint32_t inner_vec = (!contiguous && vecSize > 1 && inner_vectorizable(iter, vecSize)) ? 1 : 0;
     uint32_t has_alpha = (alpha.toDouble() != 1.0) ? 1u : 0u;
 
     SpecializationBuilder spd{};
@@ -100,7 +114,9 @@ std::optional<at::Tensor> dispatch_binary_shader(
        .push(use_scalar ? 1u : 0u)
        .push(out_dims)
        .push(workgroupSizeX)
-       .push(has_alpha);
+       .push(has_alpha)
+       .at(24)
+       .push(inner_vec);
 
     MetadataBuilder metadataBuilder = get_iter_metadata(iter, {1, use_scalar ? -1 : 2, 0});
     Metadata metadata = metadataBuilder.build();
@@ -117,7 +133,7 @@ std::optional<at::Tensor> dispatch_binary_shader(
     std::vector<at::Tensor> reads = {a};
     if (!use_scalar) reads.push_back(b);
 
-    uint64_t threads = contiguous ? (numel + (vecSize - 1)) / vecSize : numel;
+    uint64_t threads = (contiguous || inner_vec) ? (numel + (vecSize - 1)) / vecSize : numel;  // inner_vec: numel is a multiple of vecSize
     device->shader_manager->dispatchShader(
         ShaderKey{torchvulkan::Kernel::BINARY, promoted_type},
         device->default_subgroup_size,
