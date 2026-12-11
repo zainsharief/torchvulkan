@@ -303,7 +303,9 @@ TuneDispatch matmul_simd_dispatch(
              .push(isAligned)
              .push(has_bias)
              .push(static_cast<uint32_t>(activation))
-             .push(tile_m);
+             .push(tile_m)
+             .at(7)
+             .push(uint32_t(strides_b[1] == 1 && strides_b[2] != 1)); // B_KMAJOR: B's K dimension is the contiguous one
     }
 
     d.pcs.push(get_batch_address(ops.self_b, b0))
