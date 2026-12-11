@@ -104,8 +104,8 @@ std::optional<at::Tensor> dispatch_binary_shader(
     uint32_t vecSize = get_dtype_vec_size(promoted_type);
     uint32_t workgroupSizeX = get_dtype_workgroup_size(promoted_type, vecSize, device);
     uint32_t contiguous = iter.is_contiguous() ? 1 : 0;
-    // 2: broadcast or strided, but every operand's innermost dimension has stride 1 or 0 and divides into vectors
-    if (!contiguous && vecSize > 1 && inner_vectorizable(iter, vecSize)) contiguous = 2;
+    // broadcast or strided, but every operand's innermost dimension has stride 1 or 0 and divides into vectors
+    uint32_t inner_vec = (!contiguous && vecSize > 1 && inner_vectorizable(iter, vecSize)) ? 1 : 0;
     uint32_t has_alpha = (alpha.toDouble() != 1.0) ? 1u : 0u;
 
     SpecializationBuilder spd{};
@@ -114,7 +114,9 @@ std::optional<at::Tensor> dispatch_binary_shader(
        .push(use_scalar ? 1u : 0u)
        .push(out_dims)
        .push(workgroupSizeX)
-       .push(has_alpha);
+       .push(has_alpha)
+       .at(24)
+       .push(inner_vec);
 
     MetadataBuilder metadataBuilder = get_iter_metadata(iter, {1, use_scalar ? -1 : 2, 0});
     Metadata metadata = metadataBuilder.build();
@@ -123,7 +125,7 @@ std::optional<at::Tensor> dispatch_binary_shader(
     pcs.push(get_tensor_address(a))
        .push(use_scalar ? uint64_t(0) : get_tensor_address(b))
        .push(get_output_address(out))
-       .push_metadata(contiguous == 1 ? nullptr : &metadata)
+       .push_metadata(contiguous ? nullptr : &metadata)
        .push(numel)
        .push_scalar(alpha, promoted_type)
        .push_operand_scalar(use_scalar ? scalar : at::Scalar(0), promoted_type);
@@ -131,7 +133,7 @@ std::optional<at::Tensor> dispatch_binary_shader(
     std::vector<at::Tensor> reads = {a};
     if (!use_scalar) reads.push_back(b);
 
-    uint64_t threads = contiguous ? (numel + (vecSize - 1)) / vecSize : numel;  // mode 2: numel is a multiple of vecSize
+    uint64_t threads = (contiguous || inner_vec) ? (numel + (vecSize - 1)) / vecSize : numel;  // inner_vec: numel is a multiple of vecSize
     device->shader_manager->dispatchShader(
         ShaderKey{torchvulkan::Kernel::BINARY, promoted_type},
         device->default_subgroup_size,

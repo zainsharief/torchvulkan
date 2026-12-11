@@ -9,6 +9,7 @@ import core.indexing;
 [[vk::constant_id(3)]] public const uint NDIM = 0;
 [[vk::constant_id(4)]] public const uint WG_x = 0;
 [[vk::constant_id(5)]] public const uint HAS_ALPHA = 0;
+[[vk::constant_id(24)]] public const uint INNER_VEC = 0;
 
 public struct Metadata
 {
@@ -163,7 +164,7 @@ public void baseBinaryKernel<T : ITorchVulkan, Op : IBinaryOp<T>, let VEC_SIZE :
 {
     uint idx = flat_thread(gi, WG_x);
 
-    if (IS_CONTIG == 1)
+    if (IS_CONTIG != 0)
     {
         if (idx * VEC_SIZE >= numel) return;
 
@@ -191,7 +192,7 @@ public void baseBinaryKernel<T : ITorchVulkan, Op : IBinaryOp<T>, let VEC_SIZE :
 
     // strided, with every operand's innermost dimension contiguous or broadcast (stride 1 or 0) and a
     // multiple of VEC_SIZE long: a thread walks the index once for VEC_SIZE elements of one inner row
-    if (IS_CONTIG == 2)
+    if (INNER_VEC != 0)
     {
         if (idx * VEC_SIZE >= numel) return;
 
