@@ -193,6 +193,9 @@ KERNELS = [
         Entry('copy_main', BYTE_WIDTHS),
         Entry('copy_emulated_main', [U8_EMULATED, U16_EMULATED]),
     ]),
+    Kernel('transpose_copy', 'ops/transpose_copy.slang', [
+        Entry('transpose_copy_main', [w for w in BYTE_WIDTHS if w.bytes in (2, 4, 8)]),
+    ]),
     Kernel('index_gather', 'ops/index_gather.slang', [
         Entry('index_gather_main', BYTE_WIDTHS),
         Entry('index_gather_emulated_main', [U8_EMULATED, U16_EMULATED]),

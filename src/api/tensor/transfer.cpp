@@ -13,6 +13,59 @@
 
 namespace {
 
+// A copy whose coalesced iterator is a (batched) 2D transpose: the output is contiguous along
+// dimension 0 and the input along dimension 1, as in weight.t().contiguous(). Runs the tiled
+// transpose_copy kernel and returns true, or returns false to leave it to the generic copy.
+bool dispatch_transpose_copy(const at::TensorIterator& iter, const at::Tensor& src, const at::Tensor& dst)
+{
+    const int ndim = iter.ndim();
+    const int64_t esize = iter.element_size(0);
+    if ((ndim != 2 && ndim != 3) || iter.element_size(1) != esize || (esize != 2 && esize != 4 && esize != 8)) return false;
+    auto out_strides = iter.strides(0);
+    auto in_strides = iter.strides(1);
+    if (out_strides[0] != esize || in_strides[1] != esize || in_strides[0] == esize) return false;
+    // a broadcast input (stride 0, e.g. x.unsqueeze(-1).expand(..., 2).contiguous()) isn't a transpose: with a short
+    // broadcast dimension most of each 64-row tile would sit idle, so the generic copy is faster
+    if (in_strides[0] == 0) return false;
+    for (int i = 0; i < ndim; i++)
+        if (out_strides[i] % esize != 0 || in_strides[i] % esize != 0 || in_strides[i] < 0 || out_strides[i] < 0) return false;
+
+    DeviceContext* device = get_device_context(dst);
+    const auto& limits = device->properties.limits;
+    const uint64_t n0 = iter.shape()[0], n1 = iter.shape()[1];
+    const uint64_t batch = ndim == 3 ? iter.shape()[2] : 1;
+    constexpr uint64_t TILE = 64;
+    if ((n0 + TILE - 1) / TILE > limits.maxComputeWorkGroupCount[0] || (n1 + TILE - 1) / TILE > limits.maxComputeWorkGroupCount[1] ||
+        batch > limits.maxComputeWorkGroupCount[2] || limits.maxComputeWorkGroupInvocations < 256) return false;
+    // the shader's tile is TILE x (TILE + 1) elements: 33 KB for 8-byte elements, over Apple's 32 KB
+    if (TILE * (TILE + 1) * static_cast<uint64_t>(esize) > limits.maxComputeSharedMemorySize) return false;
+
+    ShaderKey shader_key{torchvulkan::Kernel::TRANSPOSE_COPY, get_dtype_width_variant(dst.scalar_type())};
+    if (!can_dispatch(device, torchvulkan::Kernel::TRANSPOSE_COPY, get_dtype_width_variant(dst.scalar_type()))) return false;
+
+    SpecializationBuilder spd{};
+    PushConstantBuilder pcs{};
+    pcs.push(get_tensor_address(src))
+        .push(get_output_address(dst))
+        .push(static_cast<uint32_t>(n0))
+        .push(static_cast<uint32_t>(n1))
+        .push(static_cast<uint32_t>(in_strides[0] / esize))
+        .push(static_cast<uint32_t>(out_strides[1] / esize))
+        .push(static_cast<uint32_t>(ndim == 3 ? in_strides[2] / esize : 0))
+        .push(static_cast<uint32_t>(ndim == 3 ? out_strides[2] / esize : 0));
+
+    device->shader_manager->dispatchShader(
+        shader_key,
+        device->default_subgroup_size,
+        spd.build(),
+        pcs.build(),
+        /* read = */ {src},
+        /* write = */ {dst},
+        static_cast<uint32_t>((n0 + TILE - 1) / TILE), static_cast<uint32_t>((n1 + TILE - 1) / TILE), static_cast<uint32_t>(batch)
+    );
+    return true;
+}
+
 void dispatch_copy_shader(const at::Tensor& src, const at::Tensor& dst)
 {
     at::TensorIterator iter = at::TensorIteratorConfig()
@@ -26,6 +79,8 @@ void dispatch_copy_shader(const at::Tensor& src, const at::Tensor& dst)
     int32_t out_dims = static_cast<int32_t>(iter.ndim());
     TORCH_CHECK(out_dims <= MAX_DIMS, "torchvulkan [ERROR]: A strided copy has ", out_dims, " dimensions after coalescing; the copy shader supports ", MAX_DIMS, ".");
     TORCH_CHECK(fits_32bit_indexing(iter), "torchvulkan [ERROR]: A strided copy of ", numel, " elements is too large for the copy shader's 32-bit indexing.");
+
+    if (dispatch_transpose_copy(iter, src, dst)) return;
 
     DeviceContext* device = get_device_context(dst);
     ShaderKey shader_key{torchvulkan::Kernel::COPY, get_dtype_width_variant(dst.scalar_type())};
