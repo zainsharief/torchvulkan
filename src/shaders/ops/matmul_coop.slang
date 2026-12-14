@@ -7,6 +7,10 @@ import helpers.gemm_coop;
 // scripts/splice_coop_dims.py swaps this placeholder for BLOCK_K, as COOP_DIM for BLOCK_SIZE
 static const uint COOP_DIM_K = 1013;
 
+// Used only by int_mm_coop_main. Adjacent workgroups can reuse B tiles in L2
+// by advancing along a small group of M tiles before moving to the next N.
+[[vk::constant_id(23)]] const uint INT_GROUP_M = 1;
+
 typealias FragmentAK<T : ICoopElement> =
     linalg::CoopMat<T, MemoryScope.Subgroup, COOP_DIM, COOP_DIM_K, linalg::CoopMatMatrixUse.MatrixA>;
 typealias FragmentBK<T : ICoopElement> =
@@ -284,6 +288,8 @@ void accumulateStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeti
     vector<T, VEC> regA[LOADS_A];
     vector<T, VEC> regB[LOADS_B];
 
+    const bool single_buffer = sizeof(T) == 1 && INT_STAGE_BUFFERS == 1;
+    uint stage_xor = single_buffer ? 0 : 1;
     uint stage = 0;
     if (pcs.k_dim > 0)
     {
@@ -300,9 +306,12 @@ void accumulateStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeti
         {
             loadTileFast<T, TAcc, VEC>(ti, tile, pcs, k + BK, regA, regB);
             multiplyStage<T, TAcc>(tile, stage, acc);
-            storeTile<T, VEC>(ti, stage ^ 1, regA, regB);
+            // All subgroups must finish reading before reusing the same LDS
+            // tile. The next global tile is already prefetched in registers.
+            if (single_buffer) GroupMemoryBarrierWithGroupSync();
+            storeTile<T, VEC>(ti, stage ^ stage_xor, regA, regB);
             GroupMemoryBarrierWithGroupSync();
-            stage ^= 1;
+            stage ^= stage_xor;
         }
     }
 
@@ -311,9 +320,10 @@ void accumulateStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeti
         bool has_next = k + BK < pcs.k_dim;
         if (has_next) loadTile<T, TAcc, VEC>(ti, tile, pcs, k + BK, regA, regB);
         multiplyStage<T, TAcc>(tile, stage, acc);
-        if (has_next) storeTile<T, VEC>(ti, stage ^ 1, regA, regB);
+        if (single_buffer && has_next) GroupMemoryBarrierWithGroupSync();
+        if (has_next) storeTile<T, VEC>(ti, stage ^ stage_xor, regA, regB);
         GroupMemoryBarrierWithGroupSync();
-        stage ^= 1;
+        stage ^= stage_xor;
     }
 }
 
@@ -555,6 +565,21 @@ void int_mm_coop_main<T : ITorchVulkan & ICoopElement, let VEC : int>(
     uint ti : SV_GroupIndex,
     uniform CoopPushConstants<int32_t> pcs)
 {
-    if (USE_SHARED_MEMORY == 1) coopMatmulStaged<T, int32_t, int32_t, VEC>(wg, ti, pcs);
-    else coopMatmulDirect<T, int32_t, int32_t>(wg, ti, pcs);
+    uint3 tile_group = wg;
+    if (INT_GROUP_M > 1)
+    {
+        uint tile_m = WARPS_M * WARP_FRAGS_M * BLOCK_SIZE;
+        uint tile_n = WARPS_N * WARP_FRAGS_N * BLOCK_SIZE;
+        uint rows = pcs.m_dim / tile_m + (pcs.m_dim % tile_m != 0 ? 1 : 0);
+        uint cols = pcs.n_dim / tile_n + (pcs.n_dim % tile_n != 0 ? 1 : 0);
+        uint linear = wg.y * cols + wg.x;
+        uint per_group = INT_GROUP_M * cols;
+        uint group = linear / per_group;
+        uint within = linear % per_group;
+        uint group_rows = min(INT_GROUP_M, rows - group * INT_GROUP_M);
+        tile_group.y = group * INT_GROUP_M + within % group_rows;
+        tile_group.x = within / group_rows;
+    }
+    if (USE_SHARED_MEMORY == 1) coopMatmulStaged<T, int32_t, int32_t, VEC>(tile_group, ti, pcs);
+    else coopMatmulDirect<T, int32_t, int32_t>(tile_group, ti, pcs);
 }
