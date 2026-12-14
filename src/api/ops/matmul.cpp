@@ -416,15 +416,42 @@ at::Tensor dispatch_matmul_simd_shader(
     return finish_matmul_output(out, shape);
 }
 
-CoopTiling matmul_coop_tiling(const TuneConfig& config)
+// The tuner moves one param at a time, so these keep good tiles one move apart. A tile direction is one param, subgroups * 10
+// + blocks per subgroup (24: 2 subgroups of 4 blocks), and the staged depth is how often the deepest stage that fits in
+// shared memory is halved, so a larger tile gets a shallower stage by itself.
+const std::vector<uint32_t> COOP_TILE_SPLITS = {11, 12, 14, 21, 22, 24, 41, 42, 44, 81, 82, 84};
+const std::vector<uint32_t> COOP_DEPTH_HALVINGS = {0, 1, 2, 3};
+
+// The tuner searches each kernel on its own, and these two want different tiles: one stages the operands in shared memory,
+// the other loads its fragments straight from the buffers.
+enum MatmulKernel : uint32_t { NO_COOP = 0, COOP_STAGED = 1, COOP_DIRECT = 2 };
+
+// bk is 0 when the config's depth isn't a multiple of block_k or nothing fits
+template <typename SharedBytes>
+CoopTiling coop_tiling(uint32_t block, uint32_t block_k, uint32_t max_bk, uint64_t max_shared, const TuneConfig& config, uint32_t kernel, const SharedBytes& shared_bytes)
 {
-    return CoopTiling{config[0], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
+    CoopTiling t{block, config[1] / 10, config[2] / 10, config[1] % 10, config[2] % 10, max_bk, config[4], kernel == COOP_STAGED};
+    if (!t.shared) t.bk = block_k; // only the K tail is staged
+    while (t.bk >= block_k && shared_bytes(t) > max_shared) t.bk /= 2;
+    t.bk >>= config[3];
+    if (t.bk < block_k || t.bk % block_k != 0) t.bk = 0;
+    return t;
+}
+
+// the bytes (16, 8 or 4, else 0) that every row of a coop operand starts at a multiple of
+uint32_t coop_row_alignment(const at::Tensor& t, bool transposed)
+{
+    const uint64_t bytes = t.element_size(), lead = transposed ? t.stride(-1) : t.stride(-2);
+    for (uint32_t a : {16u, 8u, 4u}) {
+        if (get_tensor_address(t) % a == 0 && (lead * bytes) % a == 0 && (t.stride(0) * bytes) % a == 0) return a;
+    }
+    return 0;
 }
 
 // the tuner's pick between the cooperative-matrix kernel and the SIMD one
 bool matmul_coop_kernel(const TuneConfig& config)
 {
-    return config[8] == 1;
+    return config[5] != NO_COOP;
 }
 
 bool coop_transposed(const at::Tensor& t)
@@ -507,13 +534,9 @@ at::Tensor dispatch_matmul_coop_shader(
     uint32_t other_transposed = coop_transposed(ops.other_b) ? 1 : 0;
     uint32_t out_aligned = coop_aligned(out, false) ? 1 : 0;
 
-    const uint32_t vecSize = get_dtype_vec_size(promoted_type);
-    auto vec_aligned = [&](const at::Tensor& t, uint32_t transposed, const uint32_t (&strides)[4]) {
-        uint32_t lead = transposed ? strides[2] : strides[1];
-        return get_tensor_address(t) % (vecSize * t.element_size()) == 0 && lead % vecSize == 0 && strides[0] % vecSize == 0;
-    };
-    uint32_t a_vec_aligned = vec_aligned(ops.self_b, self_transposed, strides_a) ? 1 : 0;
-    uint32_t b_vec_aligned = vec_aligned(ops.other_b, other_transposed, strides_b) ? 1 : 0;
+    const uint32_t wordSize = 16 / static_cast<uint32_t>(c10::elementSize(promoted_type)); // the kernel stages 16-byte words
+    uint32_t a_vec_aligned = coop_row_alignment(ops.self_b, self_transposed);
+    uint32_t b_vec_aligned = coop_row_alignment(ops.other_b, other_transposed);
 
     // without shared memory whole blocks load straight from A and B, so M, N and the operands must be block aligned
     uint64_t m_align = std::min<uint64_t>(std::countr_zero(M), 5);
@@ -523,10 +546,24 @@ at::Tensor dispatch_matmul_coop_shader(
     std::vector<at::Tensor> readTensors = {ops.self_b, ops.other_b};
     if (has_bias) readTensors.push_back(ops.bias_b);
 
+    const bool m_first = N > M; // the grid walks the smaller operand first (GRID_M_FIRST in matmul_coop.slang)
+
+    // must match StagedWords in matmul_coop.slang and EpilogueShared in helpers/gemm_coop.slang
+    auto shared_bytes = [&](const CoopTiling& t) {
+        uint64_t tile_m = coop_tile_m(t), tile_n = coop_tile_n(t);
+        uint64_t stage_a = self_transposed ? t.bk * (tile_m + COOP_PAD) : tile_m * (t.bk + COOP_PAD);
+        uint64_t stage_b = other_transposed ? tile_n * (t.bk + COOP_PAD) : t.bk * (tile_n + COOP_PAD);
+        return c10::elementSize(promoted_type) * (t.shared ? 2 : 1) * (stage_a + stage_b)
+            + c10::elementSize(accumulate_type) * t.warps_m * t.warps_n * t.block * t.block;
+    };
+    auto tiling_of = [&](const TuneConfig& config) {
+        return coop_tiling(config[0], config[0], 64, limits.maxComputeSharedMemorySize, config, config[5], shared_bytes);
+    };
+
     materialize_cow(out);
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
-        if (!matmul_coop_kernel(config)) return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[9], config[7], config[10], b0, batch);
-        CoopTiling t = matmul_coop_tiling(config);
+        if (!matmul_coop_kernel(config)) return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[6], config[4], config[7], b0, batch);
+        CoopTiling t = tiling_of(config);
         uint32_t tile_m = coop_tile_m(t);
         uint32_t tile_n = coop_tile_n(t);
         uint32_t threads = coop_threads(t);
@@ -547,16 +584,20 @@ at::Tensor dispatch_matmul_coop_shader(
              .push(self_transposed)
              .push(other_transposed)
              .push(out_aligned)
-             .push(static_cast<uint32_t>(ceil_div(tile_m * t.bk / vecSize, threads))) // LOADS_A
+             .push(static_cast<uint32_t>(ceil_div(tile_m * t.bk / wordSize, threads))) // LOADS_A
              .push(static_cast<uint32_t>(M % tile_m == 0))
              .push(static_cast<uint32_t>(N % tile_n == 0))
              .push(a_vec_aligned)
              .push(b_vec_aligned)
              .push(t.block)
              .push(t.shared)
-             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / vecSize, threads))) // LOADS_B
+             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / wordSize, threads))) // LOADS_B
              .push(COOP_PAD)
-             .push(t.block); // BLOCK_K
+             .push(t.block) // BLOCK_K
+             .at(24)
+             .push(static_cast<uint32_t>(a_vec_aligned && b_vec_aligned && K % t.bk == 0 &&
+                 (!self_transposed || M % tile_m == 0) && (other_transposed || N % tile_n == 0))) // STAGES_IN_BOUNDS
+             .push(static_cast<uint32_t>(m_first)); // GRID_M_FIRST
 
         d.pcs.push(get_batch_address(ops.self_b, b0))
              .push(get_batch_address(ops.other_b, b0))
@@ -577,6 +618,7 @@ at::Tensor dispatch_matmul_coop_shader(
         d.write = {out};
         d.groupX = static_cast<uint32_t>(ceil_div(N, tile_n));
         d.groupY = static_cast<uint32_t>(ceil_div(M, tile_m));
+        if (m_first) std::swap(d.groupX, d.groupY);
         d.groupZ = static_cast<uint32_t>(batch);
         return d;
     };
@@ -587,42 +629,37 @@ at::Tensor dispatch_matmul_coop_shader(
     TuneSpace space;
     space.params = {
         {"block", available_block_sizes},
-        {"warps_m", {1, 2, 4, 8}},
-        {"warps_n", {1, 2, 4, 8}},
-        {"frags_m", {1, 2, 4}},
-        {"frags_n", {1, 2, 4}},
-        {"bk", {8, 16, 32, 64}},
-        {"shared", {0, 1}},
+        {"tile_m", COOP_TILE_SPLITS},
+        {"tile_n", COOP_TILE_SPLITS},
+        {"depth_halvings", COOP_DEPTH_HALVINGS},
         {"subgroup", subgroup_size_options(device)},
-        {"kernel", {0, 1}},
+        {"kernel", {NO_COOP, COOP_STAGED, COOP_DIRECT}},
         {"simd_tile_m", {128, 64}},
         {"simd_dot2", matmul_dot2_options(device, promoted_type)},
     };
-    space.kernel_param = 8;
+    space.kernel_param = 5;
     space.valid = [&](const TuneConfig& config) {
         // each kernel takes only the first option of the other's params
-        for (size_t i = 0; i < 9; i++) {
-            if (i != 7 && !matmul_coop_kernel(config) && config[i] != space.params[i].options.front()) return false;
+        for (size_t i = 0; i < 5; i++) {
+            if (i != 4 && !matmul_coop_kernel(config) && config[i] != space.params[i].options.front()) return false;
         }
-        if (!matmul_coop_kernel(config)) return matmul_simd_fits(device, accumulate_type, config[9], config[7], M, N);
-        if (config[9] != space.params[9].options.front() || config[10] != space.params[10].options.front()) return false;
+        if (!matmul_coop_kernel(config)) return matmul_simd_fits(device, accumulate_type, config[6], config[4], M, N);
+        if (config[6] != space.params[6].options.front() || config[7] != space.params[7].options.front()) return false;
+        if (config[5] == COOP_DIRECT && config[3] != 0) return false; // no depth to choose
 
-        CoopTiling t = matmul_coop_tiling(config);
+        CoopTiling t = tiling_of(config);
         uint64_t subgroups = t.warps_m * t.warps_n;
         uint64_t tile_m = coop_tile_m(t);
         uint64_t tile_n = coop_tile_n(t);
 
-        // must match Shared<T> and EpilogueShared in helpers/gemm_coop.slang
-        uint64_t stage_a = self_transposed ? t.bk * (tile_m + COOP_PAD) : tile_m * (t.bk + COOP_PAD);
-        uint64_t stage_b = other_transposed ? tile_n * (t.bk + COOP_PAD) : t.bk * (tile_n + COOP_PAD);
-        uint64_t staged = t.shared ? 2 * (stage_a + stage_b) : tile_m * t.bk + t.bk * tile_n;
-        uint64_t shared_bytes = c10::elementSize(promoted_type) * staged + c10::elementSize(accumulate_type) * subgroups * t.block * t.block;
-
-        if (t.bk % t.block != 0 || shared_bytes > limits.maxComputeSharedMemorySize) return false;
+        if (t.bk == 0) return false;
+        // rows of whole 16-byte words
+        uint64_t row_a = self_transposed ? tile_m : t.bk, row_b = other_transposed ? t.bk : tile_n;
+        if (row_a % wordSize != 0 || row_b % wordSize != 0 || COOP_PAD % wordSize != 0) return false;
         if (!t.shared && (!direct_aligned || (1u << m_align) % t.block != 0 || (1u << n_align) % t.block != 0)) return false;
         if (subgroups > 8 || !fits_workgroup_size(device, coop_threads(t), t.subgroup)) return false;
         if (tile_m > std::max<uint64_t>(2 * max_m, t.block) || tile_n > std::max<uint64_t>(2 * max_n, t.block)) return false;
-        if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[0] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[1]) return false;
+        if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[m_first] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[!m_first]) return false;
         return max_b * round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
     };
 
@@ -637,7 +674,7 @@ at::Tensor dispatch_matmul_coop_shader(
     );
     if (config.empty()) return simd_fallback();
 
-    CoopTiling tiling = matmul_coop_tiling(config);
+    CoopTiling tiling = tiling_of(config);
     const int64_t target_grid = 512;
     int64_t grid = ceil_div(M, coop_tile_m(tiling)) * ceil_div(N, coop_tile_n(tiling)) * B;
     int64_t split = 1;
@@ -922,21 +959,31 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
     strides_of(c, strides_out);
     uint32_t a_transposed = coop_transposed(a) ? 1 : 0;
     uint32_t b_transposed = coop_transposed(b) ? 1 : 0;
-    const uint32_t vecSize = get_dtype_vec_size(at::kChar);
-    auto vec_aligned = [&](const at::Tensor& t, uint32_t transposed, const uint32_t (&strides)[4]) {
-        uint32_t lead = transposed ? strides[2] : strides[1];
-        return get_tensor_address(t) % vecSize == 0 && lead % vecSize == 0;
-    };
-    uint32_t a_vec_aligned = vec_aligned(a, a_transposed, strides_a) ? 1 : 0;
-    uint32_t b_vec_aligned = vec_aligned(b, b_transposed, strides_b) ? 1 : 0;
+    const uint32_t wordSize = 16; // the kernel stages 16-byte words
+    uint32_t a_vec_aligned = coop_row_alignment(a, a_transposed);
+    uint32_t b_vec_aligned = coop_row_alignment(b, b_transposed);
     uint64_t m_align = std::min<uint64_t>(std::countr_zero(static_cast<uint64_t>(M)), 5);
     uint64_t n_align = std::min<uint64_t>(std::countr_zero(static_cast<uint64_t>(N)), 5);
     bool direct_aligned = coop_aligned(a, a_transposed) && coop_aligned(b, b_transposed);
 
-    // params: shape (index into blocks), warps_m, warps_n, frags_m, frags_n, bk, shared, subgroup, pad, kernel
+    const bool m_first = N > M; // the grid walks the smaller operand first (GRID_M_FIRST in matmul_coop.slang)
+
+    // must match StagedWords in matmul_coop.slang and EpilogueShared in helpers/gemm_coop.slang (int8 operands, int32 epilogue)
+    auto tiling_of = [&](const TuneConfig& config) {
+        uint64_t pad = config[5];
+        auto shared_bytes = [&](const CoopTiling& t) {
+            uint64_t tile_m = coop_tile_m(t), tile_n = coop_tile_n(t);
+            uint64_t stage_a = a_transposed ? t.bk * (tile_m + pad) : tile_m * (t.bk + pad);
+            uint64_t stage_b = b_transposed ? tile_n * (t.bk + pad) : t.bk * (tile_n + pad);
+            return (t.shared ? 2 : 1) * (stage_a + stage_b) + sizeof(int32_t) * t.warps_m * t.warps_n * t.block * t.block;
+        };
+        return coop_tiling(blocks[config[0]], block_ks[config[0]], 128, limits.maxComputeSharedMemorySize, config, config[6], shared_bytes);
+    };
+
+    // params: shape (index into blocks), tile_m, tile_n, depth_halvings, subgroup, pad, kernel
     auto make_dispatch = [&](const TuneConfig& config) {
-        if (config[9] == 0) return scalar_dispatch(0, 0);
-        CoopTiling t{blocks[config[0]], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
+        if (config[6] == NO_COOP) return scalar_dispatch(0, 0);
+        CoopTiling t = tiling_of(config);
         uint32_t block_k = block_ks[config[0]];
         uint32_t tile_m = coop_tile_m(t);
         uint32_t tile_n = coop_tile_n(t);
@@ -958,16 +1005,20 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
              .push(a_transposed)
              .push(b_transposed)
              .push(coop_aligned(c, false) ? uint32_t(1) : uint32_t(0))
-             .push(static_cast<uint32_t>(ceil_div(tile_m * t.bk / vecSize, threads))) // LOADS_A
+             .push(static_cast<uint32_t>(ceil_div(tile_m * t.bk / wordSize, threads))) // LOADS_A
              .push(static_cast<uint32_t>(M % tile_m == 0))
              .push(static_cast<uint32_t>(N % tile_n == 0))
              .push(a_vec_aligned)
              .push(b_vec_aligned)
              .push(t.block)
              .push(t.shared)
-             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / vecSize, threads))) // LOADS_B
-             .push(config[8]) // PAD
-             .push(block_k);
+             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / wordSize, threads))) // LOADS_B
+             .push(config[5]) // PAD
+             .push(block_k)
+             .at(24)
+             .push(static_cast<uint32_t>(a_vec_aligned && b_vec_aligned && K % t.bk == 0 &&
+                 (!a_transposed || M % tile_m == 0) && (b_transposed || N % tile_n == 0))) // STAGES_IN_BOUNDS
+             .push(static_cast<uint32_t>(m_first)); // GRID_M_FIRST
         d.pcs.push(get_tensor_address(a))
              .push(get_tensor_address(b))
              .push(get_tensor_address(c))
@@ -986,6 +1037,7 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
         d.write = {c};
         d.groupX = static_cast<uint32_t>(ceil_div(N, tile_n));
         d.groupY = static_cast<uint32_t>(ceil_div(M, tile_m));
+        if (m_first) std::swap(d.groupX, d.groupY);
         return d;
     };
 
@@ -996,56 +1048,47 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
     TuneSpace space;
     space.params = {
         {"shape", shape_indices},
-        {"warps_m", {1, 2, 4, 8}},
-        {"warps_n", {1, 2, 4, 8}},
-        {"frags_m", {1, 2, 4}},
-        {"frags_n", {1, 2, 4}},
-        {"bk", {16, 32, 64, 128}},
-        {"shared", {0, 1}},
+        {"tile_m", COOP_TILE_SPLITS},
+        {"tile_n", COOP_TILE_SPLITS},
+        {"depth_halvings", COOP_DEPTH_HALVINGS},
         {"subgroup", subgroup_size_options(device)},
         {"pad", {0, 16}}, // shared-memory rows stay 16-byte aligned, as coop loads require
-        {"kernel", {0, 1}},
+        {"kernel", {NO_COOP, COOP_STAGED, COOP_DIRECT}},
     };
-    space.kernel_param = 9;
+    space.kernel_param = 6;
     space.valid = [&](const TuneConfig& config) {
         // the scalar kernel takes only the first option of the coop params
-        if (config[9] == 0) {
-            for (size_t i = 0; i < 9; i++) if (config[i] != space.params[i].options.front()) return false;
+        if (config[6] == NO_COOP) {
+            for (size_t i = 0; i < 6; i++) if (config[i] != space.params[i].options.front()) return false;
             return true;
         }
-        CoopTiling t{blocks[config[0]], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
+        CoopTiling t = tiling_of(config);
         uint32_t block_k = block_ks[config[0]];
-        uint64_t pad = config[8];
-        if (!t.shared && pad != space.params[8].options.front()) return false;
+        uint64_t pad = config[5];
+        if (!t.shared && (pad != space.params[5].options.front() || config[3] != 0)) return false;
         uint64_t subgroups = t.warps_m * t.warps_n;
         uint64_t tile_m = coop_tile_m(t);
         uint64_t tile_n = coop_tile_n(t);
 
-        // must match Shared<T> and EpilogueShared in helpers/gemm_coop.slang (int8 operands, int32 epilogue)
-        uint64_t stage_a = a_transposed ? t.bk * (tile_m + pad) : tile_m * (t.bk + pad);
-        uint64_t stage_b = b_transposed ? tile_n * (t.bk + pad) : t.bk * (tile_n + pad);
-        uint64_t staged = t.shared ? 2 * (stage_a + stage_b) : tile_m * t.bk + t.bk * tile_n;
-        uint64_t shared_bytes = staged + sizeof(int32_t) * subgroups * t.block * t.block;
-        // the padded staged rows must stay 16-byte aligned, which an 8-wide int8 tile can miss
-        uint64_t row_a = a_transposed ? tile_m + pad : t.bk + pad;
-        uint64_t row_b = b_transposed ? t.bk + pad : tile_n + pad;
-        if (t.shared && (row_a % 16 != 0 || row_b % 16 != 0)) return false;
+        if (t.bk == 0) return false;
+        // rows of whole 16-byte words, which an 8-wide int8 tile can miss
+        uint64_t row_a = a_transposed ? tile_m : t.bk, row_b = b_transposed ? t.bk : tile_n;
+        if (row_a % wordSize != 0 || row_b % wordSize != 0) return false;
 
-        if (t.bk % block_k != 0 || shared_bytes > limits.maxComputeSharedMemorySize) return false;
         // a transposed A staged one fragment step deep gives wrong results on the RX 6800 XT (AMD's Windows driver
         // emulates int8 coop on RDNA2) once tiles reach 64 rows; float types and NVIDIA are fine
         if (t.shared && a_transposed && t.bk == block_k) return false;
         if (!t.shared && (!direct_aligned || (1u << m_align) % t.block != 0 || (1u << n_align) % t.block != 0)) return false;
         if (subgroups > 8 || !fits_workgroup_size(device, coop_threads(t), t.subgroup)) return false;
         if (tile_m > std::max<uint64_t>(2 * max_m, t.block) || tile_n > std::max<uint64_t>(2 * max_n, t.block)) return false;
-        if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[0] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[1]) return false;
+        if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[m_first] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[!m_first]) return false;
         return round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
     };
 
     uint64_t key = a_transposed | (b_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) |
         (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46);
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, key, space, make_dispatch);
-    if (config.empty() || config[9] == 0) return run_scalar();
+    if (config.empty() || config[6] == NO_COOP) return run_scalar();
     dispatch_tuned_shader(device, make_dispatch(config));
     if (!result.is_same(out)) out.copy_(result);
     return out;

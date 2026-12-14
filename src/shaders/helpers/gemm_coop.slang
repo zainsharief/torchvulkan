@@ -23,6 +23,7 @@ __exported import helpers.gemm;
 [[vk::constant_id(14)]] public const uint M_ALIGNED = 0;
 [[vk::constant_id(15)]] public const uint N_ALIGNED = 0;
 
+// bytes (16, 8 or 4) the rows of A and B are aligned to in matmul_coop, 0 for less
 [[vk::constant_id(16)]] public const uint A_VEC_ALIGNED = 0;
 [[vk::constant_id(17)]] public const uint B_VEC_ALIGNED = 0;
 
