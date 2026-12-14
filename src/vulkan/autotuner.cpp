@@ -32,6 +32,8 @@ constexpr double FULL_TIMING_FACTOR = 4.0;
 // a kernel still over HOPELESS_FACTOR after this many configs is abandoned; also the compile batch size
 constexpr size_t HOPELESS_AFTER = 4;
 constexpr double HOPELESS_FACTOR = 8.0;
+// a kernel whose samples all stay over this far behind another kernel's best isn't searched further
+constexpr double DESCENT_FACTOR = 3.0;
 // a kernel whose first config probes this far over the best is skipped
 constexpr double KERNEL_DROP_FACTOR = 20.0;
 // enough workgroups to fill a large GPU, few enough that an emulated kernel can't run for seconds
@@ -362,7 +364,7 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDi
             for (const TuneConfig& c : batch) consider(c);
             if (hopeless() || over_budget()) return std::pair{best, best_own};
         }
-        if (own.size() <= EXHAUSTIVE_LIMIT) return std::pair{best, best_own};
+        if (own.size() <= EXHAUSTIVE_LIMIT || best_own > DESCENT_FACTOR * best_time) return std::pair{best, best_own};
 
         // coordinate descent: try every option of one param at a time, keep the fastest, until a pass finds nothing faster
         bool improved = !best.empty();
