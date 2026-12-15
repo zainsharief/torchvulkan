@@ -53,6 +53,38 @@ public struct AttentionBackwardPushConstants
     public float scale;
 }
 
+// a probability in the dtype the product reads it in. The row sum takes the converted values, so a driver that truncates
+// float16 biases neither, and the plain conversion does where the rest of the library rounds in software.
+public interface IProbability
+{
+    public associatedtype From;
+    public static This fromExp(From p);
+}
+
+public extension half : IProbability
+{
+    public typealias From = float;
+    public static half fromExp(float p) { return half(p); }
+}
+
+public extension BFloat16 : IProbability
+{
+    public typealias From = float;
+    public static BFloat16 fromExp(float p) { return BFloat16.fromAccum(p); }
+}
+
+public extension float : IProbability
+{
+    public typealias From = float;
+    public static float fromExp(float p) { return p; }
+}
+
+public extension double : IProbability
+{
+    public typealias From = double;
+    public static double fromExp(double p) { return p; }
+}
+
 // the lowest finite value rather than -inf, which fast math may not keep
 public A maskedScore<A : ITorchVulkan>() { return A.ext_lowest(); }
 
