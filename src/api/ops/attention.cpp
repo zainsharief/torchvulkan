@@ -233,12 +233,21 @@ struct AttentionTiling {
 AttentionTiling attention_tiling(const TuneConfig& c, AttentionMode mode)
 {
     AttentionTiling t{c["kernel"], c["wg"], c["br"], c["bc"], c["block"], c["subgroup"]};
+    t.vg = c["vg"];
     if (mode == AttentionMode::FORWARD) {
         t.splits = c["splits"];
         t.lanes = c["lanes"];
-        t.vg = c["vg"];
     }
+    // the cooperative-matrix kernel tunes the rows one row group owns, so wg and vg can change without br: the workgroup
+    // covers them once per group
+    if (t.kernel == COOP_KERNEL) t.br *= std::max(t.wg / t.subgroup / t.vg, 1u);
     return t;
+}
+
+// the rows (keys in the dK and dV pass) a workgroup covers
+uint32_t owned_rows(AttentionMode mode, const AttentionTiling& t)
+{
+    return mode == AttentionMode::BACKWARD_KV && t.kernel != COOP_KERNEL ? t.bc : t.br;
 }
 
 int64_t split_keys(const Attention& a, const AttentionTiling& t) { return round_up(ceil_div(a.S, t.splits), t.bc); }
@@ -324,7 +333,7 @@ std::array<uint32_t, 3> attention_grid(AttentionMode mode, const Attention& a, c
 {
     bool kv = mode == AttentionMode::BACKWARD_KV;
     return {
-        static_cast<uint32_t>(kv ? ceil_div(a.S, t.bc) : ceil_div(a.L, t.br)),
+        static_cast<uint32_t>(ceil_div(kv ? a.S : a.L, owned_rows(mode, t))),
         static_cast<uint32_t>(kv ? a.Hk : a.Hq),
         static_cast<uint32_t>(batch * t.splits),
     };
@@ -507,117 +516,142 @@ TuneDispatch simd_dispatch(const Attention& a, const AttentionTiling& t, const P
     return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype}, subgroup, spec, push, io, gx, gy, gz);
 }
 
-const uint32_t ATTENTION_COOP_PAD = 8; // must match PAD in attention_coop.slang
-
-// must match the shared arrays in attention_coop.slang
-uint64_t coop_shared_t(uint64_t br, uint64_t bc, uint64_t dp, uint64_t dvp)
-{
-    return br * (dp + ATTENTION_COOP_PAD) + bc * (std::max(dp, dvp) + ATTENTION_COOP_PAD) + br * (bc + ATTENTION_COOP_PAD);
-}
-
-uint64_t coop_shared_a(uint64_t br, uint64_t bc, uint64_t block, uint64_t wg)
-{
-    return br * (bc + ATTENTION_COOP_PAD) + br * block + wg;
-}
-
-uint64_t coop_backward_shared_t(uint64_t br, uint64_t bc, uint64_t dp, uint64_t dvp)
-{
-    return (bc + br) * (dp + ATTENTION_COOP_PAD) + (bc + br) * (dvp + ATTENTION_COOP_PAD) + 2 * br * (bc + ATTENTION_COOP_PAD);
-}
-
-uint64_t coop_backward_shared_a(uint64_t br, uint64_t bc, uint64_t block, uint64_t subgroups)
-{
-    return 2 * br * (bc + ATTENTION_COOP_PAD) + 2 * br + subgroups * block * block;
-}
-
-uint64_t coop_backward_frags(AttentionMode mode, uint64_t br, uint64_t bc, uint64_t dp, uint64_t dvp, uint64_t block, uint64_t subgroups)
-{
-    uint64_t blocks = mode == AttentionMode::BACKWARD_KV ? (bc / block) * (dp / block + dvp / block) : (br / block) * (dp / block);
-    return ceil_div(blocks, subgroups);
-}
-
-// must match how attention_coop.slang's forward splits fragments over subgroups
+// must match attention_coop.slang's forward: sizes of its shared arrays (16-byte words of k and v, vectors of four scores
+// and of four probabilities), the row blocks each subgroup owns and the words each thread loads of a key block
 struct CoopForwardLayout {
-    uint32_t rb, scb, ocb, q_frags, mma_warps;
+    uint32_t rb, kv, s, p, loads;
 };
 
-// one row group per row block while there are subgroups for them, so a small br leaves subgroups out of the products
-CoopForwardLayout coop_forward_layout(const AttentionTiling& t, uint64_t dp, uint64_t dvp)
+CoopForwardLayout coop_forward_layout(const AttentionTiling& t, uint32_t width, uint32_t t_bytes)
 {
-    uint32_t row_groups = std::min(t.wg / t.subgroup / t.vg, t.br / t.block);
-    CoopForwardLayout c{t.br / (row_groups * t.block), t.bc / t.block / t.vg, static_cast<uint32_t>(dvp / t.block / t.vg), 1, row_groups * t.vg};
-    // the query's fragments stay in registers when they fit beside the accumulators
-    uint32_t q_frags = c.rb * static_cast<uint32_t>(dp / t.block);
-    if ((2 * (c.rb * c.ocb + c.rb * c.scb) + q_frags) * t.block * t.block / t.subgroup <= 256) c.q_frags = q_frags;
+    uint32_t word = 16 / t_bytes;
+    uint32_t warps = t.wg / t.subgroup;
+    CoopForwardLayout c;
+    c.rb = t.br / (warps / t.vg * t.block);
+    c.kv = std::max(t.br, 2 * t.bc) * (width / word + 1);
+    c.s = warps * c.rb * t.block * (t.bc / 4 + 1) + (t.vg == 1 ? 0 : warps * t.block * t.block / 4);
+    c.p = warps * c.rb * t.block * (t.bc / 4 + std::max(word / 4, 1u));
+    c.loads = static_cast<uint32_t>(ceil_div(t.bc * (width / word), t.wg));
     return c;
+}
+
+bool coop_forward_valid(const AttentionTiling& t, uint32_t dp, uint32_t dvp, uint64_t t_bytes, uint64_t a_bytes, uint64_t shared_limit)
+{
+    uint32_t lanes = t.subgroup / t.block;
+    if (t.wg % t.subgroup != 0 || t.subgroup % t.block != 0 || lanes > 8 || t.bc % t.block != 0 || t.bc % (4 * lanes) != 0) return false;
+    uint32_t warps = t.wg / t.subgroup;
+    if (warps % t.vg != 0 || t.br % (warps / t.vg * t.block) != 0) return false;
+    if ((dp / t.block) % t.vg != 0 || (dvp / t.block) % t.vg != 0) return false;
+    CoopForwardLayout c = coop_forward_layout(t, std::max(dp, dvp), static_cast<uint32_t>(t_bytes));
+    // past this the query's fragments, the scores and the output don't fit in registers
+    uint64_t bytes = t_bytes * c.rb * (dp / t.block / t.vg) + a_bytes * c.rb * (dvp / t.block / t.vg + t.bc / t.block);
+    if (bytes * t.block * t.block / t.subgroup > 512) return false;
+    return 16 * uint64_t(c.kv) + 4 * a_bytes * c.s + 4 * t_bytes * c.p <= shared_limit;
+}
+
+// whether the rows of q, k, v (and the output's gradient) start and end on 16 bytes
+bool coop_word_rows(const Attention& a, const at::Tensor& dout = at::Tensor())
+{
+    int64_t word = 16 / static_cast<int64_t>(c10::elementSize(a.dtype));
+    if (a.D % word != 0 || a.Dv % word != 0) return false;
+    for (const at::Tensor& t : {a.q, a.k, a.v}) {
+        if (get_tensor_address(t) % 16 != 0) return false;
+        for (int i = 0; i < 3; i++) {
+            if (t.stride(i) % word != 0) return false;
+        }
+    }
+    return !dout.defined() || get_tensor_address(dout) % 16 == 0;
+}
+
+// must match attention_coop.slang's backward: br is the rows the workgroup owns and bc the block it streams
+struct CoopBackwardLayout {
+    uint32_t rb, kv, s, p, loads;
+};
+
+CoopBackwardLayout coop_backward_layout(AttentionMode mode, const AttentionTiling& t, uint32_t width, uint32_t t_bytes)
+{
+    uint32_t word = 16 / t_bytes;
+    uint32_t warps = t.wg / t.subgroup;
+    CoopBackwardLayout c;
+    c.rb = t.br / (warps / t.vg * t.block);
+    c.kv = std::max(t.br, t.bc) * (width / word + 1);
+    c.s = warps * (t.vg == 1 ? 2 : 1) * c.rb * t.block * (t.bc / 4 + 1) + (mode == AttentionMode::BACKWARD_KV ? t.bc / 2 : 0);
+    c.p = warps * (mode == AttentionMode::BACKWARD_KV ? 2 : 1) * c.rb * t.block * (t.bc / 4 + std::max(word / 4, 1u));
+    c.loads = static_cast<uint32_t>(ceil_div(t.bc * (width / word), t.wg));
+    return c;
+}
+
+bool coop_backward_valid(AttentionMode mode, const AttentionTiling& t, uint32_t dp, uint32_t dvp, uint64_t t_bytes, uint64_t a_bytes, uint64_t shared_limit)
+{
+    uint32_t lanes = t.subgroup / t.block;
+    if (t.wg % t.subgroup != 0 || t.subgroup % t.block != 0 || lanes > 8 || t.bc % t.block != 0 || t.bc % (4 * lanes) != 0) return false;
+    uint32_t warps = t.wg / t.subgroup;
+    if (warps % t.vg != 0 || t.br % (warps / t.vg * t.block) != 0) return false;
+    // a group's subgroups each hold columns of one side only
+    uint32_t pair = (dp + dvp) / t.block;
+    if (pair % t.vg != 0 || (t.vg > 1 && (dp / t.block) % (pair / t.vg) != 0)) return false;
+    if (mode == AttentionMode::BACKWARD_Q && (dp / t.block) % t.vg != 0) return false;
+    CoopBackwardLayout c = coop_backward_layout(mode, t, dp + dvp, static_cast<uint32_t>(t_bytes));
+    uint64_t grads = mode == AttentionMode::BACKWARD_KV ? pair / t.vg : dp / t.block / t.vg;
+    uint64_t sums = (t.vg == 1 ? 2 : 1) * (t.bc / t.block);
+    // past this the owned rows, the scores and the gradients don't fit in registers
+    uint64_t bytes = t_bytes * c.rb * (pair / t.vg) + a_bytes * c.rb * (grads + sums);
+    if (bytes * t.block * t.block / t.subgroup > 640) return false;
+    return 16 * uint64_t(c.kv) + 4 * a_bytes * c.s + 4 * t_bytes * c.p <= shared_limit;
 }
 
 bool coop_valid(AttentionMode mode, const Attention& a, const AttentionTiling& t, const DeviceContext* device)
 {
+    if (!fits_workgroup_size(device, t.wg, t.subgroup)) return false;
+    uint32_t Dp = static_cast<uint32_t>(round_up(a.D, t.block));
+    uint32_t Dvp = static_cast<uint32_t>(round_up(a.Dv, t.block));
+    uint64_t t_bytes = c10::elementSize(a.dtype), a_bytes = c10::elementSize(a.accumulate);
     uint64_t max_shared = device->properties.limits.maxComputeSharedMemorySize;
-    size_t t_bytes = c10::elementSize(a.dtype);
-    size_t a_bytes = c10::elementSize(a.accumulate);
-    uint32_t subgroups = t.wg / t.subgroup;
-    uint64_t Dp = round_up(a.D, t.block);
-    uint64_t Dvp = round_up(a.Dv, t.block);
-    if (t.wg % t.subgroup != 0 || t.br % t.block != 0 || t.bc % t.block != 0 || !fits_workgroup_size(device, t.wg, t.subgroup)) return false;
-
-    if (mode != AttentionMode::FORWARD) {
-        // the gradient blocks stay in registers
-        if (coop_backward_frags(mode, t.br, t.bc, Dp, Dvp, t.block, subgroups) * t.block * t.block > 128 * t.subgroup) return false;
-        return t_bytes * coop_backward_shared_t(t.br, t.bc, Dp, Dvp) + a_bytes * coop_backward_shared_a(t.br, t.bc, t.block, subgroups) <= max_shared;
-    }
-
-    uint32_t row_threads = t.wg / t.br;
-    if (t.wg % t.br != 0 || t.bc % row_threads != 0 || row_threads > t.block) return false;
-    if (subgroups % t.vg != 0 || (t.br / t.block) % std::min(subgroups / t.vg, t.br / t.block) != 0) return false;
-    if ((t.bc / t.block) % t.vg != 0 || (Dvp / t.block) % t.vg != 0) return false;
-    CoopForwardLayout c = coop_forward_layout(t, Dp, Dvp);
-    // past these, the accumulators and the softmax's scores spill
-    if ((c.rb * c.ocb + c.rb * c.scb) * t.block * t.block / t.subgroup > 128 || t.bc / (t.wg / t.br) > 64) return false;
-    return t_bytes * coop_shared_t(t.br, t.bc, Dp, Dvp) + a_bytes * coop_shared_a(t.br, t.bc, t.block, t.wg) <= max_shared;
+    if (mode == AttentionMode::FORWARD) return coop_forward_valid(t, Dp, Dvp, t_bytes, a_bytes, max_shared);
+    return coop_backward_valid(mode, t, Dp, Dvp, t_bytes, a_bytes, max_shared);
 }
 
 TuneDispatch coop_dispatch(const Attention& a, const AttentionTiling& t, const Pass& pass, int64_t b0, int64_t batch)
 {
     uint32_t Dp = static_cast<uint32_t>(round_up(a.D, t.block));
     uint32_t Dvp = static_cast<uint32_t>(round_up(a.Dv, t.block));
+    uint32_t t_bytes = static_cast<uint32_t>(c10::elementSize(a.dtype));
     auto [gx, gy, gz] = attention_grid(pass.mode, a, t, batch);
     Bindings io;
     if (pass.mode == AttentionMode::FORWARD) {
-        CoopForwardLayout c = coop_forward_layout(t, Dp, Dvp);
+        CoopForwardLayout c = coop_forward_layout(t, std::max(Dp, Dvp), t_bytes);
         kernels::AttentionCoop::Spec spec{
             .shape = attention_shape_spec(a, t),
             .SUBGROUP_SIZE = t.subgroup,
             .DP = Dp,
             .DVP = Dvp,
             .BLOCK_SIZE = t.block,
-            .SMEM_T = coop_shared_t(t.br, t.bc, Dp, Dvp),
-            .SMEM_A = coop_shared_a(t.br, t.bc, t.block, t.wg),
-            .S_COLS = t.bc / (t.wg / t.br),
-            .O_FRAGS = c.rb * c.ocb,
             .VG = t.vg,
             .RB = c.rb,
-            .SCB = c.scb,
-            .OCB = c.ocb,
-            .S_FRAGS = c.rb * c.scb,
-            .Q_FRAGS = c.q_frags,
-            .MMA_WARPS = c.mma_warps,
+            .SMEM_KV = c.kv,
+            .SMEM_S = c.s,
+            .SMEM_P = c.p,
+            .LOADS = c.loads,
+            .WORD_ROWS = coop_word_rows(a),
         };
         auto push = forward_push<kernels::AttentionCoop::Push>(io, a, pass, b0, t.splits);
         return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_COOP, a.dtype}, t.subgroup, spec, push, io, gx, gy, gz);
     }
-    uint32_t subgroups = t.wg / t.subgroup;
+    CoopBackwardLayout c = coop_backward_layout(pass.mode, t, Dp + Dvp, t_bytes);
     kernels::AttentionCoopBackward::Spec spec{
         .shape = attention_shape_spec(a, t),
         .SUBGROUP_SIZE = t.subgroup,
         .DP = Dp,
         .DVP = Dvp,
         .BLOCK_SIZE = t.block,
-        .SMEM_T = coop_backward_shared_t(t.br, t.bc, Dp, Dvp),
-        .SMEM_A = coop_backward_shared_a(t.br, t.bc, t.block, subgroups),
+        .VG = t.vg,
+        .RB = c.rb,
         .MODE = pass.mode,
-        .FRAGS = coop_backward_frags(pass.mode, t.br, t.bc, Dp, Dvp, t.block, subgroups),
+        .SMEM_KV = c.kv,
+        .SMEM_S = c.s,
+        .SMEM_P = c.p,
+        .LOADS = c.loads,
+        .WORD_ROWS = coop_word_rows(a, pass.dout),
     };
     auto push = backward_push<kernels::AttentionCoopBackward::Push>(io, a, pass, b0);
     return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_COOP_BACKWARD, a.dtype}, t.subgroup, spec, push, io, gx, gy, gz);
@@ -647,16 +681,16 @@ bool grid_valid(AttentionMode mode, const Attention& a, const AttentionTiling& t
     const auto& limits = device->properties.limits;
     if (t.wg > std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0])) return false;
     if (mode == AttentionMode::FORWARD) {
-        if (t.br > t.wg) return false;
+        if (t.kernel != COOP_KERNEL && t.br > t.wg) return false;
         if (t.splits > 1 && ((t.splits - 1) * split_keys(a, t) >= a.S || t.splits > limits.maxComputeWorkGroupCount[2])) return false;
         // a search caches every split count's partial outputs, and splits only pay off where those are small
         uint64_t split_bytes = uint64_t(t.splits) * a.B * a.Hq * a.L * (a.Dv + 1) * c10::elementSize(a.accumulate);
         if (t.splits > 1 && split_bytes > device->memoryTotal() / 16) return false;
-    } else if (t.bc > t.wg || t.wg % t.bc != 0) {
+    } else if (t.kernel != COOP_KERNEL && (t.bc > t.wg || t.wg % t.bc != 0)) {
         return false;
     }
     int64_t length = mode == AttentionMode::BACKWARD_KV ? a.S : a.L;
-    uint64_t owned = mode == AttentionMode::BACKWARD_KV ? t.bc : t.br;
+    uint64_t owned = owned_rows(mode, t);
     return owned <= std::max<uint64_t>(2 * (uint64_t(1) << log2_ceil(length)), 8) && ceil_div(length, owned) <= limits.maxComputeWorkGroupCount[0];
 }
 
@@ -679,6 +713,8 @@ const TuneConfig& choose(const Attention& a, AttentionMode mode, const at::Tenso
     DeviceContext* device = get_device_context(a.q);
     bool forward = mode == AttentionMode::FORWARD;
     std::vector<uint32_t> blocks = coop_block_sizes(device, a.dtype, a.accumulate);
+    // forward rows reduce through subgroup xor shuffles and the rescale skip votes
+    if (forward && !device->support_subgroup_shuffle_vote) blocks.clear();
     std::vector<uint32_t> offered = {SIMD_KERNEL};
     if (blocks.empty()) {
         blocks = {0};
@@ -693,14 +729,14 @@ const TuneConfig& choose(const Attention& a, AttentionMode mode, const at::Tenso
             {"kernel", offered},
             {"wg", {64, 128, 256}},
             {"br", forward ? std::vector<uint32_t>{8, 16, 32, 64, 128} : std::vector<uint32_t>{4, 8, 16, 32, 64}},
-            {"bc", forward ? std::vector<uint32_t>{16, 32, 64, 128} : std::vector<uint32_t>{8, 16, 32, 64}},
+            {"bc", forward ? std::vector<uint32_t>{16, 32, 64, 128} : std::vector<uint32_t>{8, 16, 32, 64, 128}},
             {"block", blocks, {COOP_KERNEL}},
             {"subgroup", subgroup_size_options(device), {COOP_KERNEL, DOT2_KERNEL}},
+            {"vg", {1, 2, 4, 8}, {COOP_KERNEL}},
         };
         if (forward) {
             space.params.push_back({"splits", {1, 2, 4, 8, 16, 32}, {SIMD_KERNEL, COOP_KERNEL}});
             space.params.push_back({"lanes", {2, 4, 8, 16}, {SIMD_KERNEL}});
-            space.params.push_back({"vg", {1, 2, 4, 8}, {COOP_KERNEL}});
         }
         space.valid = [&](const TuneConfig& config) {
             AttentionTiling t = attention_tiling(config, mode);
