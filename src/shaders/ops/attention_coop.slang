@@ -67,38 +67,6 @@ struct SharedProbs<T>
     static groupshared vector<T, 4> smem[SMEM_P];
 }
 
-// a probability in the dtype the product reads it in. The row sum takes the converted values, so a driver that truncates
-// float16 biases neither, and the plain conversion does where the rest of the library rounds in software.
-interface IProbability
-{
-    associatedtype From;
-    static This fromExp(From p);
-}
-
-extension half : IProbability
-{
-    typealias From = float;
-    static half fromExp(float p) { return half(p); }
-}
-
-extension BFloat16 : IProbability
-{
-    typealias From = float;
-    static BFloat16 fromExp(float p) { return BFloat16.fromAccum(p); }
-}
-
-extension float : IProbability
-{
-    typealias From = float;
-    static float fromExp(float p) { return p; }
-}
-
-extension double : IProbability
-{
-    typealias From = double;
-    static double fromExp(double p) { return p; }
-}
-
 uint elementsPerWord<T>() { return 16 / sizeof(T); }
 uint kvStride<T>() { return (DP > DVP ? DP : DVP) / elementsPerWord<T>() + 1; }
 // coop loads need 16-byte aligned rows, which is two vectors of a 16-bit type
