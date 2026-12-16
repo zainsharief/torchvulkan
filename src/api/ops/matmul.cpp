@@ -553,6 +553,8 @@ bool coop_gemm_fits(const DeviceContext* device, const CoopOperands& ops, const 
     uint64_t row_a = ops.a_transposed ? tile_m : t.bk, row_b = ops.b_transposed ? t.bk : tile_n;
     if (row_a % ops.word != 0 || row_b % ops.word != 0) return false;
     if (!t.shared && (!ops.direct_aligned || (1u << ops.m_align) % t.block != 0 || (1u << ops.n_align) % t.block != 0)) return false;
+    // the direct kernel's subgroups share only the K tail, so more of them per workgroup mostly gives the tuner more to time
+    if (!t.shared && coop_subgroups(t) > 1) return false;
     if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[ops.m_first ? 1 : 0]) return false;
     if (ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[ops.m_first ? 0 : 1]) return false;
     return max_b * round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
