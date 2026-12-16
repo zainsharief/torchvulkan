@@ -657,6 +657,8 @@ at::Tensor dispatch_matmul_coop_shader(
         uint64_t row_a = self_transposed ? tile_m : t.bk, row_b = other_transposed ? t.bk : tile_n;
         if (row_a % wordSize != 0 || row_b % wordSize != 0 || COOP_PAD % wordSize != 0) return false;
         if (!t.shared && (!direct_aligned || (1u << m_align) % t.block != 0 || (1u << n_align) % t.block != 0)) return false;
+        // the direct kernel's subgroups share only the K tail, so more of them per workgroup mostly gives the tuner more to time
+        if (!t.shared && subgroups > 1) return false;
         if (subgroups > 8 || !fits_workgroup_size(device, coop_threads(t), t.subgroup)) return false;
         if (tile_m > std::max<uint64_t>(2 * max_m, t.block) || tile_n > std::max<uint64_t>(2 * max_n, t.block)) return false;
         if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[m_first] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[!m_first]) return false;
@@ -1079,6 +1081,8 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
         // emulates int8 coop on RDNA2) once tiles reach 64 rows; float types and NVIDIA are fine
         if (t.shared && a_transposed && t.bk == block_k) return false;
         if (!t.shared && (!direct_aligned || (1u << m_align) % t.block != 0 || (1u << n_align) % t.block != 0)) return false;
+        // the direct kernel's subgroups share only the K tail, so more of them per workgroup mostly gives the tuner more to time
+        if (!t.shared && subgroups > 1) return false;
         if (subgroups > 8 || !fits_workgroup_size(device, coop_threads(t), t.subgroup)) return false;
         if (tile_m > std::max<uint64_t>(2 * max_m, t.block) || tile_n > std::max<uint64_t>(2 * max_n, t.block)) return false;
         if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[m_first] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[!m_first]) return false;
