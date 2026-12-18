@@ -103,6 +103,7 @@ def vec_size(nbytes):
 # the two dtypes, since both tensors are stepped by the same amount.
 VALUE_ARGS = {
     'vec': vec_size,
+    'word': lambda nbytes: 16 // nbytes, # elements in 16 bytes
 }
 
 
@@ -285,10 +286,10 @@ KERNELS = [
         Entry('winograd_simd_main', FLOATS),
     ]),
     Kernel('matmul_coop', 'ops/matmul_coop.slang', [
-        Entry('matmul_coop_main', DTYPES, ('vec',)),
+        Entry('matmul_coop_main', DTYPES, ('word',)),
     ], coop_dims=(18, 1009, 22, 1013)), # BLOCK_SIZE, COOP_DIM in helpers/gemm_coop.slang; BLOCK_K, COOP_DIM_K in matmul_coop
     Kernel('int_mm_coop', 'ops/matmul_coop.slang', [
-        Entry('int_mm_coop_main', [I8], ('vec',)),
+        Entry('int_mm_coop_main', [I8], ('word',)),
     ], coop_dims=(18, 1009, 22, 1013)),
     Kernel('conv_coop', 'ops/conv_coop.slang', [
         Entry('conv_coop_main', FLOATS, ('vec',)),
