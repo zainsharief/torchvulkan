@@ -58,8 +58,9 @@ public struct Philox
     }
 }
 
-public interface IRandomReal : ITorchVulkan
+public interface IRandomReal : ITorchVulkan, IArithmetic
 {
+    __init(float v);                                // a constant, from a float32 literal as Slang reads one
     static This fromBits(uint64_t bits);            // a value packed into 64 bits
     static This uniformFromBits(uint64_t bits);     // uniform in [0, 1) from 64 random bits
     static This openUniformFromBits(uint64_t bits); // uniform in (0, 1) from 64 random (log-safe) bits
@@ -79,9 +80,16 @@ public extension double : IRandomReal
     public static double openUniformFromBits(uint64_t bits) { return (double(bits >> 11) + 0.5) * 1.1102230246251565e-16; }
 }
 
+// as double's, in integers (2^-53 and 0.5 are exact)
+public extension Float64Emulated : IRandomReal
+{
+    public static Float64Emulated uniformFromBits(uint64_t bits) { return fromU64(bits >> 11) * Float64Emulated(1.1102230246251565e-16); }
+    public static Float64Emulated openUniformFromBits(uint64_t bits) { return (fromU64(bits >> 11) + Float64Emulated(0.5)) * Float64Emulated(1.1102230246251565e-16); }
+}
+
 public interface IRandomDtype : ITorchVulkan
 {
-    associatedtype Real : __BuiltinFloatingPointType & IRandomReal;
+    associatedtype Real : IRandomReal;
 }
 
 public extension int64_t : IRandomDtype { public typealias Real = float; }
@@ -93,6 +101,7 @@ public extension uint32_t : IRandomDtype { public typealias Real = float; }
 public extension uint16_t : IRandomDtype { public typealias Real = float; }
 public extension uint8_t : IRandomDtype { public typealias Real = float; }
 public extension double : IRandomDtype { public typealias Real = double; }
+public extension Float64Emulated : IRandomDtype { public typealias Real = Float64Emulated; }
 public extension float : IRandomDtype { public typealias Real = float; }
 public extension half : IRandomDtype { public typealias Real = float; }
 public extension BFloat16 : IRandomDtype { public typealias Real = float; }
@@ -100,7 +109,7 @@ public extension BFloat16 : IRandomDtype { public typealias Real = float; }
 public extension<C : IFloatCodec> EmulatedFloat<C> : IRandomDtype { public typealias Real = float; }
 public extension<C : IIntCodec> EmulatedInt<C> : IRandomDtype { public typealias Real = float; }
 
-public struct RandomStream<R : __BuiltinFloatingPointType & IRandomReal>
+public struct RandomStream<R : IRandomReal>
 {
     Philox philox;
     uint4 bits;

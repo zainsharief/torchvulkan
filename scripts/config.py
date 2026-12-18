@@ -60,7 +60,8 @@ MODES = ['native', 'emulated']
 
 F16_EMULATED = DType('f16_emulated', 'Float16Emulated', 2, ('Half',), 'emulated')
 BF16_EMULATED = DType('bf16_emulated', 'BFloat16Emulated', 2, ('BFloat16',), 'emulated')
-EMULATED_FLOATS = [F16_EMULATED, BF16_EMULATED]
+F64_EMULATED = DType('f64_emulated', 'Float64Emulated', 8, ('Double',), 'emulated')
+EMULATED_FLOATS = [F16_EMULATED, BF16_EMULATED, F64_EMULATED]
 
 FLOAT8 = [DType(name.lower(), name, 1, (aten,), 'emulated')
           for name, aten in [('Float8E4M3FN', 'Float8_e4m3fn'), ('Float8E5M2', 'Float8_e5m2'), ('Float8E4M3FNUZ', 'Float8_e4m3fnuz'),
@@ -80,14 +81,16 @@ BOOLS = [U8, BOOL_EMULATED] # a bool operand of a kernel computing in another dt
 
 # casts: every native pair; an emulated dtype to and from float32 and int64 (which hold its values exactly) and
 # itself; float8 to and from the 16-bit floats (fp8 weights are decoded into the compute dtype every step); float64
-# to the emulated integers and bool (through float32, 2^24 + 1 and 1e-50 would be lost). The host routes any other
+# to the emulated integers and bool (through float32, 2^24 + 1 and 1e-50 would be lost); emulated float64 to and from
+# every other dtype a device without float64 runs, which float32 and int64 can't hold. The host routes any other
 # pair through float32 or int64
 EMULATED = EMULATED_FLOATS + FLOAT8 + EMULATED_INTEGERS
 CAST_PAIRS = ([(s, d) for s in DTYPES for d in DTYPES] +
               [p for e in EMULATED for b in (F32, I64) for p in ((e, b), (b, e))] +
               [p for f in FLOAT8 for h in (F16, BF16, F16_EMULATED, BF16_EMULATED) for p in ((f, h), (h, f))] +
               [(e, e) for e in EMULATED] +
-              [(F64, e) for e in EMULATED_INTEGERS])
+              [(F64, e) for e in EMULATED_INTEGERS] +
+              [p for d in DTYPES + EMULATED if d not in (F64, F32, I64, F64_EMULATED) for p in ((F64_EMULATED, d), (d, F64_EMULATED))])
 
 
 def vec_size(nbytes):
@@ -261,7 +264,7 @@ KERNELS = [
         Entry('cast_main', [], ('vec',), pairs=CAST_PAIRS),
     ]),
     Kernel('matmul_simd', 'ops/matmul_simd.slang', [
-        Entry('matmul_simd_main', DTYPES + EMULATED_FLOATS + EMULATED_INTEGERS + FLOAT8, ('vec',)),
+        Entry('matmul_simd_main', DTYPES + [F16_EMULATED, BF16_EMULATED] + EMULATED_INTEGERS + FLOAT8, ('vec',)),
     ]),
     Kernel('matmul_dot2', 'ops/matmul_simd.slang', [
         Entry('matmul_dot2_main', [F16]),
@@ -270,10 +273,10 @@ KERNELS = [
         Entry('matmul_dot2_plain_main', [F16]),
     ]),
     Kernel('softmax', 'ops/softmax.slang', [
-        Entry('softmax_main', [F32, F16, BF16] + EMULATED_FLOATS, ('vec',)),
+        Entry('softmax_main', [F32, F16, BF16, F16_EMULATED, BF16_EMULATED], ('vec',)),
     ]),
     Kernel('softmax_backward', 'ops/softmax.slang', [
-        Entry('softmax_backward_main', [F32, F16, BF16] + EMULATED_FLOATS, ('vec',)),
+        Entry('softmax_backward_main', [F32, F16, BF16, F16_EMULATED, BF16_EMULATED], ('vec',)),
     ]),
     Kernel('conv_simd', 'ops/conv_simd.slang', [
         Entry('conv_simd_main', FLOATS, ('vec',)),

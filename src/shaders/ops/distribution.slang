@@ -19,13 +19,13 @@ public struct DistributionPushConstants
     public uint64_t tiny;   // a T.Real's bits: GAMMA's smallest result
 }
 
-public interface IDistributionOp<R : __BuiltinFloatingPointType & IRandomReal>
+public interface IDistributionOp<R : IRandomReal>
 {
     static R sample(inout RandomStream<R> stream, R a, R b, R tiny);
 }
 
 // Marsaglia and Tsang
-public struct GammaOp<R : __BuiltinFloatingPointType & IRandomReal> : IDistributionOp<R>
+public struct GammaOp<R : IRandomReal> : IDistributionOp<R>
 {
     public static R sample(inout RandomStream<R> stream, R alpha, R b, R tiny)
     {
@@ -68,7 +68,7 @@ public struct GammaOp<R : __BuiltinFloatingPointType & IRandomReal> : IDistribut
 }
 
 // PTRS (Hormann) for rates of 10 or more, multiplying uniforms below that
-public struct PoissonOp<R : __BuiltinFloatingPointType & IRandomReal> : IDistributionOp<R>
+public struct PoissonOp<R : IRandomReal> : IDistributionOp<R>
 {
     public static R sample(inout RandomStream<R> stream, R lambda, R unused, R tiny)
     {
@@ -112,7 +112,7 @@ public struct PoissonOp<R : __BuiltinFloatingPointType & IRandomReal> : IDistrib
 }
 
 // BTRS (Hormann) when count * prob is 10 or more, inversion below that
-public struct BinomialOp<R : __BuiltinFloatingPointType & IRandomReal> : IDistributionOp<R>
+public struct BinomialOp<R : IRandomReal> : IDistributionOp<R>
 {
     public static R sample(inout RandomStream<R> stream, R count, R prob, R tiny)
     {
