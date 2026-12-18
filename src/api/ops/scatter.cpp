@@ -25,7 +25,7 @@ enum class ScatterMode {
     LAST = 6
 };
 
-ScatterMode scatter_mode_from_name(c10::string_view reduce)
+ScatterMode scatter_mode_from_name(std::string_view reduce)
 {
     if (reduce == "sum" || reduce == "add") return ScatterMode::SUM;
     if (reduce == "prod" || reduce == "multiply") return ScatterMode::PROD;
@@ -296,7 +296,7 @@ at::Tensor& scatter_value_out_vulkan(const at::Tensor& self, int64_t dim, const 
     return fill_out(out, scatter_along_dim(self, dim, index, value_tensor(value, self), ScatterMode::LAST, true));
 }
 
-at::Tensor& scatter_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& src, c10::string_view reduce, at::Tensor& out)
+at::Tensor& scatter_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& src, std::string_view reduce, at::Tensor& out)
 {
     if (writes_self(self, out)) {
         at::Tensor result = scatter_along_dim(self, dim, index, src, scatter_mode_from_name(reduce), true, /*write_self=*/true);
@@ -306,7 +306,7 @@ at::Tensor& scatter_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const
     return fill_out(out, scatter_along_dim(self, dim, index, src, scatter_mode_from_name(reduce), true));
 }
 
-at::Tensor& scatter_value_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Scalar& value, c10::string_view reduce, at::Tensor& out)
+at::Tensor& scatter_value_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Scalar& value, std::string_view reduce, at::Tensor& out)
 {
     return fill_out(out, scatter_along_dim(self, dim, index, value_tensor(value, self), scatter_mode_from_name(reduce), true));
 }
@@ -326,7 +326,7 @@ at::Tensor& scatter_reduce_two_out_vulkan(
     int64_t dim,
     const at::Tensor& index,
     const at::Tensor& src,
-    c10::string_view reduce,
+    std::string_view reduce,
     bool include_self,
     at::Tensor& out)
 {
@@ -369,7 +369,7 @@ at::Tensor& index_copy_out_vulkan(const at::Tensor& self, int64_t dim, const at:
     return fill_out(out, index_along_dim(self, dim, index, source, ScatterMode::LAST, true, false));
 }
 
-at::Tensor& index_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, c10::string_view reduce, bool include_self, at::Tensor& out)
+at::Tensor& index_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, std::string_view reduce, bool include_self, at::Tensor& out)
 {
     TORCH_CHECK(reduce == "prod" || reduce == "mean" || reduce == "amax" || reduce == "amin",
         "index_reduce(): Expected reduce to be one of prod, mean, amax or amin but got ", reduce, "."

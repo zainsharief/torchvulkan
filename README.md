@@ -7,7 +7,7 @@
 <p align="center">
   <a href="https://pypi.org/project/torchvulkan/"><img alt="PyPI" src="https://img.shields.io/pypi/v/torchvulkan"></a>
   <a href="https://github.com/zainsharief/torchvulkan/actions/workflows/test_torchvulkan.yml"><img alt="CI" src="https://github.com/zainsharief/torchvulkan/actions/workflows/test_torchvulkan.yml/badge.svg"></a>
-  <img alt="PyTorch 2.15" src="https://img.shields.io/badge/PyTorch-2.15-ee4c2c">
+  <img alt="PyTorch 2.16" src="https://img.shields.io/badge/PyTorch-2.16-ee4c2c">
   <a href="https://github.com/zainsharief/torchvulkan/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg"></a>
 </p>
 
@@ -30,7 +30,7 @@ model(x).sum().backward()
 
 The device works like `cuda`: move tensors and modules with `.to("vulkan")`, select GPUs with `"vulkan:1"`, and use `torch.autocast("vulkan")` for mixed precision.
 
-Wheels are available for Python 3.11–3.15 on Linux and Windows (x86_64) and macOS (Apple Silicon), and require PyTorch 2.15. On macOS, a modified version of MoltenVK is bundled.
+Wheels are available for Python 3.11–3.15 on Linux and Windows (x86_64) and macOS (Apple Silicon), and require PyTorch 2.16. On macOS, a modified version of MoltenVK is bundled.
 
 ## Performance
 

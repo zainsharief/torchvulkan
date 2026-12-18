@@ -330,7 +330,7 @@ SoftmaxGroups softmax_groups(const at::Tensor& coalesced, int64_t dim)
     return {inverse.view(view).expand(values.sizes()), unique.size(0)};
 }
 
-at::Tensor group_reduce(const at::Tensor& values, const SoftmaxGroups& g, c10::string_view reduce, double init)
+at::Tensor group_reduce(const at::Tensor& values, const SoftmaxGroups& g, std::string_view reduce, double init)
 {
     std::vector<int64_t> shape = values.sizes().vec();
     shape[0] = g.count;

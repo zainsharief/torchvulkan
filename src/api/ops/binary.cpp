@@ -390,7 +390,7 @@ at::Tensor threshold_backward_vulkan(const at::Tensor& grad_output, const at::Te
     return binary_op_vulkan(grad_output, self, threshold, BinaryOp::THRESHOLD_BACKWARD, [threshold](const at::Tensor& a, const at::Tensor& b) { return at::threshold_backward(a, b, threshold); });
 }
 
-at::Tensor gelu_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, c10::string_view approximate) {
+at::Tensor gelu_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, std::string_view approximate) {
     auto fallback = [approximate](const at::Tensor& a, const at::Tensor& b) { return at::gelu_backward(a, b, approximate); };
     if (!self.is_floating_point() || (approximate != "none" && approximate != "tanh")) return fallback(grad_output.cpu(), self.cpu()).to(self.device());
     return binary_op_vulkan(grad_output, self, (int)1, approximate == "tanh" ? BinaryOp::GELU_TANH_BACKWARD : BinaryOp::GELU_BACKWARD, fallback);
@@ -660,7 +660,7 @@ at::Tensor& threshold_backward_out_vulkan(const at::Tensor& grad_output, const a
     return fill_out(grad_input, [&] { return threshold_backward_vulkan(grad_output, self, threshold); });
 }
 
-at::Tensor& gelu_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, c10::string_view approximate, at::Tensor& grad_input) {
+at::Tensor& gelu_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, std::string_view approximate, at::Tensor& grad_input) {
     return fill_out(grad_input, [&] { return gelu_backward_vulkan(grad_output, self, approximate); });
 }
 
@@ -999,7 +999,7 @@ std::tuple<at::Tensor&, at::Tensor&> frexp_out_vulkan(const at::Tensor& self, at
     return std::forward_as_tuple(mantissa, exponent);
 }
 
-at::Tensor div_mode_vulkan(const at::Tensor& self, const at::Tensor& other, c10::optional<c10::string_view> rounding_mode)
+at::Tensor div_mode_vulkan(const at::Tensor& self, const at::Tensor& other, c10::optional<std::string_view> rounding_mode)
 {
     if (!rounding_mode.has_value()) return torchvulkan::divide_vulkan(self, other);
     TORCH_CHECK(*rounding_mode == "trunc" || *rounding_mode == "floor",
@@ -1018,7 +1018,7 @@ at::Tensor div_mode_vulkan(const at::Tensor& self, const at::Tensor& other, c10:
     return at::where(at::logical_and(inexact, signs_differ), at::add(floored, 1), floored);
 }
 
-at::Tensor& div_out_mode_vulkan(const at::Tensor& self, const at::Tensor& other, c10::optional<c10::string_view> rounding_mode, at::Tensor& out)
+at::Tensor& div_out_mode_vulkan(const at::Tensor& self, const at::Tensor& other, c10::optional<std::string_view> rounding_mode, at::Tensor& out)
 {
     return fill_out(out, div_mode_vulkan(self, other, rounding_mode));
 }

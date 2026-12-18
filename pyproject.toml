@@ -1,5 +1,5 @@
 [build-system]
-requires = ["torch==2.15.0", "scikit-build-core", "setuptools_scm"]
+requires = ["torch==2.16.0", "scikit-build-core", "setuptools_scm"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -8,7 +8,7 @@ description = "Cross-Platform Vulkan Backend for PyTorch"
 readme = "README.md"
 dynamic = ["version"]
 requires-python = ">=3.11"
-dependencies = ["torch>=2.15.0,<2.16"]
+dependencies = ["torch>=2.16.0,<2.17"]
 license = "MIT"
 license-files = ["LICENSE", "licenses/MoltenVK-LICENSE"]
 authors = [{ name = "Zain Sharief"}]
@@ -42,7 +42,7 @@ test-command = 'python -c "import torchvulkan; print(torchvulkan.__version__)"'
 manylinux-x86_64-image = "manylinux_2_34"
 before-all = "bash .github/scripts/install-toolchain-linux.sh"
 environment-pass = ["SETUPTOOLS_SCM_PRETEND_VERSION_FOR_TORCHVULKAN"]
-environment = { PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cpu", VULKAN_SDK = "/opt/vulkan/x86_64", SLANG_DIR = "/opt/slang/bin", PATH = "/opt/vulkan/x86_64/bin:/opt/slang/bin:$PATH" }
+environment = { PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/cpu", SLANG_DIR = "/opt/slang/bin", PATH = "/opt/slang/bin:$PATH" }
 repair-wheel-command = "auditwheel repair --exclude libtorch.so --exclude libtorch_cpu.so --exclude libtorch_python.so --exclude libtorch_global_deps.so --exclude libc10.so -w {dest_dir} {wheel}"
 
 [tool.cibuildwheel.macos]

@@ -848,7 +848,7 @@ at::Tensor lengths_from(const c10::optional<at::Tensor>& lengths, const c10::opt
 
 at::Tensor segment_reduce_vulkan(
     const at::Tensor& data,
-    c10::string_view reduce,
+    std::string_view reduce,
     const c10::optional<at::Tensor>& lengths_opt,
     const c10::optional<at::Tensor>& indices,
     const c10::optional<at::Tensor>& offsets,
@@ -859,7 +859,8 @@ at::Tensor segment_reduce_vulkan(
     TORCH_CHECK(!indices.has_value() || !indices->defined(), "segment_reduce(): indices based reduction is not supported yet.");
     axis = c10::maybe_wrap_dim(axis, data.dim());
     SegmentLayout s = segment_layout(data, lengths_from(lengths_opt, offsets), axis, unsafe);
-    at::Tensor values = data.reshape({s.rows, s.positions, s.rest});
+    // half and bfloat16 in float32, rounded once, as the CPU's opmath
+    at::Tensor values = data.reshape({s.rows, s.positions, s.rest}).to(reduce_accumulate_dtype(data.scalar_type()));
 
     double identity = 0.0;
     std::string mode;
@@ -873,25 +874,25 @@ at::Tensor segment_reduce_vulkan(
     std::vector<int64_t> grid = {s.rows, s.segments + 1, s.rest};
     at::Tensor out;
     if (initial.has_value()) {
-        at::Tensor start = at::full(grid, *initial, data.options());
+        at::Tensor start = at::full(grid, *initial, values.options());
         if (reduce == "mean") {
             at::Tensor sums = start.scatter_reduce(1, s.ids, values, "sum", /*include_self=*/true);
-            at::Tensor counts = at::clamp_min(s.lengths.to(data.scalar_type()), 1);
+            at::Tensor counts = at::clamp_min(s.lengths.to(values.scalar_type()), 1);
             out = at::where(at::eq(s.lengths, 0), start, at::div(sums, counts));
         } else {
             out = start.scatter_reduce(1, s.ids, values, mode, /*include_self=*/true);
         }
     } else {
-        out = at::full(grid, identity, data.options()).scatter_reduce(1, s.ids, values, mode, /*include_self=*/false);
+        out = at::full(grid, identity, values.options()).scatter_reduce(1, s.ids, values, mode, /*include_self=*/false);
     }
-    return unview(out.narrow(1, 0, s.segments).contiguous().view(s.out_shape));
+    return unview(out.narrow(1, 0, s.segments).to(data.scalar_type()).contiguous().view(s.out_shape));
 }
 
 at::Tensor segment_reduce_backward_vulkan(
     const at::Tensor& grad,
     const at::Tensor& output,
     const at::Tensor& data,
-    c10::string_view reduce,
+    std::string_view reduce,
     const c10::optional<at::Tensor>& lengths_opt,
     const c10::optional<at::Tensor>& offsets,
     int64_t axis,

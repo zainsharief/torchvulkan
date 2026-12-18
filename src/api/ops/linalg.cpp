@@ -944,7 +944,7 @@ at::Tensor ormqr_vulkan(const at::Tensor& input, const at::Tensor& tau, const at
         return column_major((left ? at::matmul(op, c) : at::matmul(c, op)).resolve_conj());
     }
     at::ScalarType dtype = linalg_dtype(other, "torch.ormqr");
-    int64_t batches = other.numel() / std::max<int64_t>(other.size(-1) * other.size(-2), 1);
+    int64_t batches = c10::multiply_integers(batch_shape(other));
     at::Tensor a = batched_copy(input.expand(with_matrix(batch_shape(other), input.size(-2), input.size(-1))), dtype);
     at::Tensor t = tau.to(dtype).unsqueeze(-2).expand(with_matrix(batch_shape(other), 1, tau.size(-1))).reshape({batches, tau.size(-1)}).contiguous();
     at::Tensor c = batched_copy(other, dtype);
@@ -957,7 +957,7 @@ at::Tensor& ormqr_out_vulkan(const at::Tensor& input, const at::Tensor& tau, con
     return fill_out(out, ormqr_vulkan(input, tau, other, left, transpose));
 }
 
-std::tuple<at::Tensor&, at::Tensor&> linalg_qr_out_vulkan(const at::Tensor& A, c10::string_view mode, at::Tensor& Q, at::Tensor& R)
+std::tuple<at::Tensor&, at::Tensor&> linalg_qr_out_vulkan(const at::Tensor& A, std::string_view mode, at::Tensor& Q, at::Tensor& R)
 {
     TORCH_CHECK(mode == "reduced" || mode == "complete" || mode == "r", "qr received unrecognized mode '", mode, "' but expected one of 'reduced' (default), 'r', or 'complete'");
     TORCH_CHECK(A.dim() >= 2, "linalg.qr: The input tensor A must have at least 2 dimensions.");
@@ -1046,7 +1046,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> linalg_svd_out_vulkan(
     const at::Tensor& A,
     bool full_matrices,
     bool compute_uv,
-    c10::optional<c10::string_view> /* driver */,
+    c10::optional<std::string_view> /* driver */,
     at::Tensor& U,
     at::Tensor& S,
     at::Tensor& Vh)
@@ -1059,7 +1059,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> linalg_svd_out_vulkan(
 }
 
 // two-sided Jacobi
-std::tuple<at::Tensor&, at::Tensor&> linalg_eigh_out_vulkan(const at::Tensor& A, c10::string_view uplo, bool compute_v, at::Tensor& eigenvalues, at::Tensor& eigenvectors)
+std::tuple<at::Tensor&, at::Tensor&> linalg_eigh_out_vulkan(const at::Tensor& A, std::string_view uplo, bool compute_v, at::Tensor& eigenvalues, at::Tensor& eigenvectors)
 {
     check_out_dtype(eigenvalues, c10::toRealValueType(A.scalar_type()));
     if (compute_v) check_out_dtype(eigenvectors, A.scalar_type());
@@ -1152,7 +1152,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> linalg_lstsq_out_
     const at::Tensor& self,
     const at::Tensor& b,
     c10::optional<double> rcond,
-    c10::optional<c10::string_view> driver_opt,
+    c10::optional<std::string_view> driver_opt,
     at::Tensor& solution,
     at::Tensor& residuals,
     at::Tensor& rank,
@@ -1166,7 +1166,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> linalg_lstsq_out_
     bool vector_rhs = b.dim() == 1 || (dim_diff == 1 && b.sizes().equals(self.sizes().slice(0, self.dim() - 1)));
     TORCH_CHECK(self.size(-2) == (vector_rhs ? b.size(-1) : b.size(-2)),
         vector_rhs ? "torch.linalg.lstsq: input.size(-2) should match other.size(-1)" : "torch.linalg.lstsq: input.size(-2) should match other.size(-2)");
-    c10::string_view driver = driver_opt.value_or("gelsy");
+    std::string_view driver = driver_opt.value_or("gelsy");
     TORCH_CHECK(driver == "gels" || driver == "gelsy" || driver == "gelsd" || driver == "gelss",
         "torch.linalg.lstsq: parameter `driver` should be one of (gels, gelsy, gelsd, gelss)"
     );
