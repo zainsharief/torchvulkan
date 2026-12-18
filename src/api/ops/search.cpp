@@ -60,7 +60,7 @@ at::Tensor searchsorted_impl(
     const at::Tensor& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter)
 {
     if (side.has_value()) {
@@ -105,7 +105,7 @@ at::Tensor searchsorted_tensor_vulkan(
     const at::Tensor& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter)
 {
     return searchsorted_impl(sorted_sequence, self, out_int32, right, side, sorter);
@@ -116,7 +116,7 @@ at::Tensor& searchsorted_tensor_out_vulkan(
     const at::Tensor& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter,
     at::Tensor& out)
 {
@@ -135,7 +135,7 @@ at::Tensor searchsorted_scalar_vulkan(
     const at::Scalar& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter)
 {
     TORCH_CHECK(sorted_sequence.dim() == 1, "torch.searchsorted(): input value can be a scalar only when boundaries tensor dimension is 1, but we got boundaries tensor dim(",
@@ -149,7 +149,7 @@ at::Tensor& searchsorted_scalar_out_vulkan(
     const at::Scalar& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter,
     at::Tensor& out)
 {

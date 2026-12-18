@@ -1309,12 +1309,12 @@ void assert_async_vulkan(const at::Tensor& self)
     TORCH_CHECK(at::is_nonzero(self), "Expected Tensor with single nonzero value, but got zero");
 }
 
-void assert_async_msg_vulkan(const at::Tensor& self, c10::string_view assert_msg)
+void assert_async_msg_vulkan(const at::Tensor& self, std::string_view assert_msg)
 {
     TORCH_CHECK(at::is_nonzero(self), assert_msg != "" ? assert_msg : "Assertion is failed");
 }
 
-at::Tensor functional_assert_async_msg_vulkan(const at::Tensor& self, c10::string_view assert_msg, const at::Tensor& dep_token)
+at::Tensor functional_assert_async_msg_vulkan(const at::Tensor& self, std::string_view assert_msg, const at::Tensor& dep_token)
 {
     assert_async_msg_vulkan(self, assert_msg);
     return dep_token.clone();

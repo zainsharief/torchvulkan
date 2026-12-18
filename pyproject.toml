@@ -1,5 +1,5 @@
 [build-system]
-requires = ["torch==2.15.0", "scikit-build-core", "setuptools_scm"]
+requires = ["torch==2.16.0", "scikit-build-core", "setuptools_scm"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -8,7 +8,7 @@ description = "Cross-Platform Vulkan Backend for PyTorch"
 readme = "README.md"
 dynamic = ["version"]
 requires-python = ">=3.11"
-dependencies = ["torch>=2.15.0,<2.16"]
+dependencies = ["torch>=2.16.0,<2.17"]
 license = "MIT"
 license-files = ["LICENSE", "licenses/MoltenVK-LICENSE"]
 authors = [{ name = "Zain Sharief"}]

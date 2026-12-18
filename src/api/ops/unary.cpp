@@ -224,7 +224,7 @@ torchvulkan::ComplexParts complex_sgn(const torchvulkan::ComplexParts& z)
     return {at::where(zero, at::zeros_like(z.re), q.re), at::where(zero, at::zeros_like(z.im), q.im)};
 }
 
-at::Tensor gelu_vulkan(const at::Tensor& self, c10::string_view approximate)
+at::Tensor gelu_vulkan(const at::Tensor& self, std::string_view approximate)
 {
     auto fallback = [approximate](const at::Tensor& a) { return at::gelu(a, approximate); };
     if (!self.is_floating_point() || (approximate != "none" && approximate != "tanh")) return fallback(self.cpu()).to(self.device());
@@ -567,7 +567,7 @@ at::Tensor& erfcx_out_vulkan(const at::Tensor& self, at::Tensor& out) { return f
 at::Tensor& log_ndtr_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return log_ndtr_vulkan(self); }); }
 at::Tensor& i0e_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return i0e_vulkan(self); }); }
 at::Tensor& i1e_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return i1e_vulkan(self); }); }
-at::Tensor& gelu_out_vulkan(const at::Tensor& self, c10::string_view approximate, at::Tensor& out) { return fill_out(out, [&] { return gelu_vulkan(self, approximate); }); }
+at::Tensor& gelu_out_vulkan(const at::Tensor& self, std::string_view approximate, at::Tensor& out) { return fill_out(out, [&] { return gelu_vulkan(self, approximate); }); }
 at::Tensor& silu_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return silu_vulkan(self); }); }
 
 } // namespace
