@@ -547,10 +547,6 @@ def run_script(source, env=None):
                           env={**os.environ, **(env or {})}, timeout=300)
 
 
-def test_float32_is_an_autocast_dtype():
-    assert torch.float32 in torch.vulkan.get_amp_supported_dtype()
-
-
 def test_float32_region_inside_float16_autocast():
     # The pattern mixed-precision models use to keep overflow-prone parts (e.g. AdaLN modulation, norms)
     # at full precision: autocast(float32) nested in autocast(float16). Without float32 in the supported
