@@ -26,13 +26,13 @@ struct MatmulPushConstants<T : ITorchVulkan>
 void matmul_simd_main<T : ITorchVulkan, let VEC : int>(
     uint3 li : SV_GroupThreadID,
     uint3 wg : SV_GroupID,
-    uniform MatmulPushConstants<T.Accum> pcs) where T.Accum : __BuiltinArithmeticType
+    uniform MatmulPushConstants<T.Accum> pcs) where T.Accum : ITileScalar
 {
     typealias Acc = T.Accum;
     typealias Epilogue = LinearEpilogue<Acc, Activation<Acc>, AccumMatrix<T>>;
 
-    static groupshared vector<Acc, 4> smemA[TILE_K * (TILE_M / 4 + 1)];
-    static groupshared vector<Acc, VEC> smemB[TILE_K * (TILE_N / VEC)];
+    static groupshared vector<Acc.Shared, 4> smemA[TILE_K * (TILE_M / 4 + 1)];
+    static groupshared vector<Acc.Shared, VEC> smemB[TILE_K * (TILE_N / VEC)];
 
     AccumMatrix<T> a = AccumMatrix<T>(pcs.tensor_a, pcs.strides_A);
     AccumMatrix<T> b = AccumMatrix<T>(pcs.tensor_b, pcs.strides_B);
