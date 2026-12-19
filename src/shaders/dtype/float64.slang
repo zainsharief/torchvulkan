@@ -326,20 +326,23 @@ public struct Float64Emulated : IArithmetic
             if (o.isZero()) return isZero() ? nan() : infinity(negative);
             return zero(negative);
         }
-        // sig / o.sig is in (1/2, 2): 64 quotient bits from 2^0 down to 2^-63
-        uint64_t rem = sig;
-        uint64_t q = 0;
-        [loop] for (int i = 0; i < 64; i++)
+        // sig / o.sig is in (1/2, 2): its quotient bits from 2^0 down to 2^-55, 11 at a time
+        uint64_t b = o.sig;
+        uint64_t q = select(sig >= b, 1ull, 0ull);
+        uint64_t rem = select(sig >= b, sig - b, sig);
+        float scale = 2048.0 / float(b);
+        [ForceUnroll] for (int i = 0; i < 5; i++)
         {
-            q <<= 1;
-            if (rem >= o.sig)
-            {
-                rem -= o.sig;
-                q |= 1;
-            }
-            rem <<= 1;
+            // rem < b < 2^53, so rem * 2^11 fits; the float32 estimate of the next 11 bits is off by at most one, and
+            // the remainder it leaves, wrapping below zero, says which way
+            uint64_t d = uint64_t(uint(float(rem) * scale));
+            uint64_t t = (rem << 11) - d * b;
+            bool under = (t >> 63) != 0;
+            bool over = !under & (t >= b);
+            q = (q << 11) | (d - select(under, 1ull, 0ull) + select(over, 1ull, 0ull));
+            rem = t + select(under, b, 0ull) - select(over, b, 0ull);
         }
-        return rounded(negative, exponent - o.exponent - 63, q, rem != 0);
+        return rounded(negative, exponent - o.exponent - 55, q, rem != 0);
     }
 
     public Float64Emulated squareRoot()
