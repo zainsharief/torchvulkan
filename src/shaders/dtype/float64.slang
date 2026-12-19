@@ -487,6 +487,9 @@ public extension Float64Emulated : ITorchVulkan
 
 Float64Emulated f64Const(uint64_t b) { return Float64Emulated.fromBits(b); }
 Float64Emulated f64ViaF32(float v) { return Float64Emulated.fromF32(v); }
+// a unary op computed in float32; a NaN skips it, as AMD's compiler takes exp's result to have a clear sign bit, so a
+// -NaN from it would decode as a number
+public Float64Emulated viaF32(Float64Emulated a, float r) { return a.isNaN() ? a.quieted() : Float64Emulated.fromF32(r); }
 
 static const uint64_t F64_HALF = 0x3FE0000000000000ull;
 
@@ -597,40 +600,40 @@ public extension Float64Emulated : IDtypeOps
         return f64ViaF32(atan2(a.toF32(), b.toF32()));
     }
 
-    public static Float64Emulated ext_exp(Float64Emulated a) { return f64ViaF32(exp(a.toF32())); }
+    public static Float64Emulated ext_exp(Float64Emulated a) { return viaF32(a, exp(a.toF32())); }
 
     public static Float64Emulated ext_log(Float64Emulated a)
     {
         if (a < zero(false)) return nan();
         if (a.isZero()) return ext_lowest();
-        return f64ViaF32(log(a.toF32()));
+        return viaF32(a, log(a.toF32()));
     }
 
     public static Float64Emulated ext_sqrt(Float64Emulated a) { return a.squareRoot(); }
     public static Float64Emulated ext_reciprocal(Float64Emulated a) { return Float64Emulated(1) / a; }
-    public static Float64Emulated ext_sin(Float64Emulated a) { return f64ViaF32(sin(a.toF32())); }
-    public static Float64Emulated ext_cos(Float64Emulated a) { return f64ViaF32(cos(a.toF32())); }
-    public static Float64Emulated ext_tan(Float64Emulated a) { return f64ViaF32(tan(a.toF32())); }
-    public static Float64Emulated ext_asin(Float64Emulated a) { return f64ViaF32(asin(a.toF32())); }
-    public static Float64Emulated ext_acos(Float64Emulated a) { return f64ViaF32(acos(a.toF32())); }
-    public static Float64Emulated ext_atan(Float64Emulated a) { return f64ViaF32(atan(a.toF32())); }
-    public static Float64Emulated ext_sinh(Float64Emulated a) { return f64ViaF32(sinh(a.toF32())); }
-    public static Float64Emulated ext_cosh(Float64Emulated a) { return f64ViaF32(cosh(a.toF32())); }
-    public static Float64Emulated ext_tanh(Float64Emulated a) { return f64ViaF32(float.ext_tanh(a.toF32())); }
-    public static Float64Emulated ext_exp2(Float64Emulated a) { return f64ViaF32(exp2(a.toF32())); }
+    public static Float64Emulated ext_sin(Float64Emulated a) { return viaF32(a, sin(a.toF32())); }
+    public static Float64Emulated ext_cos(Float64Emulated a) { return viaF32(a, cos(a.toF32())); }
+    public static Float64Emulated ext_tan(Float64Emulated a) { return viaF32(a, tan(a.toF32())); }
+    public static Float64Emulated ext_asin(Float64Emulated a) { return viaF32(a, asin(a.toF32())); }
+    public static Float64Emulated ext_acos(Float64Emulated a) { return viaF32(a, acos(a.toF32())); }
+    public static Float64Emulated ext_atan(Float64Emulated a) { return viaF32(a, atan(a.toF32())); }
+    public static Float64Emulated ext_sinh(Float64Emulated a) { return viaF32(a, sinh(a.toF32())); }
+    public static Float64Emulated ext_cosh(Float64Emulated a) { return viaF32(a, cosh(a.toF32())); }
+    public static Float64Emulated ext_tanh(Float64Emulated a) { return viaF32(a, float.ext_tanh(a.toF32())); }
+    public static Float64Emulated ext_exp2(Float64Emulated a) { return viaF32(a, exp2(a.toF32())); }
 
     public static Float64Emulated ext_log2(Float64Emulated a)
     {
         if (a < zero(false)) return nan();
         if (a.isZero()) return ext_lowest();
-        return f64ViaF32(log2(a.toF32()));
+        return viaF32(a, log2(a.toF32()));
     }
 
     public static Float64Emulated ext_log10(Float64Emulated a)
     {
         if (a < zero(false)) return nan();
         if (a.isZero()) return ext_lowest();
-        return f64ViaF32(log10(a.toF32()));
+        return viaF32(a, log10(a.toF32()));
     }
 
     public static Float64Emulated ext_expm1(Float64Emulated a)
@@ -666,33 +669,33 @@ public extension Float64Emulated : IDtypeOps
 
     public static Float64Emulated ext_rsqrt(Float64Emulated a) { return Float64Emulated(1) / ext_sqrt(a); }
     public static Float64Emulated ext_sigmoid(Float64Emulated a) { return Float64Emulated(1) / (Float64Emulated(1) + ext_exp(a.neg())); }
-    public static Float64Emulated ext_asinh(Float64Emulated a) { return f64ViaF32(asinh(a.toF32())); }
-    public static Float64Emulated ext_acosh(Float64Emulated a) { return f64ViaF32(acosh(a.toF32())); }
+    public static Float64Emulated ext_asinh(Float64Emulated a) { return viaF32(a, asinh(a.toF32())); }
+    public static Float64Emulated ext_acosh(Float64Emulated a) { return viaF32(a, acosh(a.toF32())); }
 
     public static Float64Emulated ext_atanh(Float64Emulated a)
     {
         Float64Emulated m = a.absolute();
         if (m == Float64Emulated(1)) return infinity(a.negative);
         if (m > Float64Emulated(1)) return nan();
-        return f64ViaF32(atanh(a.toF32()));
+        return viaF32(a, atanh(a.toF32()));
     }
 
     public static Float64Emulated ext_deg2rad(Float64Emulated a) { return a * f64Const(0x3F91DF46A0000000ull); }
     public static Float64Emulated ext_rad2deg(Float64Emulated a) { return a * f64Const(0x404CA5DC20000000ull); }
 
-    public static Float64Emulated ext_erf(Float64Emulated a) { return f64ViaF32(float.ext_erf(a.toF32())); }
-    public static Float64Emulated ext_erfc(Float64Emulated a) { return f64ViaF32(float.ext_erfc(a.toF32())); }
-    public static Float64Emulated ext_erfcx(Float64Emulated a) { return f64ViaF32(float.ext_erfcx(a.toF32())); }
-    public static Float64Emulated ext_log_ndtr(Float64Emulated a) { return f64ViaF32(float.ext_log_ndtr(a.toF32())); }
-    public static Float64Emulated ext_erfinv(Float64Emulated a) { return f64ViaF32(float.ext_erfinv(a.toF32())); }
-    public static Float64Emulated ext_sinc(Float64Emulated a) { return f64ViaF32(float.ext_sinc(a.toF32())); }
-    public static Float64Emulated ext_entr(Float64Emulated a) { return f64ViaF32(float.ext_entr(a.toF32())); }
-    public static Float64Emulated ext_lgamma(Float64Emulated a) { return f64ViaF32(float.ext_lgamma(a.toF32())); }
-    public static Float64Emulated ext_digamma(Float64Emulated a) { return f64ViaF32(float.ext_digamma(a.toF32())); }
-    public static Float64Emulated ext_i0(Float64Emulated a) { return f64ViaF32(float.ext_i0(a.toF32())); }
-    public static Float64Emulated ext_i1(Float64Emulated a) { return f64ViaF32(float.ext_i1(a.toF32())); }
-    public static Float64Emulated ext_i0e(Float64Emulated a) { return f64ViaF32(float.ext_i0e(a.toF32())); }
-    public static Float64Emulated ext_i1e(Float64Emulated a) { return f64ViaF32(float.ext_i1e(a.toF32())); }
+    public static Float64Emulated ext_erf(Float64Emulated a) { return viaF32(a, float.ext_erf(a.toF32())); }
+    public static Float64Emulated ext_erfc(Float64Emulated a) { return viaF32(a, float.ext_erfc(a.toF32())); }
+    public static Float64Emulated ext_erfcx(Float64Emulated a) { return viaF32(a, float.ext_erfcx(a.toF32())); }
+    public static Float64Emulated ext_log_ndtr(Float64Emulated a) { return viaF32(a, float.ext_log_ndtr(a.toF32())); }
+    public static Float64Emulated ext_erfinv(Float64Emulated a) { return viaF32(a, float.ext_erfinv(a.toF32())); }
+    public static Float64Emulated ext_sinc(Float64Emulated a) { return viaF32(a, float.ext_sinc(a.toF32())); }
+    public static Float64Emulated ext_entr(Float64Emulated a) { return viaF32(a, float.ext_entr(a.toF32())); }
+    public static Float64Emulated ext_lgamma(Float64Emulated a) { return viaF32(a, float.ext_lgamma(a.toF32())); }
+    public static Float64Emulated ext_digamma(Float64Emulated a) { return viaF32(a, float.ext_digamma(a.toF32())); }
+    public static Float64Emulated ext_i0(Float64Emulated a) { return viaF32(a, float.ext_i0(a.toF32())); }
+    public static Float64Emulated ext_i1(Float64Emulated a) { return viaF32(a, float.ext_i1(a.toF32())); }
+    public static Float64Emulated ext_i0e(Float64Emulated a) { return viaF32(a, float.ext_i0e(a.toF32())); }
+    public static Float64Emulated ext_i1e(Float64Emulated a) { return viaF32(a, float.ext_i1e(a.toF32())); }
 
     public static Float64Emulated ext_hypot(Float64Emulated a, Float64Emulated b)
     {
