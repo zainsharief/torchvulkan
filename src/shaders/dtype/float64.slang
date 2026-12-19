@@ -44,13 +44,12 @@ static const uint64_t F64_ONE53 = 0x0010000000000000ull;  // a significand's lea
 static const int F64_EXP_ZERO = -0x10000;
 static const int F64_EXP_SPECIAL = 0x10000;
 
+// Slang turns ?:, && and || into branches; the arithmetic's common path uses select, & and | to stay straight-line
 uint leadingZeros64(uint64_t x)
 {
     uint hi = uint(x >> 32);
-    if (hi != 0) return 31 - uint(firstbithigh(hi));
     uint lo = uint(x);
-    if (lo != 0) return 63 - uint(firstbithigh(lo));
-    return 64;
+    return select(hi != 0, 31 - uint(firstbithigh(hi)), select(lo != 0, 63 - uint(firstbithigh(lo)), 64u));
 }
 
 public struct Float64Emulated : IArithmetic
@@ -110,11 +109,11 @@ public struct Float64Emulated : IArithmetic
         bool negative = (b & F64_SIGN) != 0;
         int e = int(uint(b >> 52) & 0x7FFu);
         uint64_t f = b & F64_FRAC;
-        if (e == 0x7FF) return make(negative, F64_EXP_SPECIAL, f);
-        if (e != 0) return make(negative, e - 1075, f | F64_ONE53);
-        if (f == 0) return zero(negative);
-        uint shift = leadingZeros64(f) - 11;  // a subnormal, normalized
-        return make(negative, -1074 - int(shift), f << shift);
+        // a subnormal, normalized; zero shifts by 53 and stays 0
+        uint shift = leadingZeros64(f) - 11;
+        uint64_t sig = select(e == 0, f << shift, f | F64_ONE53);
+        int exponent = select(e == 0, select(f == 0, F64_EXP_ZERO, -1074 - int(shift)), e - 1075);
+        return make(negative, select(e == 0x7FF, F64_EXP_SPECIAL, exponent), select(e == 0x7FF, f, sig));
     }
 
     public uint64_t bits()
@@ -131,23 +130,36 @@ public struct Float64Emulated : IArithmetic
     public static Float64Emulated rounded(bool negative, int exp2, uint64_t sig, bool sticky)
     {
         uint lz = leadingZeros64(sig);
-        sig <<= lz;
-        exp2 -= int(lz);
-        // sig's leading one is at bit 63: it is worth 2^lead
+        return roundedTop(negative, exp2 - int(lz), sig << lz, sticky);
+    }
+
+    // rounded, for a sig whose leading one is at bit 63
+    static Float64Emulated roundedTop(bool negative, int exp2, uint64_t sig, bool sticky)
+    {
+        // sig's leading one is worth 2^lead
         int lead = exp2 + 63;
+        if (uint(lead + 1022) > 2044u) return roundedEdge(negative, lead, sig, sticky);
+        uint64_t kept = sig >> 11;
+        bool guard = ((sig >> 10) & 1) != 0;
+        bool rest = sticky | ((sig & 0x3FFull) != 0);
+        kept += select(guard & (rest | ((kept & 1) != 0)), 1ull, 0ull);
+        // rounding up 1.1...1 carries into bit 53
+        uint carry = uint(kept >> 53);
+        return make(negative, exp2 + 11 + int(carry), kept >> carry);
+    }
+
+    // a result in the largest binade, which can round up to infinity, or outside the normal range
+    [noinline]
+    static Float64Emulated roundedEdge(bool negative, int lead, uint64_t sig, bool sticky)
+    {
         if (lead > 1023) return infinity(negative);
         if (lead < -1022) return roundedSubnormal(negative, lead, sig, sticky);
-
         uint64_t kept = sig >> 11;
         bool guard = ((sig >> 10) & 1) != 0;
         bool rest = sticky || (sig & 0x3FFull) != 0;
         if (guard && (rest || (kept & 1) != 0)) kept += 1;
-        if (kept == (F64_ONE53 << 1))
-        {
-            if (lead == 1023) return infinity(negative);
-            return make(negative, exp2 + 12, F64_ONE53);
-        }
-        return make(negative, exp2 + 11, kept);
+        if (kept == (F64_ONE53 << 1)) return infinity(negative);
+        return make(negative, lead - 52, kept);
     }
 
     // below the smallest normal: fewer than 53 bits are kept
@@ -236,24 +248,21 @@ public struct Float64Emulated : IArithmetic
 
     public Float64Emulated add(Float64Emulated o)
     {
-        if (!isNormalized() || !o.isNormalized()) return addSpecial(this, o);
-        Float64Emulated a = this;
-        Float64Emulated b = o;
+        if (!isNormalized() | !o.isNormalized()) return addSpecial(this, o);
         // a has the larger magnitude
-        if (b.exponent > a.exponent || (b.exponent == a.exponent && b.sig > a.sig))
-        {
-            a = o;
-            b = this;
-        }
+        bool swap = (o.exponent > exponent) | ((o.exponent == exponent) & (o.sig > sig));
+        int exponentA = select(swap, o.exponent, exponent);
+        int exponentB = select(swap, exponent, o.exponent);
+        bool negativeA = select(swap, o.negative, negative);
         // 10 spare bits below each significand; what b loses to the alignment is jammed into its lowest bit
-        uint64_t sa = a.sig << 10;
-        uint64_t sb = b.sig << 10;
-        uint shift = uint(a.exponent - b.exponent);
-        if (shift >= 64) sb = 1;
-        else if (shift > 0) sb = (sb >> shift) | (((sb << (64 - shift)) != 0) ? 1ull : 0ull);
-        uint64_t sum = a.negative == b.negative ? sa + sb : sa - sb;
+        uint64_t sa = select(swap, o.sig, sig) << 10;
+        uint64_t sb = select(swap, sig, o.sig) << 10;
+        // sb is below 2^63, so a shift of 63 leaves the same 1 as any larger one
+        uint shift = min(uint(exponentA - exponentB), 63u);
+        sb = (sb >> shift) | select((sb & ((1ull << shift) - 1)) != 0, 1ull, 0ull);
+        uint64_t sum = select(negative == o.negative, sa + sb, sa - sb);
         if (sum == 0) return zero(false);  // x - x is +0
-        return rounded(a.negative, a.exponent - 10, sum, false);
+        return rounded(negativeA, exponentA - 10, sum, false);
     }
 
     [noinline]
@@ -275,18 +284,7 @@ public struct Float64Emulated : IArithmetic
 
     public Float64Emulated mul(Float64Emulated o)
     {
-        bool negative = this.negative != o.negative;
-        if (!isNormalized() || !o.isNormalized())
-        {
-            if (isNaN()) return quieted();
-            if (o.isNaN()) return o.quieted();
-            if (isInf() || o.isInf())
-            {
-                if (isZero() || o.isZero()) return nan();  // inf * 0
-                return infinity(negative);
-            }
-            return zero(negative);
-        }
+        if (!isNormalized() | !o.isNormalized()) return mulSpecial(this, o);
         // the 106-bit product from 32-bit halves
         uint64_t a0 = sig & 0xFFFFFFFFull, a1 = sig >> 32;
         uint64_t b0 = o.sig & 0xFFFFFFFFull, b1 = o.sig >> 32;
@@ -294,11 +292,26 @@ public struct Float64Emulated : IArithmetic
         uint64_t lo = a0 * b0;
         uint64_t hi = a1 * b1 + (mid >> 32);
         uint64_t lo2 = lo + (mid << 32);
-        if (lo2 < lo) hi += 1;
-        // its top 64 bits, the rest as sticky
+        hi += select(lo2 < lo, 1ull, 0ull);
+        // its top 64 bits, the rest as sticky; the product of two significands has its leading one at bit 63 or 62
         uint64_t top = (hi << 22) | (lo2 >> 42);
         bool sticky = (lo2 & ((1ull << 42) - 1)) != 0;
-        return rounded(negative, exponent + o.exponent + 42, top, sticky);
+        uint low = uint(top >> 63) ^ 1u;
+        return roundedTop(negative != o.negative, exponent + o.exponent + 42 - int(low), top << low, sticky);
+    }
+
+    [noinline]
+    static Float64Emulated mulSpecial(Float64Emulated a, Float64Emulated b)
+    {
+        bool negative = a.negative != b.negative;
+        if (a.isNaN()) return a.quieted();
+        if (b.isNaN()) return b.quieted();
+        if (a.isInf() || b.isInf())
+        {
+            if (a.isZero() || b.isZero()) return nan();  // inf * 0
+            return infinity(negative);
+        }
+        return zero(negative);
     }
 
     public Float64Emulated div(Float64Emulated o)
