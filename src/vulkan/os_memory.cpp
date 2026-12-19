@@ -19,7 +19,47 @@
 #include "os_memory.h"
 
 #include <algorithm>
+#include <cinttypes>
+#include <cstdio>
 #include <cstring>
+
+#ifdef _WIN32
+
+// the OS's own count of the machine's physical memory: what it has, and what a new allocation
+// can still take without the machine having to page
+SystemMemory querySystemMemory()
+{
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    SystemMemory memory;
+    if (GlobalMemoryStatusEx(&status)) {
+        memory.total = status.ullTotalPhys;
+        memory.available = status.ullAvailPhys;
+    }
+    return memory;
+}
+
+#elif defined(__linux__)
+
+// /proc/meminfo: MemTotal and MemAvailable, in kB
+SystemMemory querySystemMemory()
+{
+    SystemMemory memory;
+    std::ifstream file("/proc/meminfo");
+    std::string line;
+    while (std::getline(file, line)) {
+        uint64_t value = 0;
+        if (std::sscanf(line.c_str(), "MemTotal: %" SCNu64 " kB", &value) == 1) memory.total = value * 1024;
+        else if (std::sscanf(line.c_str(), "MemAvailable: %" SCNu64 " kB", &value) == 1) memory.available = value * 1024;
+    }
+    return memory;
+}
+
+#else
+
+SystemMemory querySystemMemory() { return SystemMemory(); }
+
+#endif
 
 #ifdef _WIN32
 
