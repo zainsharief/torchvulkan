@@ -261,7 +261,6 @@ double VulkanShaderManager::getTimestamp(
         if (run > 0) device->device_table.vkCmdPipelineBarrier2(cmd, &betweenDep);
         device->device_table.vkCmdDispatch(cmd, op.groupX, op.groupY, op.groupZ);
     }
-    device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, 1);
 
     VkMemoryBarrier2 after{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     after.srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -275,14 +274,25 @@ double VulkanShaderManager::getTimestamp(
 
     VK_CHECK(device->device_table.vkEndCommandBuffer(cmd));
 
+    // The end timestamp goes in a submission of its own: NVIDIA's 620 drivers (Windows and Linux) write a timestamp
+    // recorded after a dispatch once the dispatch's last workgroup has launched, not finished, so small grids read ~1 us.
+    VkCommandBuffer end_cmd = device->cache.allocateCommandBuffer();
+    device->device_table.vkCmdWriteTimestamp2(end_cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, 1);
+    VK_CHECK(device->device_table.vkEndCommandBuffer(end_cmd));
+
     VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd;
+    VkSubmitInfo endSubmitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    endSubmitInfo.commandBufferCount = 1;
+    endSubmitInfo.pCommandBuffers = &end_cmd;
 
     VkFence fence = device->cache.allocateFence();
-    VkResult submit_result = device->device_table.vkQueueSubmit(device->computeQueue, 1, &submitInfo, fence);
+    VkResult submit_result = device->device_table.vkQueueSubmit(device->computeQueue, 1, &submitInfo, VK_NULL_HANDLE);
+    if (submit_result == VK_SUCCESS) submit_result = device->device_table.vkQueueSubmit(device->computeQueue, 1, &endSubmitInfo, fence);
     if (submit_result != VK_SUCCESS) {
         device->cache.deleteCommandBuffer(cmd);
+        device->cache.deleteCommandBuffer(end_cmd);
         device->cache.deleteFence(fence);
         TORCH_CHECK(submit_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). It may have run out of memory, or a shader ran past the GPU watchdog timeout.");
         TORCH_CHECK(false, "torchvulkan [ERROR]: vkQueueSubmit failed with VkResult ", submit_result, ".");
@@ -292,6 +302,7 @@ double VulkanShaderManager::getTimestamp(
     TORCH_CHECK(wait_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). It may have run out of memory, or a shader ran past the GPU watchdog timeout.");
     TORCH_CHECK(wait_result == VK_SUCCESS, "torchvulkan [ERROR]: Wait for fence failed with VkResult ", wait_result, ".");
     device->cache.deleteCommandBuffer(cmd);
+    device->cache.deleteCommandBuffer(end_cmd);
     device->cache.deleteFence(fence);
     metadata_offset = 0;
 
