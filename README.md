@@ -113,7 +113,7 @@ torchvulkan.__version__               # package version
 
 - `torch.compile` works with `backend="aot_eager"` but not Inductor
 - No `torch.distributed` backend
-- `float64` needs device support; transcendentals are computed in `float32`
+- `float64` on a device without native support is emulated: exact but much slower (a warning says so); transcendentals are computed in `float32`
 
 ## Building from source
 
