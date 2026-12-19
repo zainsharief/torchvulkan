@@ -1,5 +1,7 @@
 module eig;
 
+import core.real;
+
 [[vk::constant_id(0)]] public const uint WG_x = 0;
 
 public struct EigPushConstants
@@ -13,23 +15,23 @@ public struct EigPushConstants
     public uint n;
 }
 
-T ld<T : __BuiltinFloatingPointType>(T* p, int64_t i) { return p[max(i, int64_t(0))]; }
+T ld<T : IReal>(Elements<T> p, int64_t i) { return p[max(i, int64_t(0))]; }
 
-void st<T : __BuiltinFloatingPointType>(T* p, int64_t i, T x)
+void st<T : IReal>(Elements<T> p, int64_t i, T x)
 {
     AllMemoryBarrierWithGroupSync();
     p[i] = x;
 }
 
-struct Work<T : __BuiltinFloatingPointType>
+struct Work<T : IReal>
 {
-    T* h;
-    T* v;
-    T* d;
-    T* e;
-    T* tau;
-    T* scale;
-    T* scratch;
+    Elements<T> h;
+    Elements<T> v;
+    Elements<T> d;
+    Elements<T> e;
+    Elements<T> tau;
+    Elements<T> scale;
+    Elements<T> scratch;
     int nn;
 
     T H(int i, int j) { return ld<T>(h, int64_t(i) * nn + j); }
@@ -60,27 +62,27 @@ struct Work<T : __BuiltinFloatingPointType>
     }
 }
 
-T ulpOf<T : __BuiltinFloatingPointType>() { return (sizeof(T) == 8) ? T(2.220446049250313e-16) : T(1.1920928955078125e-07); }
-T safeMinimum<T : __BuiltinFloatingPointType>() { return (sizeof(T) == 8) ? T(2.2250738585072014e-308) : T(1.1754943508222875e-38); }
+T ulpOf<T : IReal>() { return (T.isFloat64()) ? T(2.220446049250313e-16) : T(1.1920928955078125e-07); }
+T safeMinimum<T : IReal>() { return (T.isFloat64()) ? T(2.2250738585072014e-308) : T(1.1754943508222875e-38); }
 
 // Fortran's SIGN(a, b)
-T fsign<T : __BuiltinFloatingPointType>(T a, T b) { return (b >= T(0)) ? abs(a) : -abs(a); }
+T fsign<T : IReal>(T a, T b) { return (b >= T(0)) ? T.ext_abs(a) : -T.ext_abs(a); }
 
 // LAPACK's dlapy2
-T lapy2<T : __BuiltinFloatingPointType>(T x, T y)
+T lapy2<T : IReal>(T x, T y)
 {
-    T w = max(abs(x), abs(y));
-    T z = min(abs(x), abs(y));
+    T w = T.realMax(T.ext_abs(x), T.ext_abs(y));
+    T z = T.realMin(T.ext_abs(x), T.ext_abs(y));
     if (z == T(0)) return w;
     T q = z / w;
-    return w * sqrt(T(1) + q * q);
+    return w * T.ext_sqrt(T(1) + q * q);
 }
 
 // one step of the reference dnrm2's scaled sum of squares
-void nrm2Step<T : __BuiltinFloatingPointType>(T x, inout T scale, inout T ssq)
+void nrm2Step<T : IReal>(T x, inout T scale, inout T ssq)
 {
     if (x == T(0)) return;
-    T ax = abs(x);
+    T ax = T.ext_abs(x);
     if (scale < ax)
     {
         T q = scale / ax;
@@ -95,11 +97,11 @@ void nrm2Step<T : __BuiltinFloatingPointType>(T x, inout T scale, inout T ssq)
 }
 
 // JAMA's cdiv
-void cdiv<T : __BuiltinFloatingPointType>(T xr, T xi, T yr, T yi, out T cr, out T ci)
+void cdiv<T : IReal>(T xr, T xi, T yr, T yi, out T cr, out T ci)
 {
     T r;
     T dd;
-    if (abs(yr) > abs(yi))
+    if (T.ext_abs(yr) > T.ext_abs(yi))
     {
         r = yi / yr;
         dd = yr + r * yi;
@@ -116,7 +118,7 @@ void cdiv<T : __BuiltinFloatingPointType>(T xr, T xi, T yr, T yi, out T cr, out 
 }
 
 // LAPACK's dgebal with JOB = 'B': permutations that isolate eigenvalues, then power-of-2 scaling; returns ilo, ihi
-void exchange<T : __BuiltinFloatingPointType>(inout Work<T> w, int j, int m, int k, int l)
+void exchange<T : IReal>(inout Work<T> w, int j, int m, int k, int l)
 {
     st<T>(w.scale, m - 1, T(j));
     if (j == m) return;
@@ -124,7 +126,7 @@ void exchange<T : __BuiltinFloatingPointType>(inout Work<T> w, int j, int m, int
     for (int i = k; i <= w.nn; i++) w.swapA(j, i, m, i);
 }
 
-int2 gebal<T : __BuiltinFloatingPointType>(inout Work<T> w)
+int2 gebal<T : IReal>(inout Work<T> w)
 {
     int n = w.nn;
     int k = 1;
@@ -194,18 +196,18 @@ int2 gebal<T : __BuiltinFloatingPointType>(inout Work<T> w)
                 nrm2Step<T>(w.A(j, i), cs, cq);
                 nrm2Step<T>(w.A(i, j), rs, rq);
             }
-            c = cs * sqrt(cq);
-            r = rs * sqrt(rq);
+            c = cs * T.ext_sqrt(cq);
+            r = rs * T.ext_sqrt(rq);
             T ca = T(0);
-            for (int j = 1; j <= l; j++) ca = max(ca, abs(w.A(j, i)));
+            for (int j = 1; j <= l; j++) ca = T.realMax(ca, T.ext_abs(w.A(j, i)));
             T ra = T(0);
-            for (int j = k; j <= n; j++) ra = max(ra, abs(w.A(i, j)));
+            for (int j = k; j <= n; j++) ra = T.realMax(ra, T.ext_abs(w.A(i, j)));
             if (c == T(0) || r == T(0)) continue;
 
             T g = r / sclfac;
             T f = T(1);
             T s = c + r;
-            while (c < g && max(f, max(c, ca)) < sfmax2 && min(r, min(g, ra)) > sfmin2)
+            while (c < g && T.realMax(f, T.realMax(c, ca)) < sfmax2 && T.realMin(r, T.realMin(g, ra)) > sfmin2)
             {
                 f = f * sclfac;
                 c = c * sclfac;
@@ -215,7 +217,7 @@ int2 gebal<T : __BuiltinFloatingPointType>(inout Work<T> w)
                 ra = ra / sclfac;
             }
             g = c / sclfac;
-            while (g >= r && max(r, ra) < sfmax2 && min(min(f, c), min(g, ca)) > sfmin2)
+            while (g >= r && T.realMax(r, ra) < sfmax2 && T.realMin(T.realMin(f, c), T.realMin(g, ca)) > sfmin2)
             {
                 f = f / sclfac;
                 c = c / sclfac;
@@ -239,7 +241,7 @@ int2 gebal<T : __BuiltinFloatingPointType>(inout Work<T> w)
 }
 
 // LAPACK's dgehd2 on rows and columns ilo..ihi, then dorghr's Q into Z
-void gehd2<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
+void gehd2<T : IReal>(inout Work<T> w, int ilo, int ihi)
 {
     int n = w.nn;
     for (int i = ilo; i < ihi; i++)
@@ -248,7 +250,7 @@ void gehd2<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
         T alpha = w.A(i + 1, i);
         T xs = T(0), xq = T(1);
         for (int r = i + 2; r <= ihi; r++) nrm2Step<T>(w.A(r, i), xs, xq);
-        T xnorm = xs * sqrt(xq);
+        T xnorm = xs * T.ext_sqrt(xq);
         T tau = T(0);
         T beta = alpha;
         if (xnorm != T(0))
@@ -303,7 +305,7 @@ void gehd2<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
 }
 
 // LAPACK's dlanv2: the Schur factorization of a real 2x2 block in standard form
-void lanv2<T : __BuiltinFloatingPointType>(inout T a, inout T b, inout T c, inout T d, out T rt1r, out T rt1i, out T rt2r, out T rt2i, out T cs, out T sn)
+void lanv2<T : IReal>(inout T a, inout T b, inout T c, inout T d, out T rt1r, out T rt1i, out T rt2r, out T rt2i, out T cs, out T sn)
 {
     T eps = ulpOf<T>();
     if (c == T(0))
@@ -330,14 +332,14 @@ void lanv2<T : __BuiltinFloatingPointType>(inout T a, inout T b, inout T c, inou
     {
         T temp = a - d;
         T p = T(0.5) * temp;
-        T bcmax = max(abs(b), abs(c));
-        T bcmis = min(abs(b), abs(c)) * fsign<T>(T(1), b) * fsign<T>(T(1), c);
-        T scale = max(abs(p), bcmax);
+        T bcmax = T.realMax(T.ext_abs(b), T.ext_abs(c));
+        T bcmis = T.realMin(T.ext_abs(b), T.ext_abs(c)) * fsign<T>(T(1), b) * fsign<T>(T(1), c);
+        T scale = T.realMax(T.ext_abs(p), bcmax);
         T z = (p / scale) * p + (bcmax / scale) * bcmis;
         if (z >= T(4) * eps)
         {
             // real eigenvalues
-            z = p + fsign<T>(sqrt(scale) * sqrt(z), p);
+            z = p + fsign<T>(T.ext_sqrt(scale) * T.ext_sqrt(z), p);
             a = d + z;
             d = d - (bcmax / z) * bcmis;
             T tau = lapy2<T>(c, z);
@@ -351,7 +353,7 @@ void lanv2<T : __BuiltinFloatingPointType>(inout T a, inout T b, inout T c, inou
             // complex or nearly equal real eigenvalues: make the diagonal equal
             T sigma = b + c;
             T tau = lapy2<T>(sigma, temp);
-            cs = sqrt(T(0.5) * (T(1) + abs(sigma) / tau));
+            cs = T.ext_sqrt(T(0.5) * (T(1) + T.ext_abs(sigma) / tau));
             sn = -(p / (tau * cs)) * fsign<T>(T(1), sigma);
             T aa = a * cs + b * sn;
             T bb = -a * sn + b * cs;
@@ -371,10 +373,10 @@ void lanv2<T : __BuiltinFloatingPointType>(inout T a, inout T b, inout T c, inou
                     if (fsign<T>(T(1), b) == fsign<T>(T(1), c))
                     {
                         // real eigenvalues: reduce to upper triangular
-                        T sab = sqrt(abs(b));
-                        T sac = sqrt(abs(c));
+                        T sab = T.ext_sqrt(T.ext_abs(b));
+                        T sac = T.ext_sqrt(T.ext_abs(c));
                         p = fsign<T>(sab * sac, c);
-                        tau = T(1) / sqrt(abs(b + c));
+                        tau = T(1) / T.ext_sqrt(T.ext_abs(b + c));
                         a = temp + p;
                         d = temp - p;
                         b = b - c;
@@ -406,13 +408,13 @@ void lanv2<T : __BuiltinFloatingPointType>(inout T a, inout T b, inout T c, inou
     }
     else
     {
-        rt1i = sqrt(abs(b)) * sqrt(abs(c));
+        rt1i = T.ext_sqrt(T.ext_abs(b)) * T.ext_sqrt(T.ext_abs(c));
         rt2i = -rt1i;
     }
 }
 
 // LAPACK's dlahqr with WANTT and WANTZ: the real Schur form of the Hessenberg rows ilo..ihi, eigenvalues into d, e
-void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
+void lahqr<T : IReal>(inout Work<T> w, int ilo, int ihi)
 {
     int n = w.nn;
     for (int i = 1; i < ilo; i++) { st<T>(w.d, i - 1, w.A(i, i)); st<T>(w.e, i - 1, T(0)); }
@@ -449,24 +451,24 @@ void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
             int k = i;
             for (; k > l; k--)
             {
-                T sub = abs(w.A(k, k - 1));
+                T sub = T.ext_abs(w.A(k, k - 1));
                 if (sub <= smlnum) break;
-                T tst = abs(w.A(k - 1, k - 1)) + abs(w.A(k, k));
+                T tst = T.ext_abs(w.A(k - 1, k - 1)) + T.ext_abs(w.A(k, k));
                 if (tst == T(0))
                 {
-                    if (k - 2 >= ilo) tst = tst + abs(w.A(k - 1, k - 2));
-                    if (k + 1 <= ihi) tst = tst + abs(w.A(k + 1, k));
+                    if (k - 2 >= ilo) tst = tst + T.ext_abs(w.A(k - 1, k - 2));
+                    if (k + 1 <= ihi) tst = tst + T.ext_abs(w.A(k + 1, k));
                 }
                 if (sub <= ulp * tst)
                 {
-                    T up = abs(w.A(k - 1, k));
-                    T ab = max(sub, up);
-                    T ba = min(sub, up);
-                    T gap = abs(w.A(k - 1, k - 1) - w.A(k, k));
-                    T aa = max(abs(w.A(k, k)), gap);
-                    T bb = min(abs(w.A(k, k)), gap);
+                    T up = T.ext_abs(w.A(k - 1, k));
+                    T ab = T.realMax(sub, up);
+                    T ba = T.realMin(sub, up);
+                    T gap = T.ext_abs(w.A(k - 1, k - 1) - w.A(k, k));
+                    T aa = T.realMax(T.ext_abs(w.A(k, k)), gap);
+                    T bb = T.realMin(T.ext_abs(w.A(k, k)), gap);
                     T s = aa + ab;
-                    if (ba * (ab / s) <= max(smlnum, ulp * (bb * (aa / s)))) break;
+                    if (ba * (ab / s) <= T.realMax(smlnum, ulp * (bb * (aa / s)))) break;
                 }
             }
             l = k;
@@ -483,7 +485,7 @@ void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
             bool exceptionalL = kdefl % 20 != 0 && kdefl % 10 == 0;
             if (exceptionalI)
             {
-                T s = abs(w.A(i, i - 1)) + abs(w.A(i - 1, i - 2));
+                T s = T.ext_abs(w.A(i, i - 1)) + T.ext_abs(w.A(i - 1, i - 2));
                 h11 = T(0.75) * s + w.A(i, i);
                 h12 = T(-0.4375) * s;
                 h21 = s;
@@ -491,7 +493,7 @@ void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
             }
             else if (exceptionalL)
             {
-                T s = abs(w.A(l + 1, l)) + abs(w.A(l + 2, l + 1));
+                T s = T.ext_abs(w.A(l + 1, l)) + T.ext_abs(w.A(l + 2, l + 1));
                 h11 = T(0.75) * s + w.A(l, l);
                 h12 = T(-0.4375) * s;
                 h21 = s;
@@ -505,7 +507,7 @@ void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
                 h22 = w.A(i, i);
             }
             T rt1r = T(0), rt1i = T(0), rt2r = T(0), rt2i = T(0);
-            T s = abs(h11) + abs(h12) + abs(h21) + abs(h22);
+            T s = T.ext_abs(h11) + T.ext_abs(h12) + T.ext_abs(h21) + T.ext_abs(h22);
             if (s != T(0))
             {
                 h11 = h11 / s;
@@ -514,7 +516,7 @@ void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
                 h22 = h22 / s;
                 T tr = (h11 + h22) / T(2);
                 T det = (h11 - tr) * (h22 - tr) - h12 * h21;
-                T rtdisc = sqrt(abs(det));
+                T rtdisc = T.ext_sqrt(T.ext_abs(det));
                 if (det >= T(0))
                 {
                     rt1r = tr * s;
@@ -526,7 +528,7 @@ void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
                 {
                     rt1r = tr + rtdisc;
                     rt2r = tr - rtdisc;
-                    if (abs(rt1r - h22) <= abs(rt2r - h22))
+                    if (T.ext_abs(rt1r - h22) <= T.ext_abs(rt2r - h22))
                     {
                         rt1r = rt1r * s;
                         rt2r = rt1r;
@@ -546,18 +548,18 @@ void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
             {
                 T hmm = w.A(m, m);
                 T h21s = w.A(m + 1, m);
-                T sm = abs(hmm - rt2r) + abs(rt2i) + abs(h21s);
+                T sm = T.ext_abs(hmm - rt2r) + T.ext_abs(rt2i) + T.ext_abs(h21s);
                 h21s = w.A(m + 1, m) / sm;
                 v1 = h21s * w.A(m, m + 1) + (hmm - rt1r) * ((hmm - rt2r) / sm) - rt1i * (rt2i / sm);
                 v2 = h21s * (hmm + w.A(m + 1, m + 1) - rt1r - rt2r);
                 v3 = h21s * w.A(m + 2, m + 1);
-                sm = abs(v1) + abs(v2) + abs(v3);
+                sm = T.ext_abs(v1) + T.ext_abs(v2) + T.ext_abs(v3);
                 v1 = v1 / sm;
                 v2 = v2 / sm;
                 v3 = v3 / sm;
                 if (m == l) break;
-                T h00 = abs(w.A(m, m - 1)) * (abs(v2) + abs(v3));
-                T h01 = ulp * abs(v1) * (abs(w.A(m - 1, m - 1)) + abs(hmm) + abs(w.A(m + 1, m + 1)));
+                T h00 = T.ext_abs(w.A(m, m - 1)) * (T.ext_abs(v2) + T.ext_abs(v3));
+                T h01 = ulp * T.ext_abs(v1) * (T.ext_abs(w.A(m - 1, m - 1)) + T.ext_abs(hmm) + T.ext_abs(w.A(m + 1, m + 1)));
                 if (h00 <= h01) break;
             }
 
@@ -576,7 +578,7 @@ void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
                 T xs = T(0), xq = T(1);
                 nrm2Step<T>(x2, xs, xq);
                 if (nr == 3) nrm2Step<T>(x3, xs, xq);
-                T xnorm = xs * sqrt(xq);
+                T xnorm = xs * T.ext_sqrt(xq);
                 T t1 = T(0);
                 T beta = x1;
                 if (xnorm != T(0))
@@ -697,7 +699,7 @@ void lahqr<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
 }
 
 // JAMA's hqr2 back substitution: the eigenvectors of the quasi-triangular H, then back-transformed by V
-void backSubstitute<T : __BuiltinFloatingPointType>(inout Work<T> w, T norm)
+void backSubstitute<T : IReal>(inout Work<T> w, T norm)
 {
     int nn = w.nn;
     int n;
@@ -741,10 +743,10 @@ void backSubstitute<T : __BuiltinFloatingPointType>(inout Work<T> w, T norm)
                         q = di * di + ei * ei;
                         t = (x * s - z * r) / q;
                         w.setH(i, n, t);
-                        if (abs(x) > abs(z)) w.setH(i + 1, n, (-r - ww * t) / x);
+                        if (T.ext_abs(x) > T.ext_abs(z)) w.setH(i + 1, n, (-r - ww * t) / x);
                         else w.setH(i + 1, n, (-s - y * t) / z);
                     }
-                    t = abs(w.H(i, n));
+                    t = T.ext_abs(w.H(i, n));
                     if ((eps * t) * t > T(1))
                     {
                         for (int j = i; j <= n; j++) w.setH(j, n, w.H(j, n) / t);
@@ -758,7 +760,7 @@ void backSubstitute<T : __BuiltinFloatingPointType>(inout Work<T> w, T norm)
             T cr;
             T ci;
             // dtrevc's start on lanv2's standard block [p b; c p]: (1, i |q| / b), or (-|q| / c, i)
-            if (abs(w.H(n, n - 1)) > abs(w.H(n - 1, n)))
+            if (T.ext_abs(w.H(n, n - 1)) > T.ext_abs(w.H(n - 1, n)))
             {
                 T below = w.H(n, n - 1);
                 T corner = w.H(n, n);
@@ -808,13 +810,13 @@ void backSubstitute<T : __BuiltinFloatingPointType>(inout Work<T> w, T norm)
                         T ei = ld<T>(w.e, i);
                         T vr = di * di + ei * ei - q * q;
                         T vi = di * T(2) * q;
-                        if (vr == T(0) && vi == T(0)) vr = eps * norm * (abs(ww) + abs(q) + abs(x) + abs(y) + abs(z));
+                        if (vr == T(0) && vi == T(0)) vr = eps * norm * (T.ext_abs(ww) + T.ext_abs(q) + T.ext_abs(x) + T.ext_abs(y) + T.ext_abs(z));
                         cdiv<T>(x * r - z * ra + q * sa, x * s - z * sa - q * ra, vr, vi, cr, ci);
                         w.setH(i, n - 1, cr);
                         w.setH(i, n, ci);
                         T re = w.H(i, n - 1);
                         T im = w.H(i, n);
-                        if (abs(x) > (abs(z) + abs(q)))
+                        if (T.ext_abs(x) > (T.ext_abs(z) + T.ext_abs(q)))
                         {
                             w.setH(i + 1, n - 1, (-ra - ww * re + q * im) / x);
                             w.setH(i + 1, n, (-sa - ww * im - q * re) / x);
@@ -826,7 +828,7 @@ void backSubstitute<T : __BuiltinFloatingPointType>(inout Work<T> w, T norm)
                             w.setH(i + 1, n, ci);
                         }
                     }
-                    t = max(abs(w.H(i, n - 1)), abs(w.H(i, n)));
+                    t = T.realMax(T.ext_abs(w.H(i, n - 1)), T.ext_abs(w.H(i, n)));
                     if ((eps * t) * t > T(1))
                     {
                         for (int j = i; j <= n; j++)
@@ -853,7 +855,7 @@ void backSubstitute<T : __BuiltinFloatingPointType>(inout Work<T> w, T norm)
 
 
 // LAPACK's dgebak: undo gebal's scaling and permutations on the eigenvector rows
-void gebak<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
+void gebak<T : IReal>(inout Work<T> w, int ilo, int ihi)
 {
     int n = w.nn;
     for (int i = ilo; i <= ihi; i++)
@@ -866,27 +868,27 @@ void gebak<T : __BuiltinFloatingPointType>(inout Work<T> w, int ilo, int ihi)
         int i = ii;
         if (i >= ilo && i <= ihi) continue;
         if (i < ilo) i = ilo - ii;
-        int k = int(ld<T>(w.scale, i - 1).toFloat());
+        int k = int(ld<T>(w.scale, i - 1).toF32());
         if (k == i) continue;
         for (int j = 1; j <= n; j++) w.swapZ(i, j, k, j);
     }
 }
 
 // LAPACK's dgeev path (gebal, gehrd, hseqr), so eigenvalues come out in the CPU's order
-void eigKernel<T : __BuiltinFloatingPointType>(uint64_t idx, EigPushConstants pcs)
+void eigKernel<T : IReal>(uint64_t idx, EigPushConstants pcs)
 {
     if (idx >= pcs.count) return;
     int n = int(pcs.n);
     int64_t matrix = int64_t(idx) * n * n;
     int64_t vector = int64_t(idx) * n;
     Work<T> w;
-    w.h = (T*)pcs.h + matrix;
-    w.v = (T*)pcs.v + matrix;
-    w.d = (T*)pcs.d + vector;
-    w.e = (T*)pcs.e + vector;
-    w.tau = (T*)pcs.ort + int64_t(idx) * (2 * n + 2);
-    w.scale = w.tau + n;
-    w.scratch = w.scale + n;
+    w.h = Elements<T>(pcs.h, matrix);
+    w.v = Elements<T>(pcs.v, matrix);
+    w.d = Elements<T>(pcs.d, vector);
+    w.e = Elements<T>(pcs.e, vector);
+    w.tau = Elements<T>(pcs.ort, int64_t(idx) * (2 * n + 2));
+    w.scale = w.tau.offset(n);
+    w.scratch = w.scale.offset(n);
     w.nn = n;
     for (int i = 0; i < n; i++)
     {
@@ -899,7 +901,7 @@ void eigKernel<T : __BuiltinFloatingPointType>(uint64_t idx, EigPushConstants pc
     gehd2<T>(w, range.x, range.y);
     T norm = T(0);
     for (int i = 0; i < n; i++)
-        for (int j = max(i - 1, 0); j < n; j++) norm = norm + abs(w.H(i, j));
+        for (int j = max(i - 1, 0); j < n; j++) norm = norm + T.ext_abs(w.H(i, j));
     lahqr<T>(w, range.x, range.y);
     backSubstitute<T>(w, norm);
     gebak<T>(w, range.x, range.y);
@@ -907,7 +909,7 @@ void eigKernel<T : __BuiltinFloatingPointType>(uint64_t idx, EigPushConstants pc
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void eig_main<T : __BuiltinFloatingPointType>(
+void eig_main<T : IReal>(
     uint3 gi : SV_DispatchThreadID,
     uniform EigPushConstants pcs)
 {

@@ -1,5 +1,7 @@
 module lu;
 
+import core.real;
+
 [[vk::constant_id(0)]] public const uint WG_x = 0;
 
 public struct LuPushConstants
@@ -11,13 +13,13 @@ public struct LuPushConstants
 }
 
 // LAPACK's dgetf2
-void luKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, LuPushConstants pcs)
+void luKernel<T : IReal>(uint b, uint lane, LuPushConstants pcs)
 {
     static groupshared int pivot_row;
     int m = int(pcs.m);
     int n = int(pcs.n);
     int steps = min(m, n);
-    T* a = (T*)pcs.a + int64_t(b) * m * n;
+    Elements<T> a = Elements<T>(pcs.a, int64_t(b) * m * n);
     int* pivots = (int*)pcs.pivots + int64_t(b) * steps;
 
     for (int j = 0; j < steps; j++)
@@ -25,11 +27,11 @@ void luKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, LuPushConstants
         if (lane == 0)
         {
             int best = j;
-            T best_value = abs(a[j * n + j]);
+            T best_value = T.ext_abs(a[j * n + j]);
             for (int i = j + 1; i < m; i++)
             {
-                T v = abs(a[i * n + j]);
-                if (v > best_value || (isnan(v) && !isnan(best_value)))
+                T v = T.ext_abs(a[i * n + j]);
+                if (v > best_value || (T.ext_isnan(v) && !T.ext_isnan(best_value)))
                 {
                     best = i;
                     best_value = v;
@@ -84,7 +86,7 @@ void luKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, LuPushConstants
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void lu_main<T : __BuiltinFloatingPointType>(
+void lu_main<T : IReal>(
     uint3 group : SV_GroupID,
     uint3 thread : SV_GroupThreadID,
     uniform LuPushConstants pcs)

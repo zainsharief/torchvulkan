@@ -1,6 +1,7 @@
 module ldl;
 
 import core.indexing;
+import core.real;
 
 [[vk::constant_id(0)]] public const uint MODE = 0;
 [[vk::constant_id(1)]] public const uint WG_x = 0;
@@ -20,33 +21,33 @@ public struct LdlPushConstants
 }
 
 // one element; real matrices keep im = 0 and every operation reduces to the real one
-struct Cx<T : __BuiltinFloatingPointType>
+struct Cx<T : IReal>
 {
     T re;
     T im;
 }
 
-Cx<T> cx<T : __BuiltinFloatingPointType>(T re, T im) { Cx<T> c; c.re = re; c.im = im; return c; }
+Cx<T> cx<T : IReal>(T re, T im) { Cx<T> c; c.re = re; c.im = im; return c; }
 
-Cx<T> cadd<T : __BuiltinFloatingPointType>(Cx<T> a, Cx<T> b) { return COMPLEX != 0 ? cx<T>(a.re + b.re, a.im + b.im) : cx<T>(a.re + b.re, T(0)); }
-Cx<T> csub<T : __BuiltinFloatingPointType>(Cx<T> a, Cx<T> b) { return COMPLEX != 0 ? cx<T>(a.re - b.re, a.im - b.im) : cx<T>(a.re - b.re, T(0)); }
-Cx<T> cneg<T : __BuiltinFloatingPointType>(Cx<T> a) { return cx<T>(-a.re, -a.im); }
-Cx<T> conj<T : __BuiltinFloatingPointType>(Cx<T> a) { return cx<T>(a.re, -a.im); }
-Cx<T> creal<T : __BuiltinFloatingPointType>(Cx<T> a) { return cx<T>(a.re, T(0)); }
-Cx<T> cscale<T : __BuiltinFloatingPointType>(Cx<T> a, T s) { return cx<T>(a.re * s, a.im * s); }
-bool cnonzero<T : __BuiltinFloatingPointType>(Cx<T> a) { return a.re != T(0) || a.im != T(0); }
+Cx<T> cadd<T : IReal>(Cx<T> a, Cx<T> b) { return COMPLEX != 0 ? cx<T>(a.re + b.re, a.im + b.im) : cx<T>(a.re + b.re, T(0)); }
+Cx<T> csub<T : IReal>(Cx<T> a, Cx<T> b) { return COMPLEX != 0 ? cx<T>(a.re - b.re, a.im - b.im) : cx<T>(a.re - b.re, T(0)); }
+Cx<T> cneg<T : IReal>(Cx<T> a) { return cx<T>(-a.re, -a.im); }
+Cx<T> conj<T : IReal>(Cx<T> a) { return cx<T>(a.re, -a.im); }
+Cx<T> creal<T : IReal>(Cx<T> a) { return cx<T>(a.re, T(0)); }
+Cx<T> cscale<T : IReal>(Cx<T> a, T s) { return cx<T>(a.re * s, a.im * s); }
+bool cnonzero<T : IReal>(Cx<T> a) { return a.re != T(0) || a.im != T(0); }
 
-Cx<T> cmul<T : __BuiltinFloatingPointType>(Cx<T> a, Cx<T> b)
+Cx<T> cmul<T : IReal>(Cx<T> a, Cx<T> b)
 {
     if (COMPLEX == 0) return cx<T>(a.re * b.re, T(0));
     return cx<T>(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re);
 }
 
 // Smith's division
-Cx<T> cdiv<T : __BuiltinFloatingPointType>(Cx<T> a, Cx<T> b)
+Cx<T> cdiv<T : IReal>(Cx<T> a, Cx<T> b)
 {
     if (COMPLEX == 0) return cx<T>(a.re / b.re, T(0));
-    if (abs(b.re) >= abs(b.im))
+    if (T.ext_abs(b.re) >= T.ext_abs(b.im))
     {
         T r = b.im / b.re;
         T d = b.re + b.im * r;
@@ -58,22 +59,22 @@ Cx<T> cdiv<T : __BuiltinFloatingPointType>(Cx<T> a, Cx<T> b)
 }
 
 // LAPACK's CABS1, |x| for a real matrix
-T cabs1<T : __BuiltinFloatingPointType>(Cx<T> a) { return COMPLEX != 0 ? abs(a.re) + abs(a.im) : abs(a.re); }
+T cabs1<T : IReal>(Cx<T> a) { return COMPLEX != 0 ? T.ext_abs(a.re) + T.ext_abs(a.im) : T.ext_abs(a.re); }
 
 // LAPACK's dlapy2
-T lapy2<T : __BuiltinFloatingPointType>(T x, T y)
+T lapy2<T : IReal>(T x, T y)
 {
-    T w = max(abs(x), abs(y));
-    T z = min(abs(x), abs(y));
+    T w = T.realMax(T.ext_abs(x), T.ext_abs(y));
+    T z = T.realMin(T.ext_abs(x), T.ext_abs(y));
     if (z == T(0)) return w;
     T q = z / w;
-    return w * sqrt(T(1) + q * q);
+    return w * T.ext_sqrt(T(1) + q * q);
 }
 
 // LAPACK's A(i, j), 1-based, on a row-major matrix
-struct Matrix<T : __BuiltinFloatingPointType>
+struct Matrix<T : IReal>
 {
-    T* data;
+    Elements<T> data;
     int n;
     int stride;
 
@@ -91,7 +92,7 @@ struct Matrix<T : __BuiltinFloatingPointType>
     }
 
     // staged through scratch: MoltenVK's translation can re-read a loaded value at its use, after the swap
-    [mutating] void swap(int i1, int j1, int i2, int j2, T* scratch)
+    [mutating] void swap(int i1, int j1, int i2, int j2, Elements<T> scratch)
     {
         Cx<T> first = get(i1, j1);
         Cx<T> second = get(i2, j2);
@@ -105,14 +106,14 @@ struct Matrix<T : __BuiltinFloatingPointType>
 }
 
 // LAPACK's idamax / izamax, 1-based
-int idamax<T : __BuiltinFloatingPointType>(Matrix<T> a, int count, int i, int j, bool along_row)
+int idamax<T : IReal>(Matrix<T> a, int count, int i, int j, bool along_row)
 {
     int best = 1;
     T best_value = T(-1);
     for (int t = 0; t < count; t++)
     {
         T v = cabs1<T>(along_row ? a.get(i, j + t) : a.get(i + t, j));
-        if (v > best_value || (isnan(v) && !isnan(best_value)))
+        if (v > best_value || (T.ext_isnan(v) && !T.ext_isnan(best_value)))
         {
             best = t + 1;
             best_value = v;
@@ -122,17 +123,17 @@ int idamax<T : __BuiltinFloatingPointType>(Matrix<T> a, int count, int i, int j,
 }
 
 // the size of a diagonal entry: zhetf2 reads only its real part
-T diagonalSize<T : __BuiltinFloatingPointType>(Cx<T> a) { return HERMITIAN != 0 ? abs(a.re) : cabs1<T>(a); }
+T diagonalSize<T : IReal>(Cx<T> a) { return HERMITIAN != 0 ? T.ext_abs(a.re) : cabs1<T>(a); }
 
 // LAPACK's dsytf2 / zsytf2 / zhetf2 with UPLO = 'L' (Bunch-Kaufman)
-void factor<T : __BuiltinFloatingPointType>(int64_t batch, LdlPushConstants pcs)
+void factor<T : IReal>(int64_t batch, LdlPushConstants pcs)
 {
     int n = int(pcs.n);
     int64_t width = COMPLEX != 0 ? 2 : 1;
-    var a = Matrix<T>((T*)pcs.a + batch * n * n * width, n, n);
+    var a = Matrix<T>(Elements<T>(pcs.a, batch * n * n * width), n, n);
     int* ipiv = (int*)pcs.pivots + batch * n;
-    T* scratch = (T*)pcs.scratch + batch * 4;
-    T alpha = (T(1) + sqrt(T(17))) / T(8);
+    Elements<T> scratch = Elements<T>(pcs.scratch, batch * 4);
+    T alpha = (T(1) + T.ext_sqrt(T(17))) / T(8);
     bool hermitian = COMPLEX != 0 && HERMITIAN != 0;
     int info = 0;
 
@@ -149,7 +150,7 @@ void factor<T : __BuiltinFloatingPointType>(int64_t batch, LdlPushConstants pcs)
             imax = k + idamax<T>(a, n - k, k + 1, k, false);
             colmax = cabs1<T>(a.get(imax, k));
         }
-        if (max(absakk, colmax) == T(0) || isnan(absakk))
+        if (T.realMax(absakk, colmax) == T(0) || T.ext_isnan(absakk))
         {
             if (info == 0) info = k;
             kp = k;
@@ -168,7 +169,7 @@ void factor<T : __BuiltinFloatingPointType>(int64_t batch, LdlPushConstants pcs)
                 if (imax < n)
                 {
                     jmax = imax + idamax<T>(a, n - imax, imax + 1, imax, false);
-                    rowmax = max(rowmax, cabs1<T>(a.get(jmax, imax)));
+                    rowmax = T.realMax(rowmax, cabs1<T>(a.get(jmax, imax)));
                 }
                 if (absakk >= alpha * colmax * (colmax / rowmax)) kp = k;
                 else if (diagonalSize<T>(a.get(imax, imax)) >= alpha * rowmax) kp = imax;
@@ -298,15 +299,15 @@ void factor<T : __BuiltinFloatingPointType>(int64_t batch, LdlPushConstants pcs)
 }
 
 // LAPACK's dsytrs / zsytrs / zhetrs with UPLO = 'L'
-void solve<T : __BuiltinFloatingPointType>(int64_t batch, int column, LdlPushConstants pcs)
+void solve<T : IReal>(int64_t batch, int column, LdlPushConstants pcs)
 {
     int n = int(pcs.n);
     int k_rhs = int(pcs.k);
     int64_t width = COMPLEX != 0 ? 2 : 1;
-    var a = Matrix<T>((T*)pcs.a + batch * n * n * width, n, n);
-    var b = Matrix<T>((T*)pcs.b + (batch * n * k_rhs + column) * width, n, k_rhs);
+    var a = Matrix<T>(Elements<T>(pcs.a, batch * n * n * width), n, n);
+    var b = Matrix<T>(Elements<T>(pcs.b, (batch * n * k_rhs + column) * width), n, k_rhs);
     int* ipiv = (int*)pcs.pivots + batch * n;
-    T* scratch = (T*)pcs.scratch + (batch * k_rhs + column) * 4;
+    Elements<T> scratch = Elements<T>(pcs.scratch, (batch * k_rhs + column) * 4);
     bool hermitian = COMPLEX != 0 && HERMITIAN != 0;
     Cx<T> one = cx<T>(T(1), T(0));
 
@@ -370,7 +371,7 @@ void solve<T : __BuiltinFloatingPointType>(int64_t batch, int column, LdlPushCon
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void ldl_main<T : __BuiltinFloatingPointType>(
+void ldl_main<T : IReal>(
     uint3 gi : SV_DispatchThreadID,
     uniform LdlPushConstants pcs)
 {

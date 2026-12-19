@@ -1,6 +1,7 @@
 module fft;
 
 import core.indexing;
+import core.real;
 
 [[vk::constant_id(0)]] public const uint MODE = 0;
 [[vk::constant_id(1)]] public const uint INVERSE = 0;
@@ -29,17 +30,15 @@ float2 unitRoot(float turns)
 
 float2 complexMul(float2 a, float2 b) { return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
 
-float2 load<T : __BuiltinFloatingPointType>(uint64_t address, uint64_t index)
+float2 load<T : IReal>(uint64_t address, uint64_t index)
 {
-    T* data = (T*)address;
-    return float2(data[index * 2].toFloat(), data[index * 2 + 1].toFloat());
+    return float2(T.load(address, index * 2).toF32(), T.load(address, index * 2 + 1).toF32());
 }
 
-void store<T : __BuiltinFloatingPointType>(uint64_t address, uint64_t index, float2 v)
+void store<T : IReal>(uint64_t address, uint64_t index, float2 v)
 {
-    T* data = (T*)address;
-    data[index * 2] = T(v.x);
-    data[index * 2 + 1] = T(v.y);
+    T.store(address, index * 2, T(v.x));
+    T.store(address, index * 2 + 1, T(v.y));
 }
 
 // j^2 is reduced modulo 2n, so float32 keeps its precision
@@ -51,7 +50,7 @@ float2 chirp(uint j, uint n, bool conjugate)
     return unitRoot(negative ? -turns : turns);
 }
 
-void fftKernel<T : __BuiltinFloatingPointType>(uint64_t idx, FftPushConstants pcs)
+void fftKernel<T : IReal>(uint64_t idx, FftPushConstants pcs)
 {
     if (idx >= pcs.count) return;
 
@@ -108,7 +107,7 @@ void fftKernel<T : __BuiltinFloatingPointType>(uint64_t idx, FftPushConstants pc
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void fft_main<T : __BuiltinFloatingPointType>(
+void fft_main<T : IReal>(
     uint3 gi : SV_DispatchThreadID,
     uniform FftPushConstants pcs)
 {

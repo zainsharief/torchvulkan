@@ -1,6 +1,7 @@
 module triangular_solve;
 
 import core.indexing;
+import core.real;
 
 [[vk::constant_id(0)]] public const uint UPPER = 0;
 [[vk::constant_id(1)]] public const uint UNIT_DIAGONAL = 0;
@@ -16,15 +17,15 @@ public struct TriangularSolvePushConstants
 }
 
 // in dtrsm's order: ascending for lower A, descending for upper
-void triangularSolveKernel<T : __BuiltinFloatingPointType>(uint64_t idx, TriangularSolvePushConstants pcs)
+void triangularSolveKernel<T : IReal>(uint64_t idx, TriangularSolvePushConstants pcs)
 {
     if (idx >= pcs.count) return;
     int n = int(pcs.n);
     int k = int(pcs.k);
     int64_t batch = int64_t(idx) / k;
     int column = int(int64_t(idx) % k);
-    T* a = (T*)pcs.a + batch * n * n;
-    T* x = (T*)pcs.x + batch * n * k + column;
+    Elements<T> a = Elements<T>(pcs.a, batch * n * n);
+    Elements<T> x = Elements<T>(pcs.x, batch * n * k + column);
 
     if (UPPER == 0)
     {
@@ -48,7 +49,7 @@ void triangularSolveKernel<T : __BuiltinFloatingPointType>(uint64_t idx, Triangu
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void triangular_solve_main<T : __BuiltinFloatingPointType>(
+void triangular_solve_main<T : IReal>(
     uint3 gi : SV_DispatchThreadID,
     uniform TriangularSolvePushConstants pcs)
 {

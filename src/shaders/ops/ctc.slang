@@ -1,6 +1,7 @@
 module ctc;
 
 import core.indexing;
+import core.real;
 
 [[vk::constant_id(0)]] public const uint MODE = 0;
 [[vk::constant_id(1)]] public const uint WG_x = 0;
@@ -32,32 +33,32 @@ int64_t targetPrime(CtcPushConstants pcs, int64_t b, int s)
     return ((int64_t*)pcs.targets)[offset + int64_t(s / 2)];
 }
 
-T negInf<T : __BuiltinFloatingPointType>() { return T(-1) / T(0); }
+T negInf<T : IReal>() { return T(-1) / T(0); }
 
-T expOf<T : __BuiltinFloatingPointType>(T x) { if (sizeof(T) == 8) return T(exp(x.toFloat())); return exp(x); }
-T logOf<T : __BuiltinFloatingPointType>(T x) { if (sizeof(T) == 8) return T(log(x.toFloat())); return log(x); }
+T expOf<T : IReal>(T x) { return T.realExp(x); }
+T logOf<T : IReal>(T x) { return T.realLog(x); }
 
-T logSumExp3<T : __BuiltinFloatingPointType>(T a, T b, T c)
+T logSumExp3<T : IReal>(T a, T b, T c)
 {
-    T m = max(max(a, b), c);
+    T m = T.realMax(T.realMax(a, b), c);
     if (m == negInf<T>()) m = T(0);
     return logOf<T>(expOf<T>(a - m) + expOf<T>(b - m) + expOf<T>(c - m)) + m;
 }
 
-T logProb<T : __BuiltinFloatingPointType>(CtcPushConstants pcs, int t, int64_t b, int64_t label)
+T logProb<T : IReal>(CtcPushConstants pcs, int t, int64_t b, int64_t label)
 {
-    T* log_probs = (T*)pcs.log_probs;
+    Elements<T> log_probs = Elements<T>(pcs.log_probs, 0);
     return log_probs[(int64_t(t) * pcs.batch + b) * pcs.labels + label];
 }
 
-void alphaKernel<T : __BuiltinFloatingPointType>(uint b_index, uint lane, CtcPushConstants pcs)
+void alphaKernel<T : IReal>(uint b_index, uint lane, CtcPushConstants pcs)
 {
     int64_t b = int64_t(b_index);
     int input_length = int(((int64_t*)pcs.input_lengths)[b]);
     int target_length = int(((int64_t*)pcs.target_lengths)[b]);
     int states = int(pcs.states);
     int used = 2 * target_length + 1;
-    T* alpha = (T*)pcs.log_alpha + b * int64_t(pcs.time) * states;
+    Elements<T> alpha = Elements<T>(pcs.log_alpha, b * int64_t(pcs.time) * states);
 
     for (int t = 0; t < int(pcs.time); t++)
     {
@@ -73,7 +74,7 @@ void alphaKernel<T : __BuiltinFloatingPointType>(uint b_index, uint lane, CtcPus
                 }
                 else
                 {
-                    T* previous = alpha + int64_t(t - 1) * states;
+                    Elements<T> previous = alpha.offset(int64_t(t - 1) * states);
                     T a1 = previous[s];
                     T a2 = (s > 0) ? previous[s - 1] : negInf<T>();
                     T a3 = (s > 1 && targetPrime(pcs, b, s - 2) != prime) ? previous[s - 2] : negInf<T>();
@@ -86,13 +87,13 @@ void alphaKernel<T : __BuiltinFloatingPointType>(uint b_index, uint lane, CtcPus
     }
 
     if (lane != 0) return;
-    T* nll = (T*)pcs.nll;
+    Elements<T> nll = Elements<T>(pcs.nll, 0);
     if (input_length == 0)
     {
         nll[b] = (target_length == 0) ? T(0) : -negInf<T>();
         return;
     }
-    T* last = alpha + int64_t(input_length - 1) * states;
+    Elements<T> last = alpha.offset(int64_t(input_length - 1) * states);
     if (target_length == 0)
     {
         nll[b] = -last[0];
@@ -100,19 +101,19 @@ void alphaKernel<T : __BuiltinFloatingPointType>(uint b_index, uint lane, CtcPus
     }
     T l1 = last[2 * target_length];
     T l2 = last[2 * target_length - 1];
-    T m = max(l1, l2);
+    T m = T.realMax(l1, l2);
     if (m == negInf<T>()) m = T(0);
     nll[b] = -(logOf<T>(expOf<T>(l1 - m) + expOf<T>(l2 - m)) + m);
 }
 
-void betaKernel<T : __BuiltinFloatingPointType>(uint b_index, uint lane, CtcPushConstants pcs)
+void betaKernel<T : IReal>(uint b_index, uint lane, CtcPushConstants pcs)
 {
     int64_t b = int64_t(b_index);
     int input_length = int(((int64_t*)pcs.input_lengths)[b]);
     int target_length = int(((int64_t*)pcs.target_lengths)[b]);
     int states = int(pcs.states);
     int used = 2 * target_length + 1;
-    T* beta = (T*)pcs.log_beta + b * int64_t(pcs.time) * states;
+    Elements<T> beta = Elements<T>(pcs.log_beta, b * int64_t(pcs.time) * states);
 
     for (int t = int(pcs.time) - 1; t >= 0; t--)
     {
@@ -128,7 +129,7 @@ void betaKernel<T : __BuiltinFloatingPointType>(uint b_index, uint lane, CtcPush
                 }
                 else
                 {
-                    T* next = beta + int64_t(t + 1) * states;
+                    Elements<T> next = beta.offset(int64_t(t + 1) * states);
                     T b1 = next[s];
                     T b2 = (s < 2 * target_length) ? next[s + 1] : negInf<T>();
                     T b3 = (s < 2 * target_length - 1 && targetPrime(pcs, b, s + 2) != prime) ? next[s + 2] : negInf<T>();
@@ -141,18 +142,18 @@ void betaKernel<T : __BuiltinFloatingPointType>(uint b_index, uint lane, CtcPush
     }
 }
 
-void gradKernel<T : __BuiltinFloatingPointType>(uint64_t idx, CtcPushConstants pcs)
+void gradKernel<T : IReal>(uint64_t idx, CtcPushConstants pcs)
 {
     uint64_t count = uint64_t(pcs.time) * pcs.batch * pcs.labels;
     if (idx >= count) return;
     int64_t c = int64_t(idx % pcs.labels);
     int64_t b = int64_t((idx / pcs.labels) % pcs.batch);
     int t = int(idx / (uint64_t(pcs.labels) * pcs.batch));
-    T* grad = (T*)pcs.grad;
+    Elements<T> grad = Elements<T>(pcs.grad, 0);
 
     int input_length = int(((int64_t*)pcs.input_lengths)[b]);
     int target_length = int(((int64_t*)pcs.target_lengths)[b]);
-    T nll = ((T*)pcs.nll)[b];
+    T nll = T.load(pcs.nll, b);
     bool zeroed = pcs.zero_infinity != 0 && nll == -negInf<T>();
     if (t >= input_length || zeroed)
     {
@@ -161,8 +162,8 @@ void gradKernel<T : __BuiltinFloatingPointType>(uint64_t idx, CtcPushConstants p
     }
 
     int states = int(pcs.states);
-    T* alpha = (T*)pcs.log_alpha + (b * int64_t(pcs.time) + t) * states;
-    T* beta = (T*)pcs.log_beta + (b * int64_t(pcs.time) + t) * states;
+    Elements<T> alpha = Elements<T>(pcs.log_alpha, (b * int64_t(pcs.time) + t) * states);
+    Elements<T> beta = Elements<T>(pcs.log_beta, (b * int64_t(pcs.time) + t) * states);
     T lcab = negInf<T>();
     if (t == input_length - 1)
     {
@@ -181,19 +182,19 @@ void gradKernel<T : __BuiltinFloatingPointType>(uint64_t idx, CtcPushConstants p
             }
             else
             {
-                T m = max(lcab, term);
+                T m = T.realMax(lcab, term);
                 lcab = logOf<T>(expOf<T>(lcab - m) + expOf<T>(term - m)) + m;
             }
         }
     }
     T lp = logProb<T>(pcs, t, b, c);
-    T gr = ((T*)pcs.grad_out)[b];
+    T gr = T.load(pcs.grad_out, b);
     grad[idx] = (expOf<T>(lp) - expOf<T>(lcab + nll - lp)) * gr;
 }
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void ctc_main<T : __BuiltinFloatingPointType>(
+void ctc_main<T : IReal>(
     uint3 group : SV_GroupID,
     uint3 thread : SV_GroupThreadID,
     uint3 gi : SV_DispatchThreadID,

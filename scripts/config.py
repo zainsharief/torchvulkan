@@ -219,7 +219,7 @@ KERNELS = [
         Entry('pool_main', ALL_DTYPES),
     ]),
     Kernel('resample', 'ops/resample.slang', [
-        Entry('resample_main', [F64, F32]),
+        Entry('resample_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('int_mm', 'ops/int_mm.slang', [
         Entry('int_mm_main', [I8, I8_EMULATED]),
@@ -228,37 +228,37 @@ KERNELS = [
         Entry('resample_u8_main', [U8, U8_EMULATED], dtypes2=[I16, I16_EMULATED]),
     ]),
     Kernel('grid_sample', 'ops/grid_sample.slang', [
-        Entry('grid_sample_main', [F64, F32]),
+        Entry('grid_sample_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('ctc', 'ops/ctc.slang', [
-        Entry('ctc_main', [F64, F32]),
+        Entry('ctc_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('cholesky', 'ops/cholesky.slang', [
-        Entry('cholesky_main', [F64, F32]),
+        Entry('cholesky_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('lu', 'ops/lu.slang', [
-        Entry('lu_main', [F64, F32]),
+        Entry('lu_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('triangular_solve', 'ops/triangular_solve.slang', [
-        Entry('triangular_solve_main', [F64, F32]),
+        Entry('triangular_solve_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('householder', 'ops/householder.slang', [
-        Entry('householder_main', [F64, F32]),
+        Entry('householder_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('jacobi', 'ops/jacobi.slang', [
-        Entry('jacobi_main', [F64, F32]),
+        Entry('jacobi_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('ldl', 'ops/ldl.slang', [
-        Entry('ldl_main', [F64, F32]),
+        Entry('ldl_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('eig', 'ops/eig.slang', [
-        Entry('eig_main', [F64, F32]),
+        Entry('eig_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('complex_arc', 'ops/complex_arc.slang', [
         Entry('complex_arc_main', [F32]),
     ]),
     Kernel('fft', 'ops/fft.slang', [
-        Entry('fft_main', [F64, F32]),
+        Entry('fft_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('cast', 'ops/cast.slang', [
         Entry('cast_main', [], ('vec',), pairs=CAST_PAIRS),
@@ -312,7 +312,7 @@ KERNELS = [
         Entry('dropout_main', ALL_FLOATS, ('vec',), dtypes2=BOOLS),
     ]),
     Kernel('multinomial', 'ops/multinomial.slang', [
-        Entry('multinomial_main', [F64, F32]),
+        Entry('multinomial_main', [F64, F32, F64_EMULATED]),
     ]),
     Kernel('distribution', 'ops/distribution.slang', [
         Entry('distribution_main', ALL_FLOATS),
