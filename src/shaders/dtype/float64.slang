@@ -358,24 +358,43 @@ public struct Float64Emulated : IArithmetic
             s <<= 1;
             e -= 1;
         }
-        // isqrt(s * 2^62): a 58-bit root, with the radicand's 116 bits in hi:lo
-        uint64_t hi = s >> 2;
-        uint64_t lo = s << 62;
-        uint64_t root = 0;
-        uint64_t rem = 0;
-        [loop] for (int i = 57; i >= 0; i--)
-        {
-            uint pair = (2 * i >= 64) ? uint(hi >> uint(2 * i - 64)) & 3u : uint(lo >> uint(2 * i)) & 3u;
-            rem = (rem << 2) | uint64_t(pair);
-            uint64_t trial = (root << 2) | 1ull;
-            root <<= 1;
-            if (rem >= trial)
-            {
-                rem -= trial;
-                root |= 1;
-            }
-        }
-        return rounded(false, (e - 62) / 2, root, rem != 0);
+        // isqrt(s * 2^54), a 54-bit root: 16 bits from a float32 estimate of the top 32 radicand bits, then 14, 16 and 8
+        // more as long division takes them, from the remainder and the radicand's next bits
+        uint top = uint(s >> 22);
+        uint64_t root = uint64_t(uint(sqrt(float(top))));
+        int64_t rem0 = int64_t(top) - int64_t(root * root);
+        // the estimate is off by at most one
+        bool under = rem0 < 0;
+        root -= select(under, 1ull, 0ull);
+        rem0 += select(under, int64_t(2 * root + 1), 0ll);
+        bool over = rem0 > int64_t(2 * root);
+        root += select(over, 1ull, 0ull);
+        rem0 -= select(over, int64_t(2 * root - 1), 0ll);
+        uint64_t rem = uint64_t(rem0);
+        sqrtStep(root, rem, 14, (s & 0x3FFFFFull) << 6);
+        sqrtStep(root, rem, 16, 0);
+        sqrtStep(root, rem, 8, 0);
+        return rounded(false, (e - 54) / 2, root, rem != 0);
+    }
+
+    // k more root bits: rem stays below 2^(63 - 2k), so the step's products fit, and the float32 estimate of the k bits
+    // is within 0.25 of the exact value, so off by at most one after rounding down
+    [ForceInline]
+    static void sqrtStep(inout uint64_t root, inout uint64_t rem, uint k, uint64_t next)
+    {
+        uint64_t x = (rem << (2 * k)) | next;
+        uint64_t t = root << k;
+        uint64_t d = uint64_t(uint(float(x) / float(2 * t)));
+        // wraps below zero when d is one too many
+        uint64_t r = x - d * (2 * t + d);
+        bool under = (r >> 63) != 0;
+        d -= select(under, 1ull, 0ull);
+        r += select(under, 2 * (t + d) + 1, 0ull);
+        bool over = !under & (r > 2 * (t + d));
+        r -= select(over, 2 * (t + d) + 1, 0ull);
+        d += select(over, 1ull, 0ull);
+        root = t + d;
+        rem = r;
     }
 
     // the remainder of a / b with a's sign, exact: subtract b * 2^k for each k from the exponent difference down
