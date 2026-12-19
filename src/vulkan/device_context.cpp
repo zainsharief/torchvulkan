@@ -8,19 +8,148 @@
 
 static constexpr double VRAM_USAGE_LIMIT = 0.95;
 static constexpr auto FREED_MEMORY_TIMEOUT = std::chrono::seconds(2);
+// how long an allocation waits for the machine to hand memory back before it gives up
+static constexpr auto SYSTEM_MEMORY_TIMEOUT = std::chrono::seconds(5);
+static constexpr auto SYSTEM_MEMORY_POLL = std::chrono::milliseconds(50);
 
 void DeviceContext::flush()
 {
     shader_manager->flush();
 }
 
-size_t DeviceContext::memoryBudget()
+// the ceilings for the two pools, and what we hold in them: the device-local VRAM, which the
+// OS moves out to system memory past its budget, and the shared system-memory heap, which the
+// machine's free RAM limits
+void DeviceContext::poolBudgets(uint64_t& local, uint64_t& shared, uint64_t& local_used, uint64_t& shared_used)
 {
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(allocator, budgets);
+    uint64_t local_raw = 0;
+    uint64_t shared_raw = 0;
+    local_used = 0;
+    shared_used = 0;
+    for (const DeviceHeap& heap : device_heaps)
+    {
+        if (heap.local)
+        {
+            local_raw += budgets[heap.index].budget;
+            local_used += budgets[heap.index].usage;
+        }
+        else
+        {
+            shared_raw += budgets[heap.index].budget;
+            shared_used += budgets[heap.index].usage;
+        }
+    }
+    // the staging buffers come from the shared heap even when the device may not allocate from it
+    if (!sharedHeapCounted() && shared_heap_index != UINT32_MAX)
+    {
+        shared_raw += budgets[shared_heap_index].budget;
+        shared_used += budgets[shared_heap_index].usage;
+    }
+
+    // the OS moves VRAM out to system memory past its budget, so it has a hard limit
+    local_raw = std::min<uint64_t>(local_raw, resident_limit.load());
     double limit = support_memory_budget ? VRAM_USAGE_LIMIT : 1.0;
-    uint64_t budget = std::min<uint64_t>(budgets[vram_heap_index].budget, resident_limit.load());
-    return static_cast<size_t>(budget * limit);
+    local = static_cast<uint64_t>(local_raw * limit);
+    shared = static_cast<uint64_t>(shared_raw * limit);
+
+    // the ceilings the user set, in bytes; 0 means "not set"
+    if (vram_budget_limit != 0) local = std::min(local, vram_budget_limit);
+    if (shared_budget_limit != 0) shared = std::min(shared, shared_budget_limit);
+
+    // the shared heap is system memory, so the machine's free RAM says how much of it we may
+    // still take. The OS's figure leaves out what we hold ourselves, so ours goes back in:
+    // our own allocations must not shrink our own budget.
+    refreshSystemMemory();
+    if (system_memory_total.load() != 0)
+    {
+        uint64_t headroom = system_memory_available.load() + shared_used;
+        shared = std::min(shared, headroom);
+    }
+}
+
+// whether the shared heap is one of the heaps we count
+bool DeviceContext::sharedHeapCounted()
+{
+    if (shared_heap_index == UINT32_MAX) return false;
+    for (const DeviceHeap& heap : device_heaps) if (heap.index == shared_heap_index) return true;
+    return false;
+}
+
+// the machine's physical memory, read at most once a millisecond: the figure moves as other
+// programs take and release memory, and it says what a new allocation can still take
+void DeviceContext::refreshSystemMemory(bool force)
+{
+    int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t last = system_memory_read_at.load();
+    if (!force && now - last < 1000000) return;
+    if (!system_memory_read_at.compare_exchange_strong(last, now)) return;
+    SystemMemory memory = querySystemMemory();
+    if (memory.total == 0) return; // the OS does not say
+    system_memory_total.store(memory.total);
+    system_memory_available.store(memory.available);
+}
+
+// the machine may be out of memory, and the OS may hand some back when the program that took
+// it exits, so wait for it
+bool DeviceContext::waitForSystemMemory(size_t size)
+{
+    refreshSystemMemory(true);
+    if (system_memory_total.load() == 0) return false; // the OS does not say
+    auto deadline = std::chrono::steady_clock::now() + SYSTEM_MEMORY_TIMEOUT;
+    while (true)
+    {
+        if (system_memory_available.load() >= size) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(SYSTEM_MEMORY_POLL);
+        refreshSystemMemory(true);
+    }
+}
+
+// the budget for the whole device: both pools, each with its own ceiling
+size_t DeviceContext::memoryBudget()
+{
+    uint64_t local = 0, shared = 0, local_used = 0, shared_used = 0;
+    poolBudgets(local, shared, local_used, shared_used);
+    return static_cast<size_t>(local + shared);
+}
+
+size_t DeviceContext::localBudget()
+{
+    uint64_t local = 0, shared = 0, local_used = 0, shared_used = 0;
+    poolBudgets(local, shared, local_used, shared_used);
+    return static_cast<size_t>(local);
+}
+
+size_t DeviceContext::sharedBudget()
+{
+    uint64_t local = 0, shared = 0, local_used = 0, shared_used = 0;
+    poolBudgets(local, shared, local_used, shared_used);
+    return static_cast<size_t>(shared);
+}
+
+// whether an allocation of this size has room in the pool it would come from: a device buffer
+// comes from the local heaps, or from the shared heap when the user allows it, and a staging
+// buffer always comes from the shared heap
+bool DeviceContext::hasRoom(size_t size, MemoryUsage usage)
+{
+    uint64_t local = 0, shared = 0, local_used = 0, shared_used = 0;
+    poolBudgets(local, shared, local_used, shared_used);
+    uint64_t local_free = local > local_used ? local - local_used : 0;
+    uint64_t shared_free = shared > shared_used ? shared - shared_used : 0;
+    if (usage != MemoryUsage::DEVICE_ONLY) return true; // a staging buffer is small and cached
+    if (size <= local_free) return true;
+    return allow_host_memory && size <= shared_free;
+}
+
+// whether the device-local pool has reached its ceiling: past it, an allocation has to come
+// from the shared heap rather than take more VRAM
+bool DeviceContext::localPoolAtCeiling()
+{
+    uint64_t local = 0, shared = 0, local_used = 0, shared_used = 0;
+    poolBudgets(local, shared, local_used, shared_used);
+    return local == 0 || local_used >= local;
 }
 
 // VMA reads the budget again, and the OS says how much VRAM is really left
@@ -34,16 +163,26 @@ void DeviceContext::refreshBudget()
 // have reached says only that we are over it by an unknown amount
 bool DeviceContext::budgetExhausted()
 {
+    if (!support_memory_budget) return false;
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(allocator, budgets);
-    return support_memory_budget && budgets[vram_heap_index].budget <= budgets[vram_heap_index].usage;
+    uint64_t budget = 0;
+    uint64_t usage = 0;
+    for (const DeviceHeap& heap : device_heaps)
+    {
+        budget += budgets[heap.index].budget;
+        usage += budgets[heap.index].usage;
+    }
+    return budget <= usage;
 }
 
 size_t DeviceContext::allocatedBlockBytes()
 {
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(allocator, budgets);
-    return budgets[vram_heap_index].statistics.blockBytes;
+    size_t bytes = 0;
+    for (const DeviceHeap& heap : device_heaps) bytes += budgets[heap.index].statistics.blockBytes;
+    return bytes;
 }
 
 void DeviceContext::waitForFreedMemory(size_t budget, size_t block_bytes, bool exhausted)
@@ -69,7 +208,9 @@ bool DeviceContext::overBudget()
     bool refresh = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && now - last >= 1000000 && 
                    budget_read_at.compare_exchange_strong(last, now);
     if (refresh) refreshBudget();
-    return memoryUsage() > memoryBudget();
+    uint64_t local = 0, shared = 0, local_used = 0, shared_used = 0;
+    poolBudgets(local, shared, local_used, shared_used);
+    return local_used > local || shared_used > shared;
 }
 
 // called once submitted work has finished, so no cached buffer is in use
@@ -78,10 +219,24 @@ void DeviceContext::trimToBudget()
     if (!overBudget()) return;
     size_t budget = memoryBudget();
     size_t block_bytes = allocatedBlockBytes();
-    bool exhausted = budgetExhausted();
     bool freed = false;
-    while ((exhausted || memoryUsage() > budget) && cache.releaseOldestBuffer(MemoryUsage::DEVICE_ONLY)) freed = true;
-    if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
+    while (true)
+    {
+        uint64_t local = 0, shared = 0, local_used = 0, shared_used = 0;
+        poolBudgets(local, shared, local_used, shared_used);
+        bool local_over = local_used > local;
+        bool shared_over = shared_used > shared;
+        if (!local_over && !shared_over && !budgetExhausted()) break;
+        // the device buffers fill both pools on most adapters, so they go first; the staging
+        // buffers are what the shared heap holds once they are gone
+        bool released = cache.releaseOldestBuffer(MemoryUsage::DEVICE_ONLY);
+        if (!released && shared_over)
+            released = cache.releaseOldestBuffer(MemoryUsage::HOST_TO_DEVICE) ||
+                       cache.releaseOldestBuffer(MemoryUsage::DEVICE_TO_HOST);
+        if (!released) break; // pool empty
+        freed = true;
+    }
+    if (freed) waitForFreedMemory(budget, block_bytes, budgetExhausted());
 }
 
 bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
@@ -94,14 +249,15 @@ bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
     bool exhausted = budgetExhausted();
 
     bool freed = false;
-    while (exhausted || size > budget || memoryUsage() > budget - size) {
+    // a pool over its ceiling is freed first: the device buffers fill the local heaps, and on an
+    // integrated adapter they fill the shared heap as well
+    while (exhausted || overBudget() || size > budget || memoryUsage() > budget - size) {
         if (!cache.releaseOldestBuffer(usage)) break; // pool empty
         freed = true;
     }
     if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
 
-    budget = memoryBudget();
-    return size <= budget && memoryUsage() <= budget - size;
+    return freed;
 }
 
 void DeviceContext::releaseTuningBuffers()
@@ -137,14 +293,52 @@ size_t DeviceContext::memoryUsage()
 {
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(allocator, budgets);
-    return budgets[vram_heap_index].usage;
+    size_t usage = 0;
+    for (const DeviceHeap& heap : device_heaps) usage += budgets[heap.index].usage;
+    // the staging buffers come from the shared heap even when the device may not allocate from it
+    if (!sharedHeapCounted() && shared_heap_index != UINT32_MAX) usage += budgets[shared_heap_index].usage;
+    return usage;
+}
+
+size_t DeviceContext::localUsage()
+{
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(allocator, budgets);
+    size_t usage = 0;
+    for (const DeviceHeap& heap : device_heaps) if (heap.local) usage += budgets[heap.index].usage;
+    return usage;
+}
+
+size_t DeviceContext::sharedUsage()
+{
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(allocator, budgets);
+    size_t usage = 0;
+    for (const DeviceHeap& heap : device_heaps) if (!heap.local) usage += budgets[heap.index].usage;
+    if (!sharedHeapCounted() && shared_heap_index != UINT32_MAX) usage += budgets[shared_heap_index].usage;
+    return usage;
 }
 
 size_t DeviceContext::memoryTotal()
 {
     const VkPhysicalDeviceMemoryProperties* props = nullptr;
     vmaGetMemoryProperties(allocator, &props);
-    return props->memoryHeaps[vram_heap_index].size;
+    size_t total = 0;
+    for (const DeviceHeap& heap : device_heaps) total += props->memoryHeaps[heap.index].size;
+    if (!sharedHeapCounted() && shared_heap_index != UINT32_MAX) total += props->memoryHeaps[shared_heap_index].size;
+    return total;
+}
+
+size_t DeviceContext::localMemoryTotal()
+{
+    const VkPhysicalDeviceMemoryProperties* props = nullptr;
+    vmaGetMemoryProperties(allocator, &props);
+    size_t total = 0;
+    for (const DeviceHeap& heap : device_heaps)
+    {
+        if (heap.local) total += props->memoryHeaps[heap.index].size;
+    }
+    return total;
 }
 
 size_t DeviceContext::memoryFree()

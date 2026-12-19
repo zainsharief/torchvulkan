@@ -634,8 +634,10 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     size_t t_bytes = c10::elementSize(a.dtype);
     size_t a_bytes = c10::elementSize(a.accumulate);
 
-    // a search caches every split count's partial outputs, and splits only pay off where those are small
-    const uint64_t split_budget = device->memoryTotal() / 16;
+    // a search caches every split count's partial outputs, and splits only pay off where those are small.
+    // the budget scales with the device-local VRAM the adapter really has, not with the shared
+    // system-memory heap, which the scratch buffers would only slow down
+    const uint64_t split_budget = device->localMemoryTotal() / 16;
     auto split_bytes = [&](uint64_t splits) { return splits * a.B * a.Hq * a.L * (a.Dv + 1) * a_bytes; };
 
     TuneSpace space;

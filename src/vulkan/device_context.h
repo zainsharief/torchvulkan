@@ -7,6 +7,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "vk_mem_alloc.h"
 #include "cache.h"
@@ -50,7 +51,29 @@ struct DeviceContext {
     uint32_t computeQueueFamily = UINT32_MAX;
     VkCommandPool commandPool = VK_NULL_HANDLE;
     VmaAllocator allocator = VK_NULL_HANDLE;
-    uint32_t vram_heap_index = 0;
+    // the heaps a device allocation may be served from: every device-local heap the adapter
+    // exposes (it may expose more than one), plus the host-visible system-memory heap when the
+    // driver offers one. Counting a single heap hides the memory the device can really use.
+    struct DeviceHeap {
+        uint32_t index;
+        bool local; // device-local VRAM: the OS can move it out, so it has a hard limit
+    };
+    std::vector<DeviceHeap> device_heaps;
+    // whether a device allocation may fall back to the shared system-memory heap
+    bool allow_host_memory = true;
+    // the host-visible heap the staging buffers come from, when the adapter has one. The device
+    // may allocate from it too, but only when allow_host_memory says so.
+    uint32_t shared_heap_index = UINT32_MAX;
+    // the memory types of the shared system-memory heap, so an allocation can be steered to
+    // it once the VRAM ceiling is reached
+    uint32_t shared_memory_type_bits = 0;
+    // the ceilings the user set for the two pools, in bytes; 0 means "not set"
+    uint64_t vram_budget_limit = 0;
+    uint64_t shared_budget_limit = 0;
+    // the machine's physical memory, read fresh but not on every call
+    std::atomic<uint64_t> system_memory_available{0};
+    std::atomic<uint64_t> system_memory_total{0};
+    std::atomic<int64_t> system_memory_read_at{0}; // steady-clock ns
     VolkDeviceTable device_table{};
     VkPhysicalDeviceProperties properties{};
     VkDriverId driver_id = static_cast<VkDriverId>(0);
@@ -122,8 +145,22 @@ struct DeviceContext {
     size_t memoryBudget();
     size_t memoryUsage();
     size_t memoryTotal();
+    // the device-local VRAM only: the shared system-memory heap is not VRAM
+    size_t localMemoryTotal();
     size_t memoryFree();
-    
+    // the ceilings for the two pools: the device-local VRAM and the shared system-memory heap
+    size_t localBudget();
+    size_t sharedBudget();
+    // what we hold in each pool
+    size_t localUsage();
+    size_t sharedUsage();
+    // whether an allocation of this size has room in the pool it would come from
+    bool hasRoom(size_t size, MemoryUsage usage);
+    // whether the device-local pool has reached its ceiling
+    bool localPoolAtCeiling();
+    // waits for the machine to hand memory back, for an allocation that failed for lack of it
+    bool waitForSystemMemory(size_t size);
+
     bool releaseCachedBuffers(size_t size, MemoryUsage usage);
     void releaseTuningBuffers();
     bool overBudget();
@@ -147,4 +184,10 @@ private:
     size_t allocatedBlockBytes();
     bool budgetExhausted();
     void waitForFreedMemory(size_t budget, size_t block_bytes, bool exhausted);
+    // the machine's physical memory, read at most once a millisecond
+    void refreshSystemMemory(bool force = false);
+    // the ceilings for the two pools, and what we hold in them
+    void poolBudgets(uint64_t& local, uint64_t& shared, uint64_t& local_used, uint64_t& shared_used);
+    // whether the shared heap is one of the heaps we count
+    bool sharedHeapCounted();
 };

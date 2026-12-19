@@ -25,7 +25,15 @@ VkResult VulkanBuffer::createBuffer(size_t size, MemoryUsage usage)
     {
         case MemoryUsage::DEVICE_ONLY:
             allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-            allocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            // the local heaps are preferred, and the allocator falls back to the shared
+            // system-memory heap when they are full, so it must not be excluded here
+            allocInfo.requiredFlags = owner_->allow_host_memory ? 0 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            // a VRAM ceiling the user set is a hard limit: the allocator would keep filling
+            // the local heaps past it (it prefers device-local memory), so once the pool is
+            // at its ceiling the allocation is steered to the shared heap instead
+            if (owner_->vram_budget_limit != 0 && owner_->allow_host_memory &&
+                owner_->shared_memory_type_bits != 0 && owner_->localPoolAtCeiling())
+                allocInfo.memoryTypeBits = owner_->shared_memory_type_bits;
             break;
 
         case MemoryUsage::HOST_TO_DEVICE:
