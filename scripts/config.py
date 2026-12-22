@@ -239,6 +239,9 @@ KERNELS = [
     Kernel('lu', 'ops/lu.slang', [
         Entry('lu_main', [F64, F32, F64_EMULATED]),
     ]),
+    Kernel('pivot_permutation', 'ops/pivot_permutation.slang', [
+        Entry('pivot_permutation_main', [I64]),
+    ]),
     Kernel('triangular_solve', 'ops/triangular_solve.slang', [
         Entry('triangular_solve_main', [F64, F32, F64_EMULATED]),
     ]),

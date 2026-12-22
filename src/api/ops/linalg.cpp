@@ -159,6 +159,32 @@ void dispatch_lu_shader(const at::Tensor& a, const at::Tensor& pivots)
     });
 }
 
+void dispatch_pivot_permutation_shader(const at::Tensor& pivots, const at::Tensor& out)
+{
+    DeviceContext* device = get_device_context(out);
+    uint32_t workgroupSizeX = get_dtype_workgroup_size(at::kLong, 1, device);
+
+    SpecializationBuilder spd{};
+    spd.push(workgroupSizeX);
+
+    PushConstantBuilder pcs{};
+    pcs.push(get_tensor_address(pivots))
+       .push(get_output_address(out))
+       .push(static_cast<uint64_t>(out.numel()))
+       .push(static_cast<uint32_t>(pivots.size(1)))
+       .push(static_cast<uint32_t>(out.size(1)));
+
+    device->shader_manager->dispatchShader(
+        ShaderKey{torchvulkan::Kernel::PIVOT_PERMUTATION, at::kLong},
+        device->default_subgroup_size,
+        spd.build(),
+        pcs.build(),
+        /* read = */ {pivots},
+        /* write = */ {out},
+        get_group_count(static_cast<uint64_t>(out.numel()), workgroupSizeX), 1, 1
+    );
+}
+
 void dispatch_triangular_solve_shader(const at::Tensor& a, const at::Tensor& x, bool upper, bool unit)
 {
     uint64_t count = static_cast<uint64_t>(x.size(0) * x.size(2));
@@ -447,16 +473,10 @@ at::Tensor permutation_from_pivots(const at::Tensor& pivots, int64_t m)
     int64_t k = pivots.size(-1);
     int64_t batches = 1;
     for (int64_t s : batch) batches *= s;
-    at::Tensor perm = at::arange(m, pivots.options().dtype(at::kLong)).repeat({batches, 1});
-    at::Tensor piv = at::sub(pivots.reshape({batches, k}).to(at::kLong), 1);
-    for (int64_t i = 0; i < k; i++) {
-        at::Tensor j = piv.narrow(1, i, 1);
-        at::Tensor at_i = perm.narrow(1, i, 1).clone();
-        at::Tensor at_j = at::gather(perm, 1, j);
-        perm.narrow(1, i, 1).copy_(at_j);
-        perm.scatter_(1, j, at_i);
-    }
     batch.push_back(m);
+    at::Tensor perm = at::empty({batches, m}, pivots.options().dtype(at::kLong));
+    if (k == 0) return at::arange(m, perm.options()).expand(batch).contiguous();
+    if (perm.numel() > 0) dispatch_pivot_permutation_shader(pivots.to(at::kInt).reshape({batches, k}).contiguous(), perm);
     return perm.view(batch);
 }
 
