@@ -17,29 +17,6 @@ public static const int TILE_N = 128;
 public static const int TILE_K = 16;
 static const int THREAD_SIZE_M_MAX = 128 / TILE_K;
 
-// how a tile keeps a value in shared memory: as itself, or emulated float64 packed into its 8 bytes, which it unpacks
-// once per register load
-public interface ITileScalar : IArithmetic
-{
-    associatedtype Shared : __BuiltinArithmeticType;
-    Shared toShared();
-    static This fromShared(Shared v);
-}
-
-public extension<T : __BuiltinArithmeticType> T : ITileScalar
-{
-    public typealias Shared = T;
-    public T toShared() { return this; }
-    public static T fromShared(T v) { return v; }
-}
-
-public extension Float64Emulated : ITileScalar
-{
-    public typealias Shared = uint64_t;
-    public uint64_t toShared() { return bits(); }
-    public static Float64Emulated fromShared(uint64_t v) { return fromBits(v); }
-}
-
 public struct StridedMatrix<T : ITorchVulkan> : IMatmulLoader<T>, IMatmulStore<T>
 {
     public uint64_t address;
@@ -123,7 +100,7 @@ public struct Activation<T : ITorchVulkan> : IUnaryOp<T>
 }
 
 public void matmulTile<
-    T : ITileScalar,
+    T : __BuiltinArithmeticType,
     let VEC : int,
     A : IMatmulLoader<T>,
     B : IMatmulLoader<T>,
@@ -132,8 +109,8 @@ public void matmulTile<
     uint3 li,
     uint3 wg,
     uint batch,
-    __ref vector<T.Shared, 4> smemA[TILE_K * (TILE_M / 4 + 1)],
-    __ref vector<T.Shared, VEC> smemB[TILE_K * (TILE_N / VEC)],
+    __ref vector<T, 4> smemA[TILE_K * (TILE_M / 4 + 1)],
+    __ref vector<T, VEC> smemB[TILE_K * (TILE_N / VEC)],
     A a,
     B b,
     E epilogue,
@@ -150,14 +127,14 @@ public void matmulTile<
     // A's tile is stored k-major in groups of 4 rows, so a thread reads its rows 4 at a time
     const uint A_ROW = TILE_M / 4 + 1;
 
-    // scalars, not vectors, so T can be a struct (emulated float64)
+    // 2D: Slang can't emit an array size that multiplies the TILE_M spec constant by VEC
     // sized by the largest TILE_M, with constant loop bounds: LLPC keeps an array sized by a spec constant in scratch
-    T accum[THREAD_SIZE_M_MAX][THREAD_SIZE_N];
+    vector<T, VEC> accum[THREAD_SIZE_M_MAX][THREAD_SIZE_N / VEC];
     [ForceUnroll] for (int i = 0; i < THREAD_SIZE_M_MAX; ++i)
     {
         if (i < THREAD_SIZE_M)
         {
-            [unroll] for (int j = 0; j < THREAD_SIZE_N; ++j) accum[i][j] = T(0);
+            [unroll] for (int j = 0; j < THREAD_SIZE_N / VEC; ++j) accum[i][j] = vector<T, VEC>(T(0));
         }
     }
 
@@ -185,10 +162,10 @@ public void matmulTile<
 
             if (IS_ALIGNED == 1)
             {
-                vector<T.Shared, VEC> loaded_vec = vector<T.Shared, VEC>(T(0).toShared());
+                vector<T, VEC> loaded_vec = vector<T, VEC>(T(0));
                 if (global_row < M && global_col < K)
                 {
-                    [unroll] for (int v = 0; v < VEC; ++v) loaded_vec[v] = a.load(batch, global_row, global_col + v).toShared();
+                    [unroll] for (int v = 0; v < VEC; ++v) loaded_vec[v] = a.load(batch, global_row, global_col + v);
                 }
 
                 [unroll] for (int v = 0; v < VEC; ++v) smemA[(col_A + v) * A_ROW + row_A / 4][row_A % 4] = loaded_vec[v];
@@ -200,11 +177,11 @@ public void matmulTile<
                 {
                     if (global_row < M && (global_col + v) < K)
                     {
-                        smemA[(col_A + v) * A_ROW + row_A / 4][row_A % 4] = a.load(batch, global_row, global_col + v).toShared();
+                        smemA[(col_A + v) * A_ROW + row_A / 4][row_A % 4] = a.load(batch, global_row, global_col + v);
                     }
                     else
                     {
-                        smemA[(col_A + v) * A_ROW + row_A / 4][row_A % 4] = T(0).toShared();
+                        smemA[(col_A + v) * A_ROW + row_A / 4][row_A % 4] = T(0);
                     }
                 }
             }
@@ -220,13 +197,13 @@ public void matmulTile<
             uint global_row = k_block + row_B;
             uint global_col = wg.x * TILE_N + col_B;
 
-            vector<T.Shared, VEC> loaded_vec = vector<T.Shared, VEC>(T(0).toShared());
+            vector<T, VEC> loaded_vec = vector<T, VEC>(T(0));
 
             if (IS_ALIGNED == 1)
             {
                 if (global_row < K && global_col < N)
                 {
-                    [unroll] for (int v = 0; v < VEC; ++v) loaded_vec[v] = b.load(batch, global_row, global_col + v).toShared();
+                    [unroll] for (int v = 0; v < VEC; ++v) loaded_vec[v] = b.load(batch, global_row, global_col + v);
                 }
             }
             else
@@ -235,7 +212,7 @@ public void matmulTile<
                 {
                     if (global_row < K && (global_col + v) < N)
                     {
-                        loaded_vec[v] = b.load(batch, global_row, global_col + v).toShared();
+                        loaded_vec[v] = b.load(batch, global_row, global_col + v);
                     }
                 }
             }
@@ -249,34 +226,29 @@ public void matmulTile<
         // compute the matmul for this tile
         for (int k = 0; k < TILE_K; k++)
         {
-            T b_frag[THREAD_SIZE_N];
+            vector<T, VEC> b_frag[THREAD_SIZE_N / VEC];
 
             [unroll] for (int j = 0; j < THREAD_SIZE_N / VEC; ++j)
             {
                 uint base_vec_col = (thread_col_start / VEC) + j;
-                vector<T.Shared, VEC> b_vec = smemB[k * VECTORS_PER_TILE_ROW_N + base_vec_col];
-                [unroll] for (int v = 0; v < VEC; ++v) b_frag[j * VEC + v] = T.fromShared(b_vec[v]);
+                b_frag[j] = smemB[k * VECTORS_PER_TILE_ROW_N + base_vec_col];
             }
 
-            T a_frag[THREAD_SIZE_M_MAX];
+            vector<T, 4> a_frag[THREAD_SIZE_M_MAX / 4];
             [ForceUnroll] for (int q = 0; q < THREAD_SIZE_M_MAX / 4; ++q)
             {
-                if (q < THREAD_SIZE_M / 4)
-                {
-                    vector<T.Shared, 4> a_vec = smemA[k * A_ROW + thread_row_start / 4 + q];
-                    [unroll] for (int r = 0; r < 4; ++r) a_frag[q * 4 + r] = T.fromShared(a_vec[r]);
-                }
+                if (q < THREAD_SIZE_M / 4) a_frag[q] = smemA[k * A_ROW + thread_row_start / 4 + q];
             }
 
             [ForceUnroll] for (int i = 0; i < THREAD_SIZE_M_MAX; ++i)
             {
                 if (i < THREAD_SIZE_M)
                 {
-                    T a_val = a_frag[i];
+                    T a_val = a_frag[i / 4][i % 4];
 
-                    [unroll] for (int j = 0; j < THREAD_SIZE_N; ++j)
+                    [unroll] for (int j = 0; j < THREAD_SIZE_N / VEC; ++j)
                     {
-                        accum[i][j] = accum[i][j] + b_frag[j] * a_val;
+                        accum[i][j] += b_frag[j] * a_val;
                     }
                 }
             }
@@ -298,6 +270,7 @@ public void matmulTile<
             [unroll] for (int j_vec = 0; j_vec < VECTORS_PER_THREAD_ROW_M; ++j_vec)
             {
                 uint g_col_base = global_col_start + (j_vec * VEC);
+                vector<T, VEC> result_vec = accum[i][j_vec];
 
                 if (IS_ALIGNED == 1)
                 {
@@ -306,7 +279,7 @@ public void matmulTile<
                         [unroll] for (int v = 0; v < VEC; ++v)
                         {
                             uint g_col = g_col_base + v;
-                            out.store(batch, g_row, g_col, epilogue.apply(batch, g_row, g_col, accum[i][j_vec * VEC + v]));
+                            out.store(batch, g_row, g_col, epilogue.apply(batch, g_row, g_col, result_vec[v]));
                         }
                     }
                 }
@@ -317,7 +290,7 @@ public void matmulTile<
                         uint g_col = g_col_base + v;
                         if (g_row < M && g_col < N)
                         {
-                            out.store(batch, g_row, g_col, epilogue.apply(batch, g_row, g_col, accum[i][j_vec * VEC + v]));
+                            out.store(batch, g_row, g_col, epilogue.apply(batch, g_row, g_col, result_vec[v]));
                         }
                     }
                 }
