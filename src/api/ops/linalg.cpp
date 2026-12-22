@@ -969,6 +969,47 @@ at::Tensor complex_householder_product(const at::Tensor& reflectors, const at::T
     return q;
 }
 
+// c = H c, or H^T c, for the block of reflectors H = I - V T V^T. T^-1 is the strict upper triangle of V^T V with 1 / tau on
+// the diagonal; a reflector with tau = 0 is the identity, so its v is zeroed
+void apply_block_reflector(const at::Tensor& reflectors, const at::Tensor& tau, const at::Tensor& c, bool transpose)
+{
+    int64_t m = reflectors.size(1), size = reflectors.size(2);
+    at::Tensor used = at::ne(tau, 0);
+    at::Tensor v = at::add(at::tril(reflectors, -1), at::eye(m, size, reflectors.options()));
+    v = at::mul(v, used.unsqueeze(1));
+    at::Tensor diagonal = at::where(used, at::reciprocal(tau), at::ones_like(tau));
+    at::Tensor inverse = at::add(at::triu(at::matmul(v.mT(), v), 1), at::diag_embed(diagonal));
+    at::Tensor w = packed(at::matmul(v.mT(), c));
+    dispatch_triangular_solve_shader(packed(transpose ? inverse.mT() : inverse), w, /*upper=*/!transpose, /*unit=*/false);
+    subtract_product(c, v, w);
+}
+
+// Q c, or Q^T c
+void blocked_apply_reflectors(const at::Tensor& a, const at::Tensor& tau, const at::Tensor& c, bool transpose)
+{
+    int64_t m = a.size(1), k = tau.size(1), blocks = (k + LINALG_BLOCK - 1) / LINALG_BLOCK;
+    for (int64_t step = 0; step < blocks; step++) {
+        int64_t j = (transpose ? step : blocks - 1 - step) * LINALG_BLOCK;
+        int64_t size = std::min(LINALG_BLOCK, k - j);
+        apply_block_reflector(block_of(a, j, m - j, j, size), tau.narrow(1, j, size), c.narrow(1, j, m - j), transpose);
+    }
+}
+
+// LAPACK's dgeqrf
+void blocked_geqrf(const at::Tensor& a, const at::Tensor& tau)
+{
+    int64_t m = a.size(1), n = a.size(2), k = tau.size(1);
+    for (int64_t j = 0; j < k; j += LINALG_BLOCK) {
+        int64_t size = std::min(LINALG_BLOCK, k - j), right = n - j - size;
+        at::Tensor panel = packed(block_of(a, j, m - j, j, size));
+        at::Tensor t = at::zeros({a.size(0), size}, tau.options());
+        dispatch_householder_shader(HouseholderMode::GEQRF, panel, t, at::Tensor(), true, false);
+        block_of(a, j, m - j, j, size).copy_(panel);
+        tau.narrow(1, j, size).copy_(t);
+        if (right > 0) apply_block_reflector(panel, t, block_of(a, j, m - j, j + size, right), /*transpose=*/true);
+    }
+}
+
 std::tuple<at::Tensor, at::Tensor> geqrf_impl(const at::Tensor& A)
 {
     TORCH_CHECK(A.dim() >= 2, "torch.geqrf: input must have at least 2 dimensions.");
@@ -978,7 +1019,10 @@ std::tuple<at::Tensor, at::Tensor> geqrf_impl(const at::Tensor& A)
     std::vector<int64_t> batch = batch_shape(A);
     at::Tensor qr = batched_copy(A, dtype);
     at::Tensor tau = at::zeros({qr.size(0), k}, qr.options());
-    if (qr.numel() > 0 && k > 0) dispatch_householder_shader(HouseholderMode::GEQRF, qr, tau, at::Tensor(), true, false);
+    if (qr.numel() > 0 && k > 0) {
+        if (blocks_linalg(qr, k, 8)) blocked_geqrf(qr, tau);
+        else dispatch_householder_shader(HouseholderMode::GEQRF, qr, tau, at::Tensor(), true, false);
+    }
     std::vector<int64_t> tau_shape = batch;
     tau_shape.push_back(k);
     return std::make_tuple(qr.view(A.sizes()).to(A.scalar_type()), tau.view(tau_shape).to(A.scalar_type()));
@@ -1008,7 +1052,13 @@ at::Tensor orgqr_impl(const at::Tensor& input, const at::Tensor& tau)
     at::Tensor q = batched_copy(input, dtype);
     at::Tensor t = tau.to(dtype).reshape({q.size(0), tau.size(-1)}).contiguous();
     if (t.size(1) == 0) return at::eye(input.size(-2), input.size(-1), input.options()).expand(input.sizes()).contiguous();
-    if (q.numel() > 0) dispatch_householder_shader(HouseholderMode::ORGQR, q, t, at::Tensor(), true, false);
+    if (q.numel() > 0 && blocks_linalg(q, t.size(1), 2)) {
+        at::Tensor product = at::eye(q.size(1), q.size(2), q.options()).expand(q.sizes()).contiguous();
+        blocked_apply_reflectors(q, t, product, /*transpose=*/false);
+        q = product;
+    } else if (q.numel() > 0) {
+        dispatch_householder_shader(HouseholderMode::ORGQR, q, t, at::Tensor(), true, false);
+    }
     return q.view(input.sizes()).to(input.scalar_type());
 }
 
@@ -1058,7 +1108,11 @@ at::Tensor ormqr_vulkan(const at::Tensor& input, const at::Tensor& tau, const at
     at::Tensor a = batched_copy(input.expand(with_matrix(batch_shape(other), input.size(-2), input.size(-1))), dtype);
     at::Tensor t = tau.to(dtype).unsqueeze(-2).expand(with_matrix(batch_shape(other), 1, tau.size(-1))).reshape({batches, tau.size(-1)}).contiguous();
     at::Tensor c = batched_copy(other, dtype);
-    if (c.numel() > 0 && t.size(1) > 0) dispatch_householder_shader(HouseholderMode::ORMQR, a, t, c, left, transpose);
+    if (c.numel() > 0 && t.size(1) > 0) {
+        // C Q = (Q^T C^T)^T
+        if (blocks_linalg(a, t.size(1), 2)) blocked_apply_reflectors(a, t, left ? c : c.mT(), left == transpose);
+        else dispatch_householder_shader(HouseholderMode::ORMQR, a, t, c, left, transpose);
+    }
     return column_major(c.view(other.sizes()).to(other.scalar_type()));
 }
 
