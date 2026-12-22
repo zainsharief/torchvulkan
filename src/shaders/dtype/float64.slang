@@ -326,23 +326,26 @@ public struct Float64Emulated : IArithmetic
             if (o.isZero()) return isZero() ? nan() : infinity(negative);
             return zero(negative);
         }
-        // sig / o.sig is in (1/2, 2): its quotient bits from 2^0 down to 2^-55, 11 at a time
+        // sig / o.sig is in (1/2, 2): its quotient bits from 2^0 down to 2^-57, 19 at a time
         uint64_t b = o.sig;
         uint64_t q = select(sig >= b, 1ull, 0ull);
         uint64_t rem = select(sig >= b, sig - b, sig);
-        float scale = 2048.0 / float(b);
-        [ForceUnroll] for (int i = 0; i < 5; i++)
-        {
-            // rem < b < 2^53, so rem * 2^11 fits; the float32 estimate of the next 11 bits is off by at most one, and
-            // the remainder it leaves, wrapping below zero, says which way
-            uint64_t d = uint64_t(uint(float(rem) * scale));
-            uint64_t t = (rem << 11) - d * b;
-            bool under = (t >> 63) != 0;
-            bool over = !under & (t >= b);
-            q = (q << 11) | (d - select(under, 1ull, 0ull) + select(over, 1ull, 0ull));
-            rem = t + select(under, b, 0ull) - select(over, b, 0ull);
-        }
-        return rounded(negative, exponent - o.exponent - 55, q, rem != 0);
+        float inverse = 1.0 / float(uint(b >> 21));
+        [ForceUnroll] for (int i = 0; i < 3; i++) q = (q << 19) | quotientStep(rem, b, inverse, 19);
+        return rounded(negative, exponent - o.exponent - 57, q, rem != 0);
+    }
+
+    // the next k (at most 19) bits of rem / b, leaving their remainder. The float32 estimate is off by at most one; the
+    // remainder it leaves wraps modulo 2^64 but fits in a signed 64-bit integer, and says which way
+    [ForceInline]
+    static uint quotientStep(inout uint64_t rem, uint64_t b, float inverse, uint k)
+    {
+        uint d = uint(float(uint(rem >> 21)) * asfloat((127 + k) << 23) * inverse);
+        uint64_t t = (rem << k) - uint64_t(d) * b;
+        bool under = (t >> 63) != 0;
+        bool over = !under & (t >= b);
+        rem = t + select(under, b, 0ull) - select(over, b, 0ull);
+        return d - select(under, 1u, 0u) + select(over, 1u, 0u);
     }
 
     public Float64Emulated squareRoot()
@@ -397,19 +400,15 @@ public struct Float64Emulated : IArithmetic
         rem = r;
     }
 
-    // the remainder of a / b with a's sign, exact: subtract b * 2^k for each k from the exponent difference down
+    // the remainder of a / b with a's sign, exact: long division, 19 quotient bits at a time
     public Float64Emulated mod(Float64Emulated o)
     {
         if (isNaN() || o.isNaN() || isInf() || o.isZero()) return nan();
         if (o.isInf() || isZero()) return this;
         if (exponent < o.exponent || (exponent == o.exponent && sig < o.sig)) return this;
-        uint64_t r = sig;
-        [loop] for (int k = exponent - o.exponent; k > 0; k--)
-        {
-            if (r >= o.sig) r -= o.sig;
-            r <<= 1;
-        }
-        if (r >= o.sig) r -= o.sig;
+        uint64_t r = sig >= o.sig ? sig - o.sig : sig;
+        float inverse = 1.0 / float(uint(o.sig >> 21));
+        [loop] for (int left = exponent - o.exponent; left > 0; left -= 19) quotientStep(r, o.sig, inverse, uint(min(left, 19)));
         if (r == 0) return zero(negative);
         return rounded(negative, o.exponent, r, false);
     }
