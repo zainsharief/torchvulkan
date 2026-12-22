@@ -189,6 +189,34 @@ void dispatch_triangular_solve_shader(const at::Tensor& a, const at::Tensor& x, 
     );
 }
 
+// emulated float64 factors and solves in blocks: the updates between them are matmuls, whose fixed-point kernel is many
+// times faster than the softfloat these kernels run on
+const int64_t LINALG_BLOCK = 32;
+
+bool blocks_linalg(const at::Tensor& a, int64_t n)
+{
+    return n > 2 * LINALG_BLOCK && a.scalar_type() == at::kDouble &&
+           get_device_context(a)->dtype_mode[static_cast<size_t>(at::kDouble)] == torchvulkan::DtypeMode::EMULATED;
+}
+
+// rows [i, i + m) and columns [j, j + n) of each matrix
+at::Tensor block_of(const at::Tensor& a, int64_t i, int64_t m, int64_t j, int64_t n)
+{
+    return a.narrow(1, i, m).narrow(2, j, n);
+}
+
+// a copy the kernels can work in: contiguous() can return a itself
+at::Tensor packed(const at::Tensor& a)
+{
+    return a.clone(at::MemoryFormat::Contiguous);
+}
+
+// c -= a b
+void subtract_product(const at::Tensor& c, const at::Tensor& a, const at::Tensor& b)
+{
+    if (c.numel() > 0) c.copy_(at::baddbmm(c, a, b, 1, -1));
+}
+
 void dispatch_householder_shader(HouseholderMode mode, const at::Tensor& a, const at::Tensor& tau, const at::Tensor& c, bool left, bool transpose)
 {
     DeviceContext* device = get_device_context(a);
@@ -346,6 +374,27 @@ void dispatch_eig_shader(const at::Tensor& h, const at::Tensor& v, const at::Ten
             static_cast<uint32_t>(count), 1, 1
         );
     });
+}
+
+// LAPACK's dpotrf, right-looking
+void blocked_cholesky(const at::Tensor& a, const at::Tensor& info)
+{
+    int64_t n = a.size(1);
+    for (int64_t j = 0; j < n; j += LINALG_BLOCK) {
+        int64_t size = std::min(LINALG_BLOCK, n - j), rest = n - j - size;
+        at::Tensor diagonal = packed(block_of(a, j, size, j, size));
+        at::Tensor failed = at::zeros_like(info);
+        dispatch_cholesky_shader(diagonal, failed);
+        info.copy_(at::where(at::logical_and(at::eq(info, 0), at::ne(failed, 0)), at::add(failed, j), info));
+        block_of(a, j, size, j, size).copy_(diagonal);
+        if (rest == 0) return;
+        // L21 = A21 L11^-T, solved as its transpose
+        at::Tensor below = packed(block_of(a, j + size, rest, j, size).mT());
+        dispatch_triangular_solve_shader(diagonal, below, /*upper=*/false, /*unit=*/false);
+        block_of(a, j + size, rest, j, size).copy_(below.mT());
+        block_of(a, j, size, j + size, rest).zero_();
+        subtract_product(block_of(a, j + size, rest, j + size, rest), below.mT(), below);
+    }
 }
 
 std::tuple<at::Tensor, at::Tensor> broadcast_batches(const at::Tensor& A, const at::Tensor& B)
@@ -716,7 +765,10 @@ std::tuple<at::Tensor, at::Tensor> cholesky_impl(const at::Tensor& A, bool upper
     std::vector<int64_t> batch = batch_shape(A);
     at::Tensor l = batched_copy(A, dtype);
     at::Tensor info = at::zeros({l.size(0)}, A.options().dtype(at::kInt));
-    if (l.numel() > 0) dispatch_cholesky_shader(l, info);
+    if (l.numel() > 0) {
+        if (blocks_linalg(l, l.size(1))) blocked_cholesky(l, info);
+        else dispatch_cholesky_shader(l, info);
+    }
     at::Tensor L = l.view(A.sizes()).to(A.scalar_type());
     if (upper) L = L.mT().contiguous();
     return std::make_tuple(L, info.view(batch));
