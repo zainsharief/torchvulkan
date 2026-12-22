@@ -33,6 +33,9 @@ divide, sqrt, fmod and the conversions are correctly rounded, so they match the 
 float64 computes in float32 (exp, log, sin, ...) compute in float32 here too, so they match native float64.
 
 No Float64 type reaches the SPIR-V: a double travels as its 8 bytes in a uint64_t.
+
+The arithmetic is [noinline]: inlined, the largest kernels hold hundreds of copies and twice the SPIR-V. fromI64 is not:
+it takes loop counters, and SPIRV-Cross moves a pure call past its counter's update.
 */
 
 static const uint64_t F64_SIGN = 0x8000000000000000ull;
@@ -187,6 +190,7 @@ public struct Float64Emulated : IArithmetic
 
     public static Float64Emulated fromU64(uint64_t v) { return v == 0 ? zero(false) : rounded(false, 0, v, false); }
 
+    [noinline]
     public static Float64Emulated fromF32(float f)
     {
         uint x = asuint(f);
@@ -201,6 +205,7 @@ public struct Float64Emulated : IArithmetic
     }
 
     // to nearest even, as the native conversion
+    [noinline]
     public float toF32()
     {
         uint s = negative ? 0x80000000u : 0u;
@@ -246,6 +251,7 @@ public struct Float64Emulated : IArithmetic
         return sig << 11;  // [2^63, 2^64)
     }
 
+    [noinline]
     public Float64Emulated add(Float64Emulated o)
     {
         if (!isNormalized() | !o.isNormalized()) return addSpecial(this, o);
@@ -282,6 +288,7 @@ public struct Float64Emulated : IArithmetic
 
     public Float64Emulated sub(Float64Emulated o) { return add(o.isNaN() ? o : o.neg()); }
 
+    [noinline]
     public Float64Emulated mul(Float64Emulated o)
     {
         if (!isNormalized() | !o.isNormalized()) return mulSpecial(this, o);
@@ -314,6 +321,7 @@ public struct Float64Emulated : IArithmetic
         return zero(negative);
     }
 
+    [noinline]
     public Float64Emulated div(Float64Emulated o)
     {
         bool negative = this.negative != o.negative;
@@ -348,6 +356,7 @@ public struct Float64Emulated : IArithmetic
         return d - select(under, 1u, 0u) + select(over, 1u, 0u);
     }
 
+    [noinline]
     public Float64Emulated squareRoot()
     {
         if (isNaN()) return quieted();
@@ -401,6 +410,7 @@ public struct Float64Emulated : IArithmetic
     }
 
     // the remainder of a / b with a's sign, exact: long division, 19 quotient bits at a time
+    [noinline]
     public Float64Emulated mod(Float64Emulated o)
     {
         if (isNaN() || o.isNaN() || isInf() || o.isZero()) return nan();
