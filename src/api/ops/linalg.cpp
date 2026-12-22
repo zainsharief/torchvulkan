@@ -219,9 +219,10 @@ void dispatch_triangular_solve_shader(const at::Tensor& a, const at::Tensor& x, 
 // times faster than the softfloat these kernels run on
 const int64_t LINALG_BLOCK = 32;
 
-bool blocks_linalg(const at::Tensor& a, int64_t n)
+// each caller's cutoff, in blocks, is where blocking measured faster
+bool blocks_linalg(const at::Tensor& a, int64_t n, int64_t cutoff)
 {
-    return n > 2 * LINALG_BLOCK && a.scalar_type() == at::kDouble &&
+    return n > cutoff * LINALG_BLOCK && a.scalar_type() == at::kDouble &&
            get_device_context(a)->dtype_mode[static_cast<size_t>(at::kDouble)] == torchvulkan::DtypeMode::EMULATED;
 }
 
@@ -402,6 +403,20 @@ void dispatch_eig_shader(const at::Tensor& h, const at::Tensor& v, const at::Ten
     });
 }
 
+void blocked_triangular_solve(const at::Tensor& a, const at::Tensor& x, bool upper, bool unit)
+{
+    int64_t n = a.size(1);
+    for (int64_t done = 0; done < n; done += LINALG_BLOCK) {
+        int64_t size = std::min(LINALG_BLOCK, n - done), rest = n - done - size;
+        int64_t j = upper ? rest : done;
+        at::Tensor solved = packed(x.narrow(1, j, size));
+        dispatch_triangular_solve_shader(packed(block_of(a, j, size, j, size)), solved, upper, unit);
+        x.narrow(1, j, size).copy_(solved);
+        int64_t next = upper ? 0 : j + size;
+        subtract_product(x.narrow(1, next, rest), block_of(a, next, rest, j, size), solved);
+    }
+}
+
 // LAPACK's dpotrf, right-looking
 void blocked_cholesky(const at::Tensor& a, const at::Tensor& info)
 {
@@ -462,7 +477,8 @@ at::Tensor solve_triangular_left(const at::Tensor& A, const at::Tensor& B, bool 
     std::vector<int64_t> out_shape = b.sizes().vec();
     at::Tensor a_batched = batched_copy(a, dtype);
     at::Tensor x = batched_copy(b, dtype);
-    dispatch_triangular_solve_shader(a_batched, x, upper, unit);
+    if (blocks_linalg(a_batched, a_batched.size(1), 1)) blocked_triangular_solve(a_batched, x, upper, unit);
+    else dispatch_triangular_solve_shader(a_batched, x, upper, unit);
     return x.view(out_shape).to(B.scalar_type());
 }
 
@@ -478,6 +494,27 @@ at::Tensor permutation_from_pivots(const at::Tensor& pivots, int64_t m)
     if (k == 0) return at::arange(m, perm.options()).expand(batch).contiguous();
     if (perm.numel() > 0) dispatch_pivot_permutation_shader(pivots.to(at::kInt).reshape({batches, k}).contiguous(), perm);
     return perm.view(batch);
+}
+
+// LAPACK's dgetrf, right-looking
+void blocked_lu(const at::Tensor& a, const at::Tensor& pivots)
+{
+    int64_t m = a.size(1), n = a.size(2), k = std::min(m, n);
+    for (int64_t j = 0; j < k; j += LINALG_BLOCK) {
+        int64_t size = std::min(LINALG_BLOCK, k - j), below = m - j - size, right = n - j - size;
+        at::Tensor panel = packed(block_of(a, j, m - j, j, size));
+        at::Tensor swaps = at::empty({a.size(0), size}, pivots.options());
+        dispatch_lu_shader(panel, swaps);
+        pivots.narrow(1, j, size).copy_(at::add(swaps, j));
+        at::Tensor rows = a.narrow(1, j, m - j);
+        rows.copy_(at::gather(rows, 1, permutation_from_pivots(swaps, m - j).unsqueeze(2).expand(rows.sizes())));
+        block_of(a, j, m - j, j, size).copy_(panel);
+        if (right == 0) continue;
+        at::Tensor u = packed(block_of(a, j, size, j + size, right));
+        dispatch_triangular_solve_shader(packed(panel.narrow(1, 0, size)), u, /*upper=*/false, /*unit=*/true);
+        block_of(a, j, size, j + size, right).copy_(u);
+        subtract_product(block_of(a, j + size, below, j + size, right), panel.narrow(1, size, below), u);
+    }
 }
 
 // LU one column per step on the real and imaginary planes (real input uses the real one), with LAPACK's getrf pivoting
@@ -538,7 +575,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> lu_factor_impl(const at::Tensor& 
     at::Tensor pivots = at::empty({lu.size(0), k}, A.options().dtype(at::kInt));
     at::Tensor info = at::zeros({lu.size(0)}, A.options().dtype(at::kInt));
     if (lu.numel() > 0) {
-        dispatch_lu_shader(lu, pivots);
+        if (blocks_linalg(lu, k, 4)) blocked_lu(lu, pivots);
+        else dispatch_lu_shader(lu, pivots);
         // LAPACK's info is the first zero pivot
         at::Tensor zero = at::eq(at::diagonal(lu, 0, -2, -1), 0);
         at::Tensor first = at::add(at::argmax(zero.to(at::kInt), -1), 1);
@@ -786,7 +824,7 @@ std::tuple<at::Tensor, at::Tensor> cholesky_impl(const at::Tensor& A, bool upper
     at::Tensor l = batched_copy(A, dtype);
     at::Tensor info = at::zeros({l.size(0)}, A.options().dtype(at::kInt));
     if (l.numel() > 0) {
-        if (blocks_linalg(l, l.size(1))) blocked_cholesky(l, info);
+        if (blocks_linalg(l, l.size(1), 2)) blocked_cholesky(l, info);
         else dispatch_cholesky_shader(l, info);
     }
     at::Tensor L = l.view(A.sizes()).to(A.scalar_type());
