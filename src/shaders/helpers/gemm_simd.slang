@@ -51,7 +51,7 @@ public struct StridedMatrix<T : ITorchVulkan> : IMatmulLoader<T>, IMatmulStore<T
         this.strides = strides;
     }
 
-    uint offset(uint batch, uint row, uint col)
+    public uint offset(uint batch, uint row, uint col)
     {
         uint col_offset = (IS_ALIGNED == 1) ? col : col * strides.col;
         return batch * strides.batch + row * strides.row + col_offset;

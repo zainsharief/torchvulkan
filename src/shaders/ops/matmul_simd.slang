@@ -2,6 +2,7 @@ module matmul_simd;
 
 import helpers.gemm_simd;
 import helpers.dot2;
+import helpers.gemm_fixed;
 
 struct MatmulPushConstants<T : ITorchVulkan>
 {
@@ -42,6 +43,25 @@ void matmul_simd_main<T : ITorchVulkan, let VEC : int>(
 
     matmulTile<Acc, VEC, AccumMatrix<T>, AccumMatrix<T>, Epilogue, AccumMatrix<T>>(
         li, wg, wg.z, smemA, smemB, a, b, epilogue, out, pcs.M, pcs.N, pcs.K);
+}
+
+[shader("compute")]
+[numthreads(WG_x, WG_y, 1)]
+void matmul_fixed_main<T : ITorchVulkan>( // built for emulated float64 only; T just matches the other matmul entry points
+    uint3 li : SV_GroupThreadID,
+    uint3 wg : SV_GroupID,
+    uniform MatmulPushConstants<Float64Emulated> pcs)
+{
+    typealias F = Float64Emulated;
+    typealias Epilogue = LinearEpilogue<F, Activation<F>, AccumMatrix<F>>;
+
+    AccumMatrix<F> a = AccumMatrix<F>(pcs.tensor_a, pcs.strides_A);
+    AccumMatrix<F> b = AccumMatrix<F>(pcs.tensor_b, pcs.strides_B);
+    AccumMatrix<F> bias = AccumMatrix<F>(pcs.tensor_bias, pcs.strides_bias);
+    AccumMatrix<F> out = AccumMatrix<F>(pcs.tensor_out, pcs.strides_C);
+    Epilogue epilogue = Epilogue(F.fromPushScalar(pcs.alpha), F.fromPushScalar(pcs.beta), bias);
+
+    matmulFixed<Epilogue>(li, wg, wg.z, a, b, epilogue, out, pcs.M, pcs.N, pcs.K);
 }
 
 // float16 matmul on packed dot products: each OpFDot2MixAcc32VALVE multiplies a pair of halves along K and adds both

@@ -158,6 +158,7 @@ const uint32_t MATMUL_TILE_N = 128;
 const uint32_t MATMUL_TILE_K = 16;
 const uint32_t MATMUL_MAX_TILE_M = 128;
 const uint32_t MATMUL_WG = 16;
+const uint32_t MATMUL_FIXED_TILE_M = 64; // FIXED_TILE_M in helpers/gemm_fixed.slang
 // matmul_dot2_main: 8 threads along N (16 columns each) by 16 along M
 const uint32_t MATMUL_DOT2_WG_X = 8;
 const uint32_t MATMUL_DOT2_WG_Y = 16;
@@ -173,6 +174,25 @@ uint64_t matmul_tune_key(const MatmulOperands& ops, uint32_t M, uint32_t N, uint
     uint64_t self_transposed = ops.self_b.stride(-1) != 1;
     uint64_t other_transposed = ops.other_b.stride(-1) != 1;
     return self_transposed | (other_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) | (log2_ceil(B) << 32);
+}
+
+// emulated float64 runs matmul_fixed_main: 4 x 4 outputs per thread, so its tile's columns set WG_x
+bool matmul_is_fixed(const DeviceContext* device, c10::ScalarType dtype)
+{
+    return dtype == at::kDouble && device->dtype_mode[static_cast<size_t>(dtype)] == torchvulkan::DtypeMode::EMULATED;
+}
+
+bool matmul_fixed_fits(DeviceContext* device, uint32_t tile_n, uint32_t subgroup, uint32_t M, uint32_t N)
+{
+    const auto& limits = device->properties.limits;
+    // must match the shared arrays in helpers/gemm_fixed.slang
+    uint64_t shared_bytes = 8 * MATMUL_TILE_K * (MATMUL_FIXED_TILE_M + 2 + MATMUL_TILE_N) + 2 * sizeof(uint32_t) * (MATMUL_FIXED_TILE_M + MATMUL_TILE_N);
+    uint64_t max_m = uint64_t(1) << log2_ceil(M);
+    uint64_t max_n = uint64_t(1) << log2_ceil(N);
+    uint32_t threads = tile_n / 4 * MATMUL_WG;
+    if (threads > limits.maxComputeWorkGroupInvocations || shared_bytes > limits.maxComputeSharedMemorySize) return false;
+    if (ceil_div(max_m, MATMUL_FIXED_TILE_M) > limits.maxComputeWorkGroupCount[1] || ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[0]) return false;
+    return !device->support_subgroup_control || threads <= subgroup * device->max_workgroup_subgroups;
 }
 
 // whether the SIMD kernel can run an M x N output with this tile and subgroup size
@@ -244,6 +264,7 @@ TuneDispatch matmul_simd_dispatch(
     const at::Scalar& alpha,
     const at::Scalar& beta,
     uint32_t tile_m,
+    uint32_t tile_n,
     uint32_t subgroup,
     uint32_t use_dot2,
     int64_t b0,
@@ -298,7 +319,7 @@ TuneDispatch matmul_simd_dispatch(
     else
     {
         d.key = ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype};
-        d.spd.push(MATMUL_WG)
+        d.spd.push(matmul_is_fixed(get_device_context(out), result_dtype) ? tile_n / 4 : MATMUL_WG)
              .push(MATMUL_WG)
              .push(isAligned)
              .push(has_bias)
@@ -324,7 +345,7 @@ TuneDispatch matmul_simd_dispatch(
     d.read = {ops.self_b, ops.other_b};
     if (has_bias) d.read.push_back(ops.bias_b);
     d.write = {out};
-    d.groupX = static_cast<uint32_t>(ceil_div(N, MATMUL_TILE_N));
+    d.groupX = static_cast<uint32_t>(ceil_div(N, tile_n));
     d.groupY = static_cast<uint32_t>(ceil_div(M, tile_m));
     d.groupZ = static_cast<uint32_t>(batch);
     return d;
@@ -380,17 +401,22 @@ at::Tensor dispatch_matmul_simd_shader(
         "torchvulkan [ERROR]: matmul with N = ", N, " needs more column tiles than the device allows.");
 
     materialize_cow(out);
+    bool fixed = matmul_is_fixed(device, result_dtype);
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
-        return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[0], config[1], config[2], b0, batch);
+        uint32_t tile_m = fixed ? MATMUL_FIXED_TILE_M : config[0];
+        uint32_t tile_n = fixed ? config[0] : MATMUL_TILE_N;
+        return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, tile_m, tile_n, config[1], config[2], b0, batch);
     };
 
     TuneSpace space;
     space.params = {
-        {"tile_m", {128, 64}},
+        {fixed ? "tile_n" : "tile_m", {128, 64}},
         {"subgroup", subgroup_size_options(device)},
         {"dot2", matmul_dot2_options(device, result_dtype)},
     };
-    space.valid = [&](const TuneConfig& config) { return matmul_simd_fits(device, compute_type, config[0], config[1], M, N); };
+    space.valid = [&](const TuneConfig& config) {
+        return fixed ? matmul_fixed_fits(device, config[0], config[1], M, N) : matmul_simd_fits(device, compute_type, config[0], config[1], M, N);
+    };
 
     const int64_t max_batch = limits.maxComputeWorkGroupCount[2];
     // the dot2 kernel runs about half as fast on operands it can't load in vectors, so those calls are tuned on their own
@@ -525,7 +551,7 @@ at::Tensor dispatch_matmul_coop_shader(
 
     materialize_cow(out);
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
-        if (!matmul_coop_kernel(config)) return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[9], config[7], config[10], b0, batch);
+        if (!matmul_coop_kernel(config)) return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[9], MATMUL_TILE_N, config[7], config[10], b0, batch);
         CoopTiling t = matmul_coop_tiling(config);
         uint32_t tile_m = coop_tile_m(t);
         uint32_t tile_n = coop_tile_n(t);

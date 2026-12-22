@@ -264,7 +264,8 @@ KERNELS = [
         Entry('cast_main', [], ('vec',), pairs=CAST_PAIRS),
     ]),
     Kernel('matmul_simd', 'ops/matmul_simd.slang', [
-        Entry('matmul_simd_main', DTYPES + EMULATED_FLOATS + EMULATED_INTEGERS + FLOAT8, ('vec',)),
+        Entry('matmul_simd_main', DTYPES + [F16_EMULATED, BF16_EMULATED] + EMULATED_INTEGERS + FLOAT8, ('vec',)),
+        Entry('matmul_fixed_main', [F64_EMULATED]),
     ]),
     Kernel('matmul_dot2', 'ops/matmul_simd.slang', [
         Entry('matmul_dot2_main', [F16]),
