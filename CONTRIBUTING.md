@@ -101,10 +101,17 @@ Match the code around your change. In particular:
 
 **Host code (C++20, `src/`)**
 
-- Ops live in `src/api/ops/<area>.cpp` as plain functions that call `dispatch_<op>_shader` helpers. No C++
-  templates or code generation for kernels. Shared helpers go in `src/api/ops/helpers.h`.
-- Write outputs through the existing helpers (`get_output_address`, `OutputTarget`, `resize_output`) so
-  copy-on-write, in-place and `out=` behave correctly.
+- Ops live in `src/api/ops/<area>.cpp` as plain functions. No C++ templates or code generation for kernels. Shared
+  helpers go in `src/api/ops/helpers.h`.
+- Dispatch a kernel by filling its generated `kernels::<Kernel>::Spec` and `kernels::<Kernel>::Push` structs. Leaving
+  out a constant the kernel reads doesn't compile.
+- Bind tensors through `Bindings` (`io.read(t)`, `io.write(t)`), which tracks what the dispatch reads and writes and
+  handles copy-on-write. Never push a raw address.
+- Elementwise ops register `Structured<at::native::structured_<op>_out>` and a `DispatchStub` kernel that calls
+  `run_elementwise` (see `binary.cpp`). Other structured ops register `StructuredKernel` (see `upsample.cpp`). Both run
+  PyTorch's own argument checks, so don't repeat them. An op that isn't structured writes its `out=` with `fill_out`.
+- If PyTorch's composite for an op already works on the device, don't register the op.
+- Name tuning params and read them by name (`config["bk"]`). List the kernels that read a param if not all do.
 - Don't register a `CompositeImplicitAutograd` op at `PrivateUse1`: it breaks autograd.
 - torchvulkan builds against one PyTorch minor version (see `pyproject.toml`). Don't widen the pin.
 
@@ -115,8 +122,8 @@ Match the code around your change. In particular:
 - Write a kernel once over `ITorchVulkan`. No preprocessor defines and no per-dtype copies.
 - Pass buffers as plain `uint64_t` addresses. Pointer-typed push constants don't compile on every driver.
 - Put 8-byte push-constant members before 4-byte ones.
-- Op-specific specialization constants start at ID 24 (`SpecializationBuilder::at`). Check that the IDs don't
-  collide with those of the helpers your kernel imports.
+- Op-specific specialization constants start at ID 24. Check that the IDs don't collide with those of the helpers
+  your kernel imports.
 - Every subgroup in a workgroup must reach the same barriers. Don't size `groupshared` arrays with a
   specialization constant.
 - Avoid names reserved in Metal Shading Language (for example `thread`): they break pipeline creation on macOS.
