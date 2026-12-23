@@ -153,6 +153,7 @@ jobs:
         env:
           PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
           SKBUILD_CMAKE_GENERATOR: Ninja
+          SKBUILD_CMAKE_ARGS: "-DTORCHVULKAN_WERROR=ON"
           TORCHVULKAN_PREBUILT_SHADERS: ${{ runner.temp }}/spv
           MVK_CONFIG_LOG_LEVEL: 3
           VK_LOADER_DEBUG: all
