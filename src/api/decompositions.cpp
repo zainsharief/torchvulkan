@@ -1,4 +1,35 @@
 #include <torch/extension.h>
+#include <ATen/ops/special_xlog1py_meta.h>
+#include <ATen/ops/heaviside_meta.h>
+#include <ATen/ops/hardshrink_meta.h>
+#include <ATen/ops/addmv_meta.h>
+#include <ATen/ops/threshold_native.h>
+#include <ATen/ops/elu_backward_meta.h>
+#include <ATen/ops/glu_meta.h>
+#include <ATen/ops/hardsigmoid_backward_meta.h>
+#include <ATen/ops/linalg_vector_norm_meta.h>
+#include <ATen/ops/logit_backward_meta.h>
+#include <ATen/ops/mse_loss_meta.h>
+#include <ATen/ops/norm_meta.h>
+#include <ATen/ops/renorm_meta.h>
+#include <ATen/ops/sigmoid_backward_meta.h>
+#include <ATen/ops/silu_backward_meta.h>
+#include <ATen/ops/smooth_l1_loss_meta.h>
+#include <ATen/ops/softplus_backward_meta.h>
+#include <ATen/ops/softshrink_meta.h>
+#include <ATen/ops/_log_softmax_meta.h>
+#include <ATen/ops/_log_softmax_backward_data_meta.h>
+#include <ATen/ops/_softmax_meta.h>
+#include <ATen/ops/_softmax_backward_data_meta.h>
+#include <ATen/ops/elu_meta.h>
+#include <ATen/ops/hardshrink_backward_meta.h>
+#include <ATen/ops/hardsigmoid_meta.h>
+#include <ATen/ops/leaky_relu_meta.h>
+#include <ATen/ops/leaky_relu_backward_meta.h>
+#include <ATen/ops/mish_meta.h>
+#include <ATen/ops/softplus_meta.h>
+#include <ATen/ops/softshrink_backward_meta.h>
+#include <ATen/ops/tanh_backward_meta.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/TypeProperties.h>
 #include <ATen/MemoryOverlap.h>
@@ -106,12 +137,9 @@ at::Tensor& addr_out_vulkan(const at::Tensor& self, const at::Tensor& vec1, cons
     return at::native::math_addr_out(self, vec1, vec2, beta, alpha, out);
 }
 
-at::Tensor& addmv_out_vulkan(const at::Tensor& self, const at::Tensor& mat, const at::Tensor& vec, const at::Scalar& beta, const at::Scalar& alpha, at::Tensor& out)
+at::Tensor addmv_vulkan(const at::Tensor& self, const at::Tensor& mat, const at::Tensor& vec, const at::Scalar& beta, const at::Scalar& alpha)
 {
-    // structured like torch's: the result has mat's dtype, and out must too (mv.out passes out as self)
     at::ScalarType odt = mat.scalar_type();
-    TORCH_CHECK(out.scalar_type() == odt, "Expected out tensor to have dtype ", odt, ", but got ", out.scalar_type(), " instead");
-    check_out_device(out, mat);
     bool low = is_low_prec(odt);
     at::Scalar a = alpha, b = beta;
     if (at::isIntegralType(odt, /*includeBool=*/true)) { a = alpha.toLong(); b = beta.toLong(); }
@@ -120,22 +148,24 @@ at::Tensor& addmv_out_vulkan(const at::Tensor& self, const at::Tensor& mat, cons
     at::Tensor v = low ? vec.to(at::kFloat) : vec;
     at::Tensor res = at::mul(at::mm(m, v.unsqueeze(1)).squeeze(1), a);
     if (b.toComplexDouble() != c10::complex<double>(0.0)) res = at::add(res, at::mul(low ? self.to(at::kFloat) : self, b));
-    return fill_out(out, res.to(odt));
+    return res.to(odt);
 }
 
-at::Tensor& linalg_vector_norm_out_vulkan(const at::Tensor& self, const at::Scalar& ord, at::OptionalIntArrayRef dim, bool keepdim, c10::optional<at::ScalarType> dtype, at::Tensor& out)
+at::Tensor linalg_vector_norm_vulkan(
+    const at::Tensor& self, const at::Scalar& ord, at::OptionalIntArrayRef dim, bool keepdim, c10::optional<at::ScalarType> dtype)
 {
-    at::Tensor x = dtype.has_value() ? self.to(*dtype) : self;
-    return fill_out(out, p_norm(x, ord.toDouble(), dim, keepdim));
+    at::ScalarType compute = dtype.value_or(self.scalar_type());
+    if (self.is_complex()) compute = c10::toComplexType(compute); // the norm itself is real
+    return p_norm(self.to(compute), ord.toDouble(), dim, keepdim);
 }
 
-at::Tensor& norm_scalaropt_dim_out_vulkan(const at::Tensor& self, const c10::optional<at::Scalar>& p, at::IntArrayRef dim, bool keepdim, at::Tensor& out)
+at::Tensor norm_scalaropt_dim_vulkan(const at::Tensor& self, const c10::optional<at::Scalar>& p, at::IntArrayRef dim, bool keepdim)
 {
     double pv = p.has_value() ? p->toDouble() : 2.0;
-    return fill_out(out, p_norm(self, pv, dim, keepdim));
+    return p_norm(self, pv, dim, keepdim);
 }
 
-at::Tensor& renorm_out_vulkan(const at::Tensor& self, const at::Scalar& p, int64_t dim, const at::Scalar& maxnorm, at::Tensor& out)
+at::Tensor renorm_vulkan(const at::Tensor& self, const at::Scalar& p, int64_t dim, const at::Scalar& maxnorm)
 {
     int64_t d = c10::maybe_wrap_dim(dim, self.dim());
     std::vector<int64_t> rdims;
@@ -144,40 +174,24 @@ at::Tensor& renorm_out_vulkan(const at::Tensor& self, const at::Scalar& p, int64
     at::Tensor norms = p_norm(self, p.toDouble(), rdims, /*keepdim=*/true);
     at::Tensor scaled = at::mul(at::reciprocal(at::add(norms, 1e-7)), maxnorm.toDouble());
     at::Tensor factor = at::where(at::gt(norms, maxnorm), scaled, at::ones_like(scaled));
-    return fill_out(out, at::mul(self, factor));
+    return at::mul(self, factor);
 }
 
-at::Tensor& softshrink_out_vulkan(const at::Tensor& self, const at::Scalar& lambd, at::Tensor& out)
+at::Tensor softshrink_vulkan(const at::Tensor& self, const at::Scalar& lambd)
 {
     at::Tensor res = at::mul(at::sign(self), at::clamp_min(at::sub(at::abs(self), lambd), 0));
-    return fill_out(out, res);
+    return res;
 }
 
-at::Tensor& hardshrink_out_vulkan(const at::Tensor& self, const at::Scalar& lambd, at::Tensor& out)
-{
-    return fill_exact_out(out, at::where(at::le(at::abs(self), lambd), at::zeros_like(self), self));
-}
+at::Tensor hardshrink_vulkan(const at::Tensor& self, const at::Scalar& lambd) { return at::where(at::le(at::abs(self), lambd), at::zeros_like(self), self); }
 
-at::Tensor& threshold_out_vulkan(const at::Tensor& self, const at::Scalar& threshold, const at::Scalar& value, at::Tensor& out)
-{
-    // in place on a self-overlapping (expanded) tensor: threshold is idempotent, so apply it to the distinct elements
-    if (out.is_same(self) && at::has_internal_overlap(out) == at::MemOverlap::Yes) {
-        std::vector<int64_t> sizes = out.sizes().vec();
-        for (int64_t d = 0; d < out.dim(); d++) if (out.stride(d) == 0) sizes[d] = 1;
-        at::Tensor distinct = out.as_strided(sizes, out.strides(), out.storage_offset());
-        distinct.copy_(at::where(at::le(distinct, threshold), at::scalar_tensor(value, self.options()), distinct));
-        return out;
-    }
-    return fill_out(out, at::where(at::le(self, threshold), at::scalar_tensor(value, self.options()), self));
-}
-
-at::Tensor& glu_out_vulkan(const at::Tensor& self, int64_t dim, at::Tensor& out)
+at::Tensor glu_vulkan(const at::Tensor& self, int64_t dim)
 {
     int64_t d = c10::maybe_wrap_dim(dim, self.dim());
     int64_t half = self.size(d) / 2;
     at::Tensor a = self.narrow(d, 0, half);
     at::Tensor b = self.narrow(d, half, half);
-    return fill_out(out, at::mul(a, at::sigmoid(b)));
+    return at::mul(a, at::sigmoid(b));
 }
 
 at::Tensor prelu_vulkan(const at::Tensor& self, const at::Tensor& weight)
@@ -208,7 +222,7 @@ at::Tensor huber_loss_vulkan(const at::Tensor& self, const at::Tensor& target, i
     return reduce_loss(at::where(at::lt(absd, delta), quad, lin), reduction);
 }
 
-at::Tensor& smooth_l1_loss_out_vulkan(const at::Tensor& self, const at::Tensor& target, int64_t reduction, double beta, at::Tensor& out)
+at::Tensor smooth_l1_loss_vulkan(const at::Tensor& self, const at::Tensor& target, int64_t reduction, double beta)
 {
     at::Tensor d = at::sub(self, target);
     at::Tensor absd = at::abs(d);
@@ -220,13 +234,13 @@ at::Tensor& smooth_l1_loss_out_vulkan(const at::Tensor& self, const at::Tensor& 
         at::Tensor lin = at::sub(absd, 0.5 * beta);
         loss = at::where(at::lt(absd, beta), quad, lin);
     }
-    return fill_out(out, reduce_loss(loss, reduction));
+    return reduce_loss(loss, reduction);
 }
 
-at::Tensor& mse_loss_out_vulkan(const at::Tensor& self, const at::Tensor& target, int64_t reduction, at::Tensor& out)
+at::Tensor mse_loss_vulkan(const at::Tensor& self, const at::Tensor& target, int64_t reduction)
 {
     at::Tensor d = at::sub(self, target);
-    return fill_out(out, reduce_loss(at::mul(d, d), reduction));
+    return reduce_loss(at::mul(d, d), reduction);
 }
 
 at::Tensor binary_cross_entropy_vulkan(const at::Tensor& self, const at::Tensor& target, const c10::optional<at::Tensor>& weight, int64_t reduction)
@@ -255,12 +269,12 @@ at::Tensor soft_margin_loss_vulkan(const at::Tensor& self, const at::Tensor& tar
     return low ? r.to(odt) : r;
 }
 
-at::Tensor& special_xlog1py_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out)
+at::Tensor special_xlog1py_vulkan(const at::Tensor& self, const at::Tensor& other)
 {
     auto up = [](const at::Tensor& t) {
         return (t.is_floating_point() && !is_low_prec(t.scalar_type())) ? t : t.to(at::kFloat);
     };
-    return fill_out(out, at::xlogy(up(self), at::add(up(other), 1)));
+    return at::xlogy(up(self), at::add(up(other), 1));
 }
 
 at::Tensor trace_vulkan(const at::Tensor& self)
@@ -275,7 +289,8 @@ at::Tensor& masked_fill_write(at::Tensor& self, const at::Tensor& mask, const at
 {
     if (at::has_internal_overlap(self) != at::MemOverlap::Yes) {
         at::assert_no_partial_overlap(self, mask);
-        return copy_inplace_result(self, result);
+        TORCH_CHECK(result.sizes() == self.sizes(), "output with shape ", self.sizes(), " doesn't match the broadcast shape ", result.sizes());
+        return self.copy_(result);
     }
     TORCH_WARN("Use of masked_fill_ on expanded tensors is deprecated. Please clone() the tensor before performing this operation. "
                "This also applies to advanced indexing e.g. tensor[mask] = scalar");
@@ -337,19 +352,14 @@ at::Tensor& nan_to_num_out_vulkan(const at::Tensor& self, c10::optional<double> 
     return fill_out(out, r);
 }
 
-at::Tensor& heaviside_out_vulkan(const at::Tensor& self, const at::Tensor& values, at::Tensor& out)
+at::Tensor heaviside_vulkan(const at::Tensor& self, const at::Tensor& values)
 {
-    // the structured meta function's checks, which a PrivateUse1 out= kernel doesn't get
-    TORCH_CHECK(!self.is_complex() && !values.is_complex() && (!out.defined() || !out.is_complex()),
-                "heaviside is not yet implemented for complex tensors.");
-    TORCH_CHECK(self.dtype() == values.dtype() && (!out.defined() || self.dtype() == out.dtype()),
-                "heaviside is not yet implemented for tensors with different dtypes.");
     at::Tensor one = at::scalar_tensor(1, self.options());
     at::Tensor zero = at::scalar_tensor(0, self.options());
     at::Tensor r = at::where(at::gt(self, 0), one, values);
     r = at::where(at::lt(self, 0), zero, r);
     if (self.is_floating_point()) r = at::where(at::isnan(self), self, r);
-    return fill_out(out, r);
+    return r;
 }
 
 // torch's cat checks and output shape (legacy empty 1-D inputs are skipped), then each input copied into its slice
@@ -925,30 +935,24 @@ double loss_grad_scale(const at::Tensor& self, int64_t reduction)
     return (reduction == 1 && self.numel() > 0) ? 1.0 / static_cast<double>(self.numel()) : 1.0;
 }
 
-at::Tensor& sigmoid_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& output, at::Tensor& grad_input)
+at::Tensor sigmoid_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& output)
 {
     // complex: grad * conj(derivative), as the CPU
-    return fill_out(grad_input, at::mul(grad_output, at::mul(at::rsub(output, 1), output).conj().resolve_conj()));
+    return at::mul(grad_output, at::mul(at::rsub(output, 1), output).conj().resolve_conj());
 }
 
-at::Tensor& tanh_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& output, at::Tensor& grad_input)
+at::Tensor tanh_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& output)
 {
-    return fill_out(grad_input, at::mul(grad_output, at::rsub(at::mul(output, output), 1).conj().resolve_conj()));
+    return at::mul(grad_output, at::rsub(at::mul(output, output), 1).conj().resolve_conj());
 }
 
-at::Tensor& leaky_relu_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& negative_slope, bool /* self_is_result */, at::Tensor& grad_input)
+at::Tensor leaky_relu_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& negative_slope, bool /* self_is_result */)
 {
-    return fill_out(grad_input, at::where(at::gt(self, 0), grad_output, at::mul(grad_output, negative_slope)));
+    return at::where(at::gt(self, 0), grad_output, at::mul(grad_output, negative_slope));
 }
 
-at::Tensor& elu_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    const at::Scalar& alpha,
-    const at::Scalar& scale,
-    const at::Scalar& input_scale,
-    bool is_result,
-    const at::Tensor& self_or_result,
-    at::Tensor& grad_input)
+at::Tensor elu_backward_vulkan(const at::Tensor& grad_output, const at::Scalar& alpha, const at::Scalar& scale, const at::Scalar& input_scale, bool is_result,
+    const at::Tensor& self_or_result)
 {
     double negcoef = alpha.toDouble() * scale.toDouble();
     double negiptcoef = input_scale.toDouble();
@@ -956,7 +960,7 @@ at::Tensor& elu_backward_out_vulkan(
         ? at::mul(grad_output, at::mul(at::add(self_or_result, negcoef), negiptcoef))
         : at::mul(grad_output, at::mul(at::exp(at::mul(self_or_result, negiptcoef)), negiptcoef * negcoef));
     at::Tensor positive = at::mul(grad_output, scale);
-    return fill_out(grad_input, at::where(at::le(self_or_result, 0), negative, positive));
+    return at::where(at::le(self_or_result, 0), negative, positive);
 }
 
 at::Tensor hardtanh_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& min_val, const at::Scalar& max_val)
@@ -970,16 +974,16 @@ at::Tensor& hardtanh_backward_out_vulkan(const at::Tensor& grad_output, const at
     return fill_out(grad_input, hardtanh_backward_vulkan(grad_output, self, min_val, max_val));
 }
 
-at::Tensor& softplus_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& beta, const at::Scalar& threshold, at::Tensor& grad_input)
+at::Tensor softplus_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& beta, const at::Scalar& threshold)
 {
     at::Tensor bx = at::mul(self, beta);
-    return fill_out(grad_input, at::where(at::gt(bx, threshold), grad_output, at::mul(grad_output, at::sigmoid(bx))));
+    return at::where(at::gt(bx, threshold), grad_output, at::mul(grad_output, at::sigmoid(bx)));
 }
 
-at::Tensor& hardsigmoid_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::Tensor& grad_input)
+at::Tensor hardsigmoid_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self)
 {
     at::Tensor inside = at::logical_and(at::gt(self, -3), at::lt(self, 3));
-    return fill_out(grad_input, at::where(inside, at::div(grad_output, 6), at::zeros_like(grad_output)));
+    return at::where(inside, at::div(grad_output, 6), at::zeros_like(grad_output));
 }
 
 at::Tensor hardswish_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self)
@@ -1057,13 +1061,6 @@ at::Tensor& binary_cross_entropy_backward_out_vulkan(
     return fill_out(grad_input, binary_cross_entropy_backward_vulkan(grad_output, self, target, weight, reduction));
 }
 
-at::Tensor& soft_margin_loss_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& target, int64_t reduction, at::Tensor& grad_input)
-{
-    // d/dx log(1 + exp(-y x)) = -y sigmoid(-y x)
-    at::Tensor grad = at::mul(at::neg(target), at::sigmoid(at::neg(at::mul(target, self))));
-    return fill_out(grad_input, at::mul(at::mul(grad, grad_output), loss_grad_scale(self, reduction)));
-}
-
 std::tuple<at::Tensor, at::Tensor> prelu_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& weight)
 {
     at::Tensor w = weight;
@@ -1078,14 +1075,14 @@ std::tuple<at::Tensor, at::Tensor> prelu_backward_vulkan(const at::Tensor& grad_
     return std::make_tuple(input_grad, weight_grad);
 }
 
-at::Tensor& logit_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, c10::optional<double> eps, at::Tensor& grad_input)
+at::Tensor logit_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, c10::optional<double> eps)
 {
     at::Tensor grad = at::div(grad_output, at::mul(self, at::rsub(self, 1)));
     double lo = eps.has_value() && *eps >= 0 ? *eps : 0.0;
     double hi = 1.0 - lo;
     at::Tensor outside = at::logical_or(at::lt(self, lo), at::gt(self, hi));
     double fill = eps.has_value() && *eps >= 0 ? 0.0 : std::numeric_limits<double>::quiet_NaN();
-    return fill_out(grad_input, at::where(outside, at::full_like(grad, fill), grad));
+    return at::where(outside, at::full_like(grad, fill), grad);
 }
 
 at::Tensor shrink_backward(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& lambd)
@@ -1095,14 +1092,14 @@ at::Tensor shrink_backward(const at::Tensor& grad_output, const at::Tensor& self
     return at::where(inside, at::zeros_like(grad_output), grad_output);
 }
 
-at::Tensor& hardshrink_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& lambd, at::Tensor& grad_input)
+at::Tensor hardshrink_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& lambd)
 {
-    return fill_out(grad_input, shrink_backward(grad_output, self, lambd));
+    return shrink_backward(grad_output, self, lambd);
 }
 
-at::Tensor& softshrink_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& lambd, at::Tensor& grad_input)
+at::Tensor softshrink_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& lambd)
 {
-    return fill_out(grad_input, shrink_backward(grad_output, self, lambd));
+    return shrink_backward(grad_output, self, lambd);
 }
 
 at::Tensor glu_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, int64_t dim)
@@ -1149,12 +1146,9 @@ at::Tensor& addbmm_out_vulkan(const at::Tensor& self, const at::Tensor& batch1, 
 
 at::Tensor& addbmm_vulkan_(at::Tensor& self, const at::Tensor& batch1, const at::Tensor& batch2, const at::Scalar& beta, const at::Scalar& alpha)
 {
-    return copy_inplace_result(self, addbmm_vulkan(self, batch1, batch2, beta, alpha));
-}
-
-at::Tensor& mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& out)
-{
-    return fill_out(out, at::mm(self, mat2));
+    at::Tensor result = addbmm_vulkan(self, batch1, batch2, beta, alpha);
+    TORCH_CHECK(result.sizes() == self.sizes(), "output with shape ", self.sizes(), " doesn't match the broadcast shape ", result.sizes());
+    return self.copy_(result);
 }
 
 at::Tensor mm_dtype_vulkan(const at::Tensor& self, const at::Tensor& mat2, at::ScalarType out_dtype)
@@ -1171,26 +1165,6 @@ at::Tensor& mm_dtype_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, 
     return fill_out(out, mm_dtype_vulkan(self, mat2, out_dtype));
 }
 
-at::Tensor& log_softmax_out_vulkan(const at::Tensor& self, int64_t dim, bool half_to_float, at::Tensor& out)
-{
-    return fill_out(out, log_softmax_vulkan(self, dim, half_to_float));
-}
-
-at::Tensor& softmax_out_vulkan(const at::Tensor& self, int64_t dim, bool half_to_float, at::Tensor& out)
-{
-    return fill_out(out, softmax_vulkan(self, dim, half_to_float));
-}
-
-at::Tensor& log_softmax_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& output, int64_t dim, at::ScalarType input_dtype, at::Tensor& out)
-{
-    return fill_out(out, log_softmax_backward_vulkan(grad_output, output, dim, input_dtype));
-}
-
-at::Tensor& softmax_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& output, int64_t dim, at::ScalarType input_dtype, at::Tensor& grad_input)
-{
-    return fill_out(grad_input, softmax_backward_vulkan(grad_output, output, dim, input_dtype));
-}
-
 at::Tensor& binary_cross_entropy_out_vulkan(const at::Tensor& self, const at::Tensor& target, const c10::optional<at::Tensor>& weight, int64_t reduction, at::Tensor& out)
 {
     return fill_out(out, binary_cross_entropy_vulkan(self, target, weight, reduction));
@@ -1201,19 +1175,9 @@ at::Tensor& huber_loss_out_vulkan(const at::Tensor& self, const at::Tensor& targ
     return fill_out(out, huber_loss_vulkan(self, target, reduction, delta));
 }
 
-at::Tensor& elu_out_vulkan(const at::Tensor& self, const at::Scalar& alpha, const at::Scalar& scale, const at::Scalar& input_scale, at::Tensor& out)
-{
-    return fill_out(out, elu_vulkan(self, alpha, scale, input_scale));
-}
-
 at::Tensor& eye_out_vulkan(c10::SymInt n, at::Tensor& out)
 {
     return eye_m_out_vulkan(n, n, out);
-}
-
-at::Tensor& hardsigmoid_out_vulkan(const at::Tensor& self, at::Tensor& out)
-{
-    return fill_out(out, hardsigmoid_vulkan(self));
 }
 
 at::Tensor& hardswish_out_vulkan(const at::Tensor& self, at::Tensor& out)
@@ -1221,10 +1185,7 @@ at::Tensor& hardswish_out_vulkan(const at::Tensor& self, at::Tensor& out)
     return fill_out(out, hardswish_vulkan(self));
 }
 
-at::Tensor& hardswish_vulkan_(at::Tensor& self)
-{
-    return copy_inplace_result(self, hardswish_vulkan(self));
-}
+at::Tensor& hardswish_vulkan_(at::Tensor& self) { return hardswish_out_vulkan(self, self); }
 
 at::Tensor& hardtanh_out_vulkan(const at::Tensor& self, const at::Scalar& min_val, const at::Scalar& max_val, at::Tensor& out)
 {
@@ -1233,12 +1194,7 @@ at::Tensor& hardtanh_out_vulkan(const at::Tensor& self, const at::Scalar& min_va
 
 at::Tensor& hardtanh_vulkan_(at::Tensor& self, const at::Scalar& min_val, const at::Scalar& max_val)
 {
-    return copy_inplace_result(self, hardtanh_vulkan(self, min_val, max_val));
-}
-
-at::Tensor& leaky_relu_out_vulkan(const at::Tensor& self, const at::Scalar& negative_slope, at::Tensor& out)
-{
-    return fill_out(out, leaky_relu_vulkan(self, negative_slope));
+    return hardtanh_out_vulkan(self, min_val, max_val, self);
 }
 
 std::tuple<at::Tensor&, at::Tensor&> log_sigmoid_forward_out_vulkan(const at::Tensor& self, at::Tensor& output, at::Tensor& buffer)
@@ -1254,24 +1210,11 @@ at::Tensor& logit_out_vulkan(const at::Tensor& self, c10::optional<double> eps, 
     return fill_out(out, logit_vulkan(self, eps));
 }
 
-at::Tensor& logit_vulkan_(at::Tensor& self, c10::optional<double> eps)
-{
-    return copy_inplace_result(self, logit_vulkan(self, eps));
-}
+at::Tensor& logit_vulkan_(at::Tensor& self, c10::optional<double> eps) { return logit_out_vulkan(self, eps, self); }
 
-at::Tensor& mish_out_vulkan(const at::Tensor& self, at::Tensor& out)
+at::Tensor norm_dtype_vulkan(const at::Tensor& self, const c10::optional<at::Scalar>& p, at::IntArrayRef dim, bool keepdim, at::ScalarType dtype)
 {
-    return fill_out(out, mish_vulkan(self));
-}
-
-at::Tensor& softplus_out_vulkan(const at::Tensor& self, const at::Scalar& beta, const at::Scalar& threshold, at::Tensor& out)
-{
-    return fill_out(out, softplus_vulkan(self, beta, threshold));
-}
-
-at::Tensor& norm_dtype_out_vulkan(const at::Tensor& self, const c10::optional<at::Scalar>& p, at::IntArrayRef dim, bool keepdim, at::ScalarType dtype, at::Tensor& out)
-{
-    return norm_scalaropt_dim_out_vulkan(self.to(dtype), p, dim, keepdim, out);
+    return norm_scalaropt_dim_vulkan(self.to(dtype), p, dim, keepdim);
 }
 
 at::Tensor& var_correction_out_vulkan(const at::Tensor& self, at::OptionalIntArrayRef dim, const c10::optional<at::Scalar>& correction, bool keepdim, at::Tensor& out)
@@ -1405,10 +1348,10 @@ at::Tensor glu_backward_jvp_vulkan(
     return at::cat({dgrad_x_a, dgrad_x_b}, dim);
 }
 
-at::Tensor& silu_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::Tensor& grad_input)
+at::Tensor silu_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self)
 {
     at::Tensor s = at::sigmoid(self);
-    return fill_out(grad_input, at::mul(grad_output, at::mul(s, at::add(at::mul(self, at::rsub(s, 1)), 1))));
+    return at::mul(grad_output, at::mul(s, at::add(at::mul(self, at::rsub(s, 1)), 1)));
 }
 
 at::Tensor compute_linear_combination_vulkan(const at::Tensor& input, const at::Tensor& coefficients)
@@ -1512,6 +1455,18 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> transform_bias_rescale_qkv_vulkan
     return {q, q_k_v[1], q_k_v[2]};
 }
 
+using ThresholdOp = Structured<at::native::structured_threshold_out>;
+
+using LogSoftmaxOp = StructuredKernel<&log_softmax_vulkan, at::meta::structured__log_softmax>;
+using SoftmaxOp = StructuredKernel<&softmax_vulkan, at::meta::structured__softmax>;
+using LogSoftmaxBackwardDataOp = StructuredKernel<&log_softmax_backward_vulkan, at::meta::structured__log_softmax_backward_data>;
+using SoftmaxBackwardDataOp = StructuredKernel<&softmax_backward_vulkan, at::meta::structured__softmax_backward_data>;
+using EluOp = StructuredKernel<&elu_vulkan, at::meta::structured_elu>;
+using HardsigmoidOp = StructuredKernel<&hardsigmoid_vulkan, at::meta::structured_hardsigmoid>;
+using LeakyReluOp = StructuredKernel<&leaky_relu_vulkan, at::meta::structured_leaky_relu>;
+using MishOp = StructuredKernel<&mish_vulkan, at::meta::structured_mish>;
+using SoftplusOp = StructuredKernel<&softplus_vulkan, at::meta::structured_softplus>;
+
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
@@ -1523,60 +1478,62 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("triu_indices", &triu_indices_vulkan);
     m.impl("logit", &logit_vulkan);
     m.impl("hardtanh", &hardtanh_vulkan);
-    m.impl("hardsigmoid", &hardsigmoid_vulkan);
+    m.impl("hardsigmoid", &HardsigmoidOp::functional);
     m.impl("hardswish", &hardswish_vulkan);
-    m.impl("leaky_relu", &leaky_relu_vulkan);
-    m.impl("elu", &elu_vulkan);
-    m.impl("softplus", &softplus_vulkan);
-    m.impl("mish", &mish_vulkan);
+    m.impl("leaky_relu", &LeakyReluOp::functional);
+    m.impl("elu", &EluOp::functional);
+    m.impl("softplus", &SoftplusOp::functional);
+    m.impl("mish", &MishOp::functional);
     m.impl("logsumexp", &logsumexp_vulkan);
     m.impl("var.correction", &var_correction_vulkan);
     m.impl("std.correction", &std_correction_vulkan);
     m.impl("var_mean.correction", &var_mean_correction_vulkan);
     m.impl("std_mean.correction", &std_mean_correction_vulkan);
-    m.impl("_log_softmax", &log_softmax_vulkan);
-    m.impl("_log_softmax_backward_data", &log_softmax_backward_vulkan);
-    m.impl("_softmax", &softmax_vulkan);
-    m.impl("_softmax_backward_data", &softmax_backward_vulkan);
+    m.impl("_log_softmax", &LogSoftmaxOp::functional);
+    m.impl("_log_softmax_backward_data", &LogSoftmaxBackwardDataOp::functional);
+    m.impl("_softmax", &SoftmaxOp::functional);
+    m.impl("_softmax_backward_data", &SoftmaxBackwardDataOp::functional);
     m.impl("dot", &dot_conj_aware);
     m.impl("vdot", &vdot_vulkan);
-    m.impl("addmv.out", &addmv_out_vulkan);
+    m.impl("addmv.out", &StructuredKernel<&addmv_vulkan, at::meta::structured_addmv>::out);
     m.impl("addr.out", &addr_out_vulkan);
     m.impl("addr", &addr_vulkan);
-    m.impl("linalg_vector_norm.out", &linalg_vector_norm_out_vulkan);
-    m.impl("norm.out", &norm_scalaropt_dim_out_vulkan);
-    m.impl("renorm.out", &renorm_out_vulkan);
-    m.impl("softshrink.out", &softshrink_out_vulkan);
-    m.impl("hardshrink.out", &hardshrink_out_vulkan);
-    m.impl("threshold.out", &threshold_out_vulkan);
-    m.impl("glu.out", &glu_out_vulkan);
+    m.impl("linalg_vector_norm.out", &StructuredKernel<&linalg_vector_norm_vulkan, at::meta::structured_linalg_vector_norm>::out);
+    m.impl("norm.out", &StructuredKernel<&norm_scalaropt_dim_vulkan, at::meta::structured_norm_ScalarOpt_dim>::out);
+    m.impl("renorm.out", &StructuredKernel<&renorm_vulkan, at::meta::structured_renorm>::out);
+    m.impl("softshrink.out", &StructuredKernel<&softshrink_vulkan, at::meta::structured_softshrink>::out);
+    m.impl("hardshrink.out", &StructuredKernel<&hardshrink_vulkan, at::meta::structured_hardshrink>::out);
+    m.impl("threshold", &ThresholdOp::functional);
+    m.impl("threshold.out", &ThresholdOp::out);
+    m.impl("threshold_", &ThresholdOp::inplace);
+    m.impl("glu.out", &StructuredKernel<&glu_vulkan, at::meta::structured_glu>::out);
     m.impl("_prelu_kernel", &prelu_vulkan);
     m.impl("log_sigmoid_forward", &log_sigmoid_forward_vulkan);
     m.impl("huber_loss", &huber_loss_vulkan);
-    m.impl("smooth_l1_loss.out", &smooth_l1_loss_out_vulkan);
-    m.impl("mse_loss.out", &mse_loss_out_vulkan);
+    m.impl("smooth_l1_loss.out", &StructuredKernel<&smooth_l1_loss_vulkan, at::meta::structured_smooth_l1_loss>::out);
+    m.impl("mse_loss.out", &StructuredKernel<&mse_loss_vulkan, at::meta::structured_mse_loss>::out);
     m.impl("binary_cross_entropy", &binary_cross_entropy_vulkan);
     m.impl("soft_margin_loss", &soft_margin_loss_vulkan);
-    m.impl("special_xlog1py.out", &special_xlog1py_out_vulkan);
+    m.impl("special_xlog1py.out", &StructuredKernel<&special_xlog1py_vulkan, at::meta::structured_special_xlog1py>::out);
     m.impl("trace", &trace_vulkan);
     m.impl("cat.out", &cat_out_vulkan);
     m.impl("roll", &roll_vulkan);
     m.impl("masked_fill_.Scalar", &masked_fill_scalar_vulkan_);
     m.impl("masked_fill_.Tensor", &masked_fill_tensor_vulkan_);
     m.impl("nan_to_num.out", &nan_to_num_out_vulkan);
-    m.impl("heaviside.out", &heaviside_out_vulkan);
+    m.impl("heaviside.out", &StructuredKernel<&heaviside_vulkan, at::meta::structured_heaviside>::out);
     m.impl("isnan", &isnan_vulkan);
     m.impl("native_layer_norm", &native_layer_norm_vulkan);
     m.impl("native_layer_norm_backward", &native_layer_norm_backward_vulkan);
     m.impl("native_group_norm", &native_group_norm_vulkan);
-    m.impl("sigmoid_backward.grad_input", &sigmoid_backward_out_vulkan);
-    m.impl("tanh_backward.grad_input", &tanh_backward_out_vulkan);
-    m.impl("leaky_relu_backward.grad_input", &leaky_relu_backward_out_vulkan);
-    m.impl("elu_backward.grad_input", &elu_backward_out_vulkan);
+    m.impl("sigmoid_backward.grad_input", &StructuredKernel<&sigmoid_backward_vulkan, at::meta::structured_sigmoid_backward>::out);
+    m.impl("tanh_backward.grad_input", &StructuredKernel<&tanh_backward_vulkan, at::meta::structured_tanh_backward>::out);
+    m.impl("leaky_relu_backward.grad_input", &StructuredKernel<&leaky_relu_backward_vulkan, at::meta::structured_leaky_relu_backward>::out);
+    m.impl("elu_backward.grad_input", &StructuredKernel<&elu_backward_vulkan, at::meta::structured_elu_backward>::out);
     m.impl("hardtanh_backward", &hardtanh_backward_vulkan);
     m.impl("hardtanh_backward.grad_input", &hardtanh_backward_out_vulkan);
-    m.impl("softplus_backward.grad_input", &softplus_backward_out_vulkan);
-    m.impl("hardsigmoid_backward.grad_input", &hardsigmoid_backward_out_vulkan);
+    m.impl("softplus_backward.grad_input", &StructuredKernel<&softplus_backward_vulkan, at::meta::structured_softplus_backward>::out);
+    m.impl("hardsigmoid_backward.grad_input", &StructuredKernel<&hardsigmoid_backward_vulkan, at::meta::structured_hardsigmoid_backward>::out);
     m.impl("hardswish_backward", &hardswish_backward_vulkan);
     m.impl("log_sigmoid_backward", &log_sigmoid_backward_vulkan);
     m.impl("log_sigmoid_backward.grad_input", &log_sigmoid_backward_out_vulkan);
@@ -1586,39 +1543,37 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("huber_loss_backward.out", &huber_loss_backward_out_vulkan);
     m.impl("binary_cross_entropy_backward", &binary_cross_entropy_backward_vulkan);
     m.impl("binary_cross_entropy_backward.grad_input", &binary_cross_entropy_backward_out_vulkan);
-    m.impl("soft_margin_loss_backward.grad_input", &soft_margin_loss_backward_out_vulkan);
     m.impl("_prelu_kernel_backward", &prelu_backward_vulkan);
-    m.impl("logit_backward.grad_input", &logit_backward_out_vulkan);
-    m.impl("hardshrink_backward.grad_input", &hardshrink_backward_out_vulkan);
-    m.impl("softshrink_backward.grad_input", &softshrink_backward_out_vulkan);
+    m.impl("logit_backward.grad_input", &StructuredKernel<&logit_backward_vulkan, at::meta::structured_logit_backward>::out);
+    m.impl("hardshrink_backward.grad_input", &StructuredKernel<&hardshrink_backward_vulkan, at::meta::structured_hardshrink_backward>::out);
+    m.impl("softshrink_backward.grad_input", &StructuredKernel<&softshrink_backward_vulkan, at::meta::structured_softshrink_backward>::out);
     m.impl("glu_backward", &glu_backward_vulkan);
     m.impl("glu_backward.grad_input", &glu_backward_out_vulkan);
     m.impl("addbmm", &addbmm_vulkan);
     m.impl("addbmm.out", &addbmm_out_vulkan);
     m.impl("addbmm_", &addbmm_vulkan_);
-    m.impl("mm.out", &mm_out_vulkan);
     m.impl("mm.dtype", &mm_dtype_vulkan);
     m.impl("mm.dtype_out", &mm_dtype_out_vulkan);
-    m.impl("_log_softmax.out", &log_softmax_out_vulkan);
-    m.impl("_softmax.out", &softmax_out_vulkan);
-    m.impl("_log_softmax_backward_data.out", &log_softmax_backward_out_vulkan);
-    m.impl("_softmax_backward_data.out", &softmax_backward_out_vulkan);
+    m.impl("_log_softmax.out", &LogSoftmaxOp::out);
+    m.impl("_softmax.out", &SoftmaxOp::out);
+    m.impl("_log_softmax_backward_data.out", &LogSoftmaxBackwardDataOp::out);
+    m.impl("_softmax_backward_data.out", &SoftmaxBackwardDataOp::out);
     m.impl("binary_cross_entropy.out", &binary_cross_entropy_out_vulkan);
     m.impl("huber_loss.out", &huber_loss_out_vulkan);
-    m.impl("elu.out", &elu_out_vulkan);
+    m.impl("elu.out", &EluOp::out);
     m.impl("eye.out", &eye_out_vulkan);
-    m.impl("hardsigmoid.out", &hardsigmoid_out_vulkan);
+    m.impl("hardsigmoid.out", &HardsigmoidOp::out);
     m.impl("hardswish.out", &hardswish_out_vulkan);
     m.impl("hardswish_", &hardswish_vulkan_);
     m.impl("hardtanh.out", &hardtanh_out_vulkan);
     m.impl("hardtanh_", &hardtanh_vulkan_);
-    m.impl("leaky_relu.out", &leaky_relu_out_vulkan);
+    m.impl("leaky_relu.out", &LeakyReluOp::out);
     m.impl("log_sigmoid_forward.output", &log_sigmoid_forward_out_vulkan);
     m.impl("logit.out", &logit_out_vulkan);
     m.impl("logit_", &logit_vulkan_);
-    m.impl("mish.out", &mish_out_vulkan);
-    m.impl("softplus.out", &softplus_out_vulkan);
-    m.impl("norm.dtype_out", &norm_dtype_out_vulkan);
+    m.impl("mish.out", &MishOp::out);
+    m.impl("softplus.out", &SoftplusOp::out);
+    m.impl("norm.dtype_out", &StructuredKernel<&norm_dtype_vulkan, at::meta::structured_norm_ScalarOpt_dim_dtype>::out);
     m.impl("var.correction_out", &var_correction_out_vulkan);
     m.impl("std.correction_out", &std_correction_out_vulkan);
     m.impl("mvlgamma.out", &mvlgamma_out_vulkan);
@@ -1633,7 +1588,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("_amp_update_scale_", &amp_update_scale_vulkan_);
     m.impl("glu_jvp", &glu_jvp_vulkan);
     m.impl("glu_backward_jvp", &glu_backward_jvp_vulkan);
-    m.impl("silu_backward.grad_input", &silu_backward_out_vulkan);
+    m.impl("silu_backward.grad_input", &StructuredKernel<&silu_backward_vulkan, at::meta::structured_silu_backward>::out);
     m.impl("_compute_linear_combination", &compute_linear_combination_vulkan);
     m.impl("_compute_linear_combination.out", &compute_linear_combination_out_vulkan);
     m.impl("batch_norm_update_stats", &batch_norm_update_stats_vulkan);
