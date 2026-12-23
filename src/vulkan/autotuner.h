@@ -31,6 +31,9 @@ struct TuneSpace
     std::vector<TuneParam> params;
     std::function<bool(const TuneConfig&)> valid;
     std::optional<size_t> kernel_param;
+    // Coupled parameter choices worth trying before the sparse sampling pass.
+    // Invalid seeds are ignored for the current shape/device/kernel.
+    std::vector<TuneConfig> seeds;
     std::vector<TuneConfig> configs() const;
 };
 

@@ -46,10 +46,14 @@ public static const uint SMEM_COLS_B = WARPS_N * WARP_FRAGS_N * BLOCK_SIZE;
 public uint stageA() { return A_TRANSPOSED == 1 ? BK * (SMEM_ROWS_A + PAD) : SMEM_ROWS_A * (BK + PAD); }
 public uint stageB() { return B_TRANSPOSED == 1 ? SMEM_COLS_B * (BK + PAD) : BK * (SMEM_COLS_B + PAD); }
 
+// Single buffering is an INT8-only tuning option. Floating-point entries keep
+// the existing two-buffer layout and synchronization.
+[[vk::constant_id(24)]] public const uint INT_STAGE_BUFFERS = 2;
+
 public struct Shared<T>
 {
-    public static groupshared T smemA[USE_SHARED_MEMORY == 1 ? 2 * (A_TRANSPOSED == 1 ? BK * (SMEM_ROWS_A + PAD) : SMEM_ROWS_A * (BK + PAD)) : SMEM_ROWS_A * BK];
-    public static groupshared T smemB[USE_SHARED_MEMORY == 1 ? 2 * (B_TRANSPOSED == 1 ? SMEM_COLS_B * (BK + PAD) : BK * (SMEM_COLS_B + PAD)) : BK * SMEM_COLS_B];
+    public static groupshared T smemA[USE_SHARED_MEMORY == 1 ? (sizeof(T) == 1 ? INT_STAGE_BUFFERS : 2) * (A_TRANSPOSED == 1 ? BK * (SMEM_ROWS_A + PAD) : SMEM_ROWS_A * (BK + PAD)) : SMEM_ROWS_A * BK];
+    public static groupshared T smemB[USE_SHARED_MEMORY == 1 ? (sizeof(T) == 1 ? INT_STAGE_BUFFERS : 2) * (B_TRANSPOSED == 1 ? SMEM_COLS_B * (BK + PAD) : BK * (SMEM_COLS_B + PAD)) : BK * SMEM_COLS_B];
 }
 
 public struct EpilogueShared<U>
