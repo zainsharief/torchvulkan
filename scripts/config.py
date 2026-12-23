@@ -155,6 +155,7 @@ KERNELS = [
     ]),
     Kernel('reduce_subgroup', 'ops/reduce_subgroup.slang', [
         Entry('reduce_subgroup_main', [F32, F16]),
+        Entry('extrema_subgroup_main', [BF16, BF16_EMULATED]),
     ]),
     Kernel('arg_reduce', 'ops/arg_reduce.slang', [
         Entry('arg_reduce_main', ALL_DTYPES),
