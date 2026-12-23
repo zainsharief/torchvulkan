@@ -168,7 +168,6 @@ std::vector<int64_t> exec_fft_strides(at::IntArrayRef in_strides, at::IntArrayRe
         if (!transformed[d]) permute.push_back(d);
     }
     std::stable_sort(permute.begin(), permute.end(), [&](int64_t a, int64_t b) { return in_strides[a] > in_strides[b]; });
-    int64_t batch_dims = static_cast<int64_t>(permute.size());
     permute.insert(permute.end(), dims.begin(), dims.end());
     std::vector<int64_t> strides(ndim);
     int64_t step = 1;

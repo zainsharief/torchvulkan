@@ -1039,7 +1039,7 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
         if (subgroups > 8 || !fits_workgroup_size(device, coop_threads(t), t.subgroup)) return false;
         if (tile_m > std::max<uint64_t>(2 * max_m, t.block) || tile_n > std::max<uint64_t>(2 * max_n, t.block)) return false;
         if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[0] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[1]) return false;
-        return round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+        return round_up(max_m, tile_m) * round_up(max_n, tile_n) <= std::numeric_limits<int32_t>::max();
     };
 
     uint64_t key = a_transposed | (b_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) |

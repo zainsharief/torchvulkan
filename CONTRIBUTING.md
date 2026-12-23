@@ -86,8 +86,9 @@ happens on certain hardware, say which. If CI can't run that hardware, explain h
 
 CI builds and tests on Ubuntu and Windows (Mesa lavapipe, a CPU Vulkan driver) and on macOS (Apple GPU through
 MoltenVK), across three Python versions. It also runs with every dtype emulated, under the validation layers
-with synchronization checks, and under ASan and UBSan. Every job must pass. CI from first-time contributors
-waits for a maintainer to approve it.
+with synchronization checks, and under ASan and UBSan. The C++ builds with `-Wall -Wextra -Werror`, and the lines
+a change touches must follow `.clang-format` (`git clang-format main` formats them). Every job must pass. CI from
+first-time contributors waits for a maintainer to approve it.
 
 lavapipe is strict about what it executes. A kernel that passes on your GPU and fails there usually has a real
 bug, such as a barrier that only some subgroups reach, or a load that runs past a buffer in a branch that's never

@@ -1128,17 +1128,9 @@ at::Tensor convolution_vulkan(
     return add_bias(output, ba).to(dtype).contiguous(format);
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_vulkan(
-    const at::Tensor& grad_output,
-    const at::Tensor& input,
-    const at::Tensor& weight,
-    c10::SymIntArrayRef stride_,
-    c10::SymIntArrayRef padding_,
-    c10::SymIntArrayRef dilation_,
-    bool transposed,
-    c10::SymIntArrayRef output_padding_,
-    c10::SymInt groups_,
-    std::array<bool, 3> output_mask)
+std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight,
+    c10::SymIntArrayRef stride_, c10::SymIntArrayRef padding_, c10::SymIntArrayRef dilation_, bool transposed, c10::SymIntArrayRef /* output_padding */,
+    c10::SymInt groups_, std::array<bool, 3> output_mask)
 {
     int64_t groups = groups_.guard_int(__FILE__, __LINE__);
     std::vector<int64_t> kernel = spatial_kernel(weight);

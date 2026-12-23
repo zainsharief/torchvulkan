@@ -702,11 +702,6 @@ at::Tensor& subtract_scalar_vulkan_(at::Tensor& self, const at::Scalar& other, c
     return copy_inplace_result(self, [&] { return subtract_scalar_vulkan(self, other, alpha); });
 }
 
-at::Tensor& multiply_vulkan_(at::Tensor& self, const at::Tensor& other) {
-    check_inplace_device(self, other);
-    return copy_inplace_result(self, [&] { return torchvulkan::multiply_vulkan(self, other); });
-}
-
 at::Tensor& multiply_scalar_vulkan_(at::Tensor& self, const at::Scalar& other) {
     return copy_inplace_result(self, [&] { return multiply_scalar_vulkan(self, other); });
 }
