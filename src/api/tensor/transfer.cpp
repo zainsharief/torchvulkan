@@ -43,26 +43,19 @@ bool dispatch_transpose_copy(const at::TensorIterator& iter, const at::Tensor& s
     ShaderKey shader_key{torchvulkan::Kernel::TRANSPOSE_COPY, get_dtype_width_variant(dst.scalar_type())};
     if (!can_dispatch(device, torchvulkan::Kernel::TRANSPOSE_COPY, get_dtype_width_variant(dst.scalar_type()))) return false;
 
-    SpecializationBuilder spd{};
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(src))
-        .push(get_output_address(dst))
-        .push(static_cast<uint32_t>(n0))
-        .push(static_cast<uint32_t>(n1))
-        .push(static_cast<uint32_t>(in_strides[0] / esize))
-        .push(static_cast<uint32_t>(out_strides[1] / esize))
-        .push(static_cast<uint32_t>(ndim == 3 ? in_strides[2] / esize : 0))
-        .push(static_cast<uint32_t>(ndim == 3 ? out_strides[2] / esize : 0));
-
-    device->shader_manager->dispatchShader(
-        shader_key,
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {src},
-        /* write = */ {dst},
-        static_cast<uint32_t>((n0 + TILE - 1) / TILE), static_cast<uint32_t>((n1 + TILE - 1) / TILE), static_cast<uint32_t>(batch)
-    );
+    Bindings io;
+    kernels::TransposeCopy::Push push{
+        .tensor_in = io.read(src),
+        .tensor_out = io.write(dst),
+        .n0 = static_cast<uint32_t>(n0),
+        .n1 = static_cast<uint32_t>(n1),
+        .in_stride0 = static_cast<uint32_t>(in_strides[0] / esize),
+        .out_stride1 = static_cast<uint32_t>(out_strides[1] / esize),
+        .in_stride2 = static_cast<uint32_t>(ndim == 3 ? in_strides[2] / esize : 0),
+        .out_stride2 = static_cast<uint32_t>(ndim == 3 ? out_strides[2] / esize : 0),
+    };
+    dispatch_kernel(device, shader_key, device->default_subgroup_size, kernels::TransposeCopy::Spec{}, push, io, static_cast<uint32_t>((n0 + TILE - 1) / TILE),
+        static_cast<uint32_t>((n1 + TILE - 1) / TILE), static_cast<uint32_t>(batch));
     return true;
 }
 
@@ -86,28 +79,23 @@ void dispatch_copy_shader(const at::Tensor& src, const at::Tensor& dst)
     ShaderKey shader_key{torchvulkan::Kernel::COPY, get_dtype_width_variant(dst.scalar_type())};
     uint32_t workgroupSizeX = get_dtype_workgroup_size(dst.scalar_type(), 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(out_dims)
-        .push(workgroupSizeX);
+    kernels::Copy::Spec spec{
+        .NDIM = out_dims,
+        .WG_x = workgroupSizeX,
+    };
 
     MetadataBuilder metadataBuilder = get_iter_metadata(iter, {1, 0});
     Metadata metadata = metadataBuilder.build();
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(src))
-        .push(get_output_address(dst))
-        .push_metadata(&metadata)
-        .push(numel);
+    Bindings io;
+    kernels::Copy::Push push{
+        .tensor_in = io.read(src),
+        .tensor_out = io.write(dst),
+        .metadata = &metadata,
+        .numel = numel,
+    };
 
-    device->shader_manager->dispatchShader(
-        shader_key,
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {src},
-        /* write = */ {dst},
-        get_group_count(numel, workgroupSizeX), 1, 1
-    );
+    dispatch_kernel(device, shader_key, device->default_subgroup_size, spec, push, io, get_group_count(numel, workgroupSizeX), 1, 1);
 }
 
 void copy_host_to_vulkan(at::Tensor src, const at::Tensor& dst)

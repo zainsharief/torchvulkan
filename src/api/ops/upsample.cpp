@@ -1,4 +1,30 @@
 #include <torch/extension.h>
+#include <ATen/ops/_upsample_bicubic2d_aa_meta.h>
+#include <ATen/ops/_upsample_bicubic2d_aa_backward_meta.h>
+#include <ATen/ops/_upsample_bilinear2d_aa_meta.h>
+#include <ATen/ops/_upsample_bilinear2d_aa_backward_meta.h>
+#include <ATen/ops/_upsample_lanczos2d_aa_meta.h>
+#include <ATen/ops/_upsample_lanczos2d_aa_backward_meta.h>
+#include <ATen/ops/_upsample_nearest_exact1d_meta.h>
+#include <ATen/ops/_upsample_nearest_exact1d_backward_meta.h>
+#include <ATen/ops/_upsample_nearest_exact2d_meta.h>
+#include <ATen/ops/_upsample_nearest_exact2d_backward_meta.h>
+#include <ATen/ops/_upsample_nearest_exact3d_meta.h>
+#include <ATen/ops/_upsample_nearest_exact3d_backward_meta.h>
+#include <ATen/ops/upsample_bicubic2d_meta.h>
+#include <ATen/ops/upsample_bicubic2d_backward_meta.h>
+#include <ATen/ops/upsample_bilinear2d_meta.h>
+#include <ATen/ops/upsample_bilinear2d_backward_meta.h>
+#include <ATen/ops/upsample_linear1d_meta.h>
+#include <ATen/ops/upsample_linear1d_backward_meta.h>
+#include <ATen/ops/upsample_nearest1d_meta.h>
+#include <ATen/ops/upsample_nearest1d_backward_meta.h>
+#include <ATen/ops/upsample_nearest2d_meta.h>
+#include <ATen/ops/upsample_nearest2d_backward_meta.h>
+#include <ATen/ops/upsample_nearest3d_meta.h>
+#include <ATen/ops/upsample_nearest3d_backward_meta.h>
+#include <ATen/ops/upsample_trilinear3d_meta.h>
+#include <ATen/ops/upsample_trilinear3d_backward_meta.h>
 #include <ATen/native/UpSample.h>
 #include <algorithm>
 #include <cmath>
@@ -52,33 +78,31 @@ void dispatch_resample_shader(
     at::ScalarType dtype = output.scalar_type();
     uint32_t workgroupSizeX = get_dtype_workgroup_size(dtype, 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(mode))
-       .push(static_cast<uint32_t>(backward))
-       .push(static_cast<uint32_t>(align_corners))
-       .push(workgroupSizeX);
+    kernels::Resample::Spec spec{
+        .MODE = mode,
+        .BACKWARD = backward,
+        .ALIGN_CORNERS = align_corners,
+        .WG_x = workgroupSizeX,
+    };
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(input))
-       .push(get_output_address(output))
-       .push(count)
-       .push(static_cast<uint32_t>(in_length))
-       .push(static_cast<uint32_t>(out_length))
-       .push(static_cast<uint32_t>(inner))
-       .push(uint32_t(0))
-       .push_scalar(scale, dtype)
-       .push_scalar(support, dtype);
+    Bindings io;
+    kernels::Resample::Push push{
+        .input = io.read(input),
+        .output = io.write(output),
+        .count = count,
+        .in_length = static_cast<uint32_t>(in_length),
+        .out_length = static_cast<uint32_t>(out_length),
+        .inner = static_cast<uint32_t>(inner),
+        .padding = uint32_t(0),
+        .scale = PushScalar{scale, dtype},
+        .support = PushScalar{support, dtype},
+    };
 
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::RESAMPLE, dtype},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {input},
-        /* write = */ {output},
-        get_group_count(count, workgroupSizeX), 1, 1
-    );
+    dispatch_kernel(
+        device, ShaderKey{torchvulkan::Kernel::RESAMPLE, dtype}, device->default_subgroup_size, spec, push, io, get_group_count(count, workgroupSizeX), 1, 1);
 }
+
+bool is_nearest(ResampleMode mode) { return mode == ResampleMode::NEAREST || mode == ResampleMode::NEAREST_EXACT; }
 
 bool is_aa(ResampleMode mode) { return mode == ResampleMode::AA_LINEAR || mode == ResampleMode::AA_CUBIC || mode == ResampleMode::AA_LANCZOS; }
 
@@ -190,440 +214,296 @@ void dispatch_resample_u8_shader(const at::Tensor& input, const at::Tensor& outp
     at::Tensor weights = at::tensor(t.weights, at::kShort).to(output.device());
     uint32_t workgroupSizeX = get_dtype_workgroup_size(at::kByte, 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(workgroupSizeX);
+    kernels::ResampleU8::Spec spec{
+        .WG_x = workgroupSizeX,
+    };
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(input))
-       .push(get_output_address(output))
-       .push(get_tensor_address(index_min))
-       .push(get_tensor_address(index_size))
-       .push(get_tensor_address(weights))
-       .push(count)
-       .push(static_cast<uint32_t>(in_length))
-       .push(static_cast<uint32_t>(out_length))
-       .push(static_cast<uint32_t>(inner))
-       .push(static_cast<uint32_t>(t.taps))
-       .push(static_cast<uint32_t>(t.precision));
+    Bindings io;
+    kernels::ResampleU8::Push push{
+        .input = io.read(input),
+        .output = io.write(output),
+        .index_min = io.read(index_min),
+        .index_size = io.read(index_size),
+        .weights = io.read(weights),
+        .count = count,
+        .in_length = static_cast<uint32_t>(in_length),
+        .out_length = static_cast<uint32_t>(out_length),
+        .inner = static_cast<uint32_t>(inner),
+        .taps = static_cast<uint32_t>(t.taps),
+        .precision = static_cast<uint32_t>(t.precision),
+    };
 
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::RESAMPLE_U8, at::kByte, at::kShort},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {input, index_min, index_size, weights},
-        /* write = */ {output},
-        get_group_count(count, workgroupSizeX), 1, 1
-    );
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::RESAMPLE_U8, at::kByte, at::kShort}, device->default_subgroup_size, spec, push, io,
+        get_group_count(count, workgroupSizeX), 1, 1);
 }
+
+at::Tensor with_length(const at::Tensor& t, int64_t axis, int64_t length)
+{
+    std::vector<int64_t> shape = t.sizes().vec();
+    shape[axis] = length;
+    return at::empty(shape, t.options());
+}
+
+int64_t elements_after(const at::Tensor& t, int64_t axis) { return c10::multiply_integers(t.sizes().slice(axis + 1)); }
 
 // ATen's fixed-point separable uint8 passes
 at::Tensor resample_forward_u8(const at::Tensor& self, const std::vector<int64_t>& output_size, const Scales& scales, ResampleMode mode, bool align_corners)
 {
-    int64_t dims = static_cast<int64_t>(output_size.size());
     at::Tensor current = self.contiguous();
-    for (int64_t a = dims - 1; a >= 0; a--) {
-        int64_t axis = 2 + a;
+    for (int64_t axis = current.dim() - 1; axis >= 2; axis--) {
         int64_t in_length = current.size(axis);
-        int64_t out_length = output_size[a];
+        int64_t out_length = output_size[axis - 2];
         if (in_length == out_length) continue;
-        int64_t inner = 1;
-        for (int64_t d = axis + 1; d < current.dim(); d++) inner *= current.size(d);
-        std::vector<int64_t> shape = current.sizes().vec();
-        shape[axis] = out_length;
-        at::Tensor next = at::empty(shape, current.options());
-        dispatch_resample_u8_shader(current, next, fixed_point_taps(in_length, out_length, align_corners, scales[a], mode), in_length, out_length, inner);
+        at::Tensor next = with_length(current, axis, out_length);
+        dispatch_resample_u8_shader(current, next, fixed_point_taps(in_length, out_length, align_corners, scales[axis - 2], mode), in_length, out_length,
+            elements_after(current, axis));
         current = next;
     }
     return current.is_same(self) ? self.clone() : current;
+}
+
+at::Tensor resample_axis(const at::Tensor& t, int64_t axis, int64_t in_length, int64_t out_length, c10::optional<double> opt_scale, ResampleMode mode,
+    bool align_corners, bool backward)
+{
+    if (is_aa(mode) && in_length == out_length) return t;
+    at::Tensor result = with_length(t, axis, backward ? in_length : out_length);
+    double scale = axis_scale(in_length, out_length, !is_nearest(mode) && align_corners, opt_scale, t.scalar_type() == at::kDouble);
+    double support = is_aa(mode) ? aa_support(mode, scale) : 0.0;
+    dispatch_resample_shader(t, result, in_length, out_length, elements_after(t, axis), scale, support, mode, align_corners, backward);
+    return result;
 }
 
 void check_resample_dtype(const at::Tensor& self, ResampleMode mode, int64_t dims)
 {
     at::ScalarType dtype = self.scalar_type();
     bool floating = at::isFloatingType(dtype);
-    bool nearest = mode == ResampleMode::NEAREST || mode == ResampleMode::NEAREST_EXACT;
     bool allowed = floating;
-    if (dtype == at::kByte) allowed = nearest || dims == 2;
+    if (dtype == at::kByte) allowed = is_nearest(mode) || dims == 2;
     TORCH_CHECK_NOT_IMPLEMENTED(allowed, "\"upsample\" not implemented for '", dtype, "'");
 }
 
 // last axis first, as the CPU's separable path
 at::Tensor resample_forward(const at::Tensor& self, const std::vector<int64_t>& output_size, const Scales& scales, ResampleMode mode, bool align_corners)
 {
-    int64_t dims = static_cast<int64_t>(output_size.size());
-    TORCH_CHECK(self.dim() == dims + 2, "Expected a ", dims + 2, "D input, but got ", self.sizes());
-    for (int64_t s : output_size) TORCH_CHECK(s > 0, "Input and output sizes should be greater than 0, but got output ", output_size);
-    for (int64_t d = 1; d < self.dim(); d++) {
-        TORCH_CHECK(self.size(d) > 0, "Non-empty ", self.dim(), "D data tensor expected but got a tensor with sizes ", self.sizes());
+    check_resample_dtype(self, mode, static_cast<int64_t>(output_size.size()));
+    if (self.numel() == 0) {
+        std::vector<int64_t> shape = {self.size(0), self.size(1)};
+        shape.insert(shape.end(), output_size.begin(), output_size.end());
+        return at::empty(shape, self.options());
     }
+    if (self.scalar_type() == at::kByte && !is_nearest(mode)) return resample_forward_u8(self, output_size, scales, mode, align_corners);
 
-    std::vector<int64_t> out_shape = {self.size(0), self.size(1)};
-    out_shape.insert(out_shape.end(), output_size.begin(), output_size.end());
-    check_resample_dtype(self, mode, dims);
-    if (self.numel() == 0) return at::empty(out_shape, self.options());
-    bool nearest = mode == ResampleMode::NEAREST || mode == ResampleMode::NEAREST_EXACT;
-    if (self.scalar_type() == at::kByte && !nearest) return resample_forward_u8(self, output_size, scales, mode, align_corners);
-
-    at::ScalarType dtype = compute_dtype(self);
-    at::Tensor current = self.to(dtype).contiguous();
-    for (int64_t a = dims - 1; a >= 0; a--) {
-        int64_t axis = 2 + a;
-        int64_t in_length = current.size(axis);
-        int64_t out_length = output_size[a];
-        if (is_aa(mode) && in_length == out_length) continue;
-
-        int64_t inner = 1;
-        for (int64_t d = axis + 1; d < current.dim(); d++) inner *= current.size(d);
-        std::vector<int64_t> shape = current.sizes().vec();
-        shape[axis] = out_length;
-        at::Tensor next = at::empty(shape, current.options());
-
-        bool nearest = mode == ResampleMode::NEAREST || mode == ResampleMode::NEAREST_EXACT;
-        double scale = axis_scale(in_length, out_length, nearest ? false : align_corners, scales[a], dtype == at::kDouble);
-        double support = is_aa(mode) ? aa_support(mode, scale) : 0.0;
-        dispatch_resample_shader(current, next, in_length, out_length, inner, scale, support, mode, align_corners, false);
-        current = next;
+    at::Tensor current = self.to(compute_dtype(self)).contiguous();
+    for (int64_t axis = self.dim() - 1; axis >= 2; axis--) {
+        current = resample_axis(current, axis, self.size(axis), output_size[axis - 2], scales[axis - 2], mode, align_corners, /*backward=*/false);
     }
     return current.to(self.scalar_type());
 }
 
-at::Tensor resample_backward(
-    const at::Tensor& grad_output,
-    const std::vector<int64_t>& output_size,
-    const std::vector<int64_t>& input_size,
-    const Scales& scales,
-    ResampleMode mode,
-    bool align_corners)
+at::Tensor resample_backward(const at::Tensor& grad_output, const std::vector<int64_t>& output_size, const std::vector<int64_t>& input_size,
+    const Scales& scales, ResampleMode mode, bool align_corners)
 {
-    int64_t dims = static_cast<int64_t>(output_size.size());
-    TORCH_CHECK(static_cast<int64_t>(input_size.size()) == dims + 2, "It is expected input_size equals to ", dims + 2, ", but got size ", input_size.size());
     if (grad_output.numel() == 0) return at::zeros(input_size, grad_output.options());
 
-    at::ScalarType dtype = compute_dtype(grad_output);
-    at::Tensor current = grad_output.to(dtype).contiguous();
-    for (int64_t a = 0; a < dims; a++) {
-        int64_t axis = 2 + a;
-        int64_t in_length = input_size[axis];
-        int64_t out_length = output_size[a];
-        if (is_aa(mode) && in_length == out_length) continue;
-
-        int64_t inner = 1;
-        for (int64_t d = axis + 1; d < current.dim(); d++) inner *= current.size(d);
-        std::vector<int64_t> shape = current.sizes().vec();
-        shape[axis] = in_length;
-        at::Tensor next = at::empty(shape, current.options());
-
-        bool nearest = mode == ResampleMode::NEAREST || mode == ResampleMode::NEAREST_EXACT;
-        double scale = axis_scale(in_length, out_length, nearest ? false : align_corners, scales[a], dtype == at::kDouble);
-        double support = is_aa(mode) ? aa_support(mode, scale) : 0.0;
-        dispatch_resample_shader(current, next, in_length, out_length, inner, scale, support, mode, align_corners, true);
-        current = next;
+    at::Tensor current = grad_output.to(compute_dtype(grad_output)).contiguous();
+    for (int64_t axis = 2; axis < grad_output.dim(); axis++) {
+        current = resample_axis(current, axis, input_size[axis], output_size[axis - 2], scales[axis - 2], mode, align_corners, /*backward=*/true);
     }
     return current.to(grad_output.scalar_type());
 }
 
-at::Tensor& upsample_nearest1d_out_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
+at::Tensor upsample_nearest1d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales}, ResampleMode::NEAREST, false));
+    return resample_forward(self, to_ints(output_size), {scales}, ResampleMode::NEAREST, false);
 }
 
-at::Tensor& upsample_nearest_exact1d_out_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales, at::Tensor& out)
+at::Tensor upsample_nearest_exact1d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales}, ResampleMode::NEAREST_EXACT, false));
+    return resample_forward(self, to_ints(output_size), {scales}, ResampleMode::NEAREST_EXACT, false);
 }
 
-at::Tensor& upsample_nearest2d_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_nearest2d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST, false));
+    return resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST, false);
 }
 
-at::Tensor& upsample_nearest_exact2d_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_nearest_exact2d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false));
+    return resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false);
 }
 
-at::Tensor& upsample_nearest3d_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    c10::optional<double> scales_d,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_nearest3d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST, false));
+    return resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST, false);
 }
 
-at::Tensor& upsample_nearest_exact3d_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    c10::optional<double> scales_d,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_nearest_exact3d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false));
+    return resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false);
 }
 
-at::Tensor& upsample_linear1d_out_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, bool align_corners, c10::optional<double> scales, at::Tensor& out)
+at::Tensor upsample_linear1d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, bool align_corners, c10::optional<double> scales)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales}, ResampleMode::LINEAR, align_corners));
+    return resample_forward(self, to_ints(output_size), {scales}, ResampleMode::LINEAR, align_corners);
 }
 
-at::Tensor& upsample_bilinear2d_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_bilinear2d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::LINEAR, align_corners));
+    return resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::LINEAR, align_corners);
 }
 
-at::Tensor& upsample_trilinear3d_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    bool align_corners,
-    c10::optional<double> scales_d,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_trilinear3d_vulkan(const at::Tensor& self, c10::SymIntArrayRef output_size, bool align_corners, c10::optional<double> scales_d,
+    c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::LINEAR, align_corners));
+    return resample_forward(self, to_ints(output_size), {scales_d, scales_h, scales_w}, ResampleMode::LINEAR, align_corners);
 }
 
-at::Tensor& upsample_bicubic2d_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_bicubic2d_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::CUBIC, align_corners));
+    return resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::CUBIC, align_corners);
 }
 
-at::Tensor& upsample_bilinear2d_aa_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_bilinear2d_aa_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::AA_LINEAR, align_corners));
+    return resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::AA_LINEAR, align_corners);
 }
 
-at::Tensor& upsample_bicubic2d_aa_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_bicubic2d_aa_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::AA_CUBIC, align_corners));
+    return resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::AA_CUBIC, align_corners);
 }
 
-at::Tensor& upsample_lanczos2d_aa_out_vulkan(
-    const at::Tensor& self,
-    c10::SymIntArrayRef output_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& out)
+at::Tensor upsample_lanczos2d_aa_vulkan(
+    const at::Tensor& self, c10::SymIntArrayRef output_size, bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(out, resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::AA_LANCZOS, align_corners));
+    return resample_forward(self, to_ints(output_size), {scales_h, scales_w}, ResampleMode::AA_LANCZOS, align_corners);
 }
 
-at::Tensor& upsample_nearest1d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    c10::optional<double> scales,
-    at::Tensor& grad_input)
+at::Tensor upsample_nearest1d_backward_vulkan(
+    const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size, c10::optional<double> scales)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales}, ResampleMode::NEAREST, false));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales}, ResampleMode::NEAREST, false);
 }
 
-at::Tensor& upsample_nearest_exact1d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    c10::optional<double> scales,
-    at::Tensor& grad_input)
+at::Tensor upsample_nearest_exact1d_backward_vulkan(
+    const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size, c10::optional<double> scales)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales}, ResampleMode::NEAREST_EXACT, false));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales}, ResampleMode::NEAREST_EXACT, false);
 }
 
-at::Tensor& upsample_nearest2d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_nearest2d_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::NEAREST, false));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::NEAREST, false);
 }
 
-at::Tensor& upsample_nearest_exact2d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_nearest_exact2d_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false);
 }
 
-at::Tensor& upsample_nearest3d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    c10::optional<double> scales_d,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_nearest3d_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST, false));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST, false);
 }
 
-at::Tensor& upsample_nearest_exact3d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    c10::optional<double> scales_d,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_nearest_exact3d_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_d, scales_h, scales_w}, ResampleMode::NEAREST_EXACT, false);
 }
 
-at::Tensor& upsample_linear1d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    bool align_corners,
-    c10::optional<double> scales,
-    at::Tensor& grad_input)
+at::Tensor upsample_linear1d_backward_vulkan(
+    const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size, bool align_corners, c10::optional<double> scales)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales}, ResampleMode::LINEAR, align_corners));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales}, ResampleMode::LINEAR, align_corners);
 }
 
-at::Tensor& upsample_bilinear2d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_bilinear2d_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::LINEAR, align_corners));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::LINEAR, align_corners);
 }
 
-at::Tensor& upsample_trilinear3d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    bool align_corners,
-    c10::optional<double> scales_d,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_trilinear3d_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    bool align_corners, c10::optional<double> scales_d, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_d, scales_h, scales_w}, ResampleMode::LINEAR, align_corners));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_d, scales_h, scales_w}, ResampleMode::LINEAR, align_corners);
 }
 
-at::Tensor& upsample_bicubic2d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_bicubic2d_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::CUBIC, align_corners));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::CUBIC, align_corners);
 }
 
-at::Tensor& upsample_bilinear2d_aa_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_bilinear2d_aa_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::AA_LINEAR, align_corners));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::AA_LINEAR, align_corners);
 }
 
-at::Tensor& upsample_bicubic2d_aa_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_bicubic2d_aa_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::AA_CUBIC, align_corners));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::AA_CUBIC, align_corners);
 }
 
-at::Tensor& upsample_lanczos2d_aa_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    c10::SymIntArrayRef output_size,
-    c10::SymIntArrayRef input_size,
-    bool align_corners,
-    c10::optional<double> scales_h,
-    c10::optional<double> scales_w,
-    at::Tensor& grad_input)
+at::Tensor upsample_lanczos2d_aa_backward_vulkan(const at::Tensor& grad_output, c10::SymIntArrayRef output_size, c10::SymIntArrayRef input_size,
+    bool align_corners, c10::optional<double> scales_h, c10::optional<double> scales_w)
 {
-    return fill_out(grad_input, resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::AA_LANCZOS, align_corners));
+    return resample_backward(grad_output, to_ints(output_size), to_ints(input_size), {scales_h, scales_w}, ResampleMode::AA_LANCZOS, align_corners);
 }
 
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("upsample_nearest1d.out", &upsample_nearest1d_out_vulkan);
-    m.impl("_upsample_nearest_exact1d.out", &upsample_nearest_exact1d_out_vulkan);
-    m.impl("upsample_nearest2d.out", &upsample_nearest2d_out_vulkan);
-    m.impl("_upsample_nearest_exact2d.out", &upsample_nearest_exact2d_out_vulkan);
-    m.impl("upsample_nearest3d.out", &upsample_nearest3d_out_vulkan);
-    m.impl("_upsample_nearest_exact3d.out", &upsample_nearest_exact3d_out_vulkan);
-    m.impl("upsample_linear1d.out", &upsample_linear1d_out_vulkan);
-    m.impl("upsample_bilinear2d.out", &upsample_bilinear2d_out_vulkan);
-    m.impl("upsample_trilinear3d.out", &upsample_trilinear3d_out_vulkan);
-    m.impl("upsample_bicubic2d.out", &upsample_bicubic2d_out_vulkan);
-    m.impl("_upsample_bilinear2d_aa.out", &upsample_bilinear2d_aa_out_vulkan);
-    m.impl("_upsample_bicubic2d_aa.out", &upsample_bicubic2d_aa_out_vulkan);
-    m.impl("_upsample_lanczos2d_aa.out", &upsample_lanczos2d_aa_out_vulkan);
-    m.impl("upsample_nearest1d_backward.grad_input", &upsample_nearest1d_backward_out_vulkan);
-    m.impl("_upsample_nearest_exact1d_backward.grad_input", &upsample_nearest_exact1d_backward_out_vulkan);
-    m.impl("upsample_nearest2d_backward.grad_input", &upsample_nearest2d_backward_out_vulkan);
-    m.impl("_upsample_nearest_exact2d_backward.grad_input", &upsample_nearest_exact2d_backward_out_vulkan);
-    m.impl("upsample_nearest3d_backward.grad_input", &upsample_nearest3d_backward_out_vulkan);
-    m.impl("_upsample_nearest_exact3d_backward.grad_input", &upsample_nearest_exact3d_backward_out_vulkan);
-    m.impl("upsample_linear1d_backward.grad_input", &upsample_linear1d_backward_out_vulkan);
-    m.impl("upsample_bilinear2d_backward.grad_input", &upsample_bilinear2d_backward_out_vulkan);
-    m.impl("upsample_trilinear3d_backward.grad_input", &upsample_trilinear3d_backward_out_vulkan);
-    m.impl("upsample_bicubic2d_backward.grad_input", &upsample_bicubic2d_backward_out_vulkan);
-    m.impl("_upsample_bilinear2d_aa_backward.grad_input", &upsample_bilinear2d_aa_backward_out_vulkan);
-    m.impl("_upsample_bicubic2d_aa_backward.grad_input", &upsample_bicubic2d_aa_backward_out_vulkan);
-    m.impl("_upsample_lanczos2d_aa_backward.grad_input", &upsample_lanczos2d_aa_backward_out_vulkan);
+    m.impl("upsample_nearest1d.out", &StructuredKernel<&upsample_nearest1d_vulkan, at::meta::structured_upsample_nearest1d>::out);
+    m.impl("_upsample_nearest_exact1d.out", &StructuredKernel<&upsample_nearest_exact1d_vulkan, at::meta::structured__upsample_nearest_exact1d>::out);
+    m.impl("upsample_nearest2d.out", &StructuredKernel<&upsample_nearest2d_vulkan, at::meta::structured_upsample_nearest2d>::out);
+    m.impl("_upsample_nearest_exact2d.out", &StructuredKernel<&upsample_nearest_exact2d_vulkan, at::meta::structured__upsample_nearest_exact2d>::out);
+    m.impl("upsample_nearest3d.out", &StructuredKernel<&upsample_nearest3d_vulkan, at::meta::structured_upsample_nearest3d>::out);
+    m.impl("_upsample_nearest_exact3d.out", &StructuredKernel<&upsample_nearest_exact3d_vulkan, at::meta::structured__upsample_nearest_exact3d>::out);
+    m.impl("upsample_linear1d.out", &StructuredKernel<&upsample_linear1d_vulkan, at::meta::structured_upsample_linear1d>::out);
+    m.impl("upsample_bilinear2d.out", &StructuredKernel<&upsample_bilinear2d_vulkan, at::meta::structured_upsample_bilinear2d>::out);
+    m.impl("upsample_trilinear3d.out", &StructuredKernel<&upsample_trilinear3d_vulkan, at::meta::structured_upsample_trilinear3d>::out);
+    m.impl("upsample_bicubic2d.out", &StructuredKernel<&upsample_bicubic2d_vulkan, at::meta::structured_upsample_bicubic2d>::out);
+    m.impl("_upsample_bilinear2d_aa.out", &StructuredKernel<&upsample_bilinear2d_aa_vulkan, at::meta::structured__upsample_bilinear2d_aa>::out);
+    m.impl("_upsample_bicubic2d_aa.out", &StructuredKernel<&upsample_bicubic2d_aa_vulkan, at::meta::structured__upsample_bicubic2d_aa>::out);
+    m.impl("_upsample_lanczos2d_aa.out", &StructuredKernel<&upsample_lanczos2d_aa_vulkan, at::meta::structured__upsample_lanczos2d_aa>::out);
+    m.impl("upsample_nearest1d_backward.grad_input",
+        &StructuredKernel<&upsample_nearest1d_backward_vulkan, at::meta::structured_upsample_nearest1d_backward>::out);
+    m.impl("_upsample_nearest_exact1d_backward.grad_input",
+        &StructuredKernel<&upsample_nearest_exact1d_backward_vulkan, at::meta::structured__upsample_nearest_exact1d_backward>::out);
+    m.impl("upsample_nearest2d_backward.grad_input",
+        &StructuredKernel<&upsample_nearest2d_backward_vulkan, at::meta::structured_upsample_nearest2d_backward>::out);
+    m.impl("_upsample_nearest_exact2d_backward.grad_input",
+        &StructuredKernel<&upsample_nearest_exact2d_backward_vulkan, at::meta::structured__upsample_nearest_exact2d_backward>::out);
+    m.impl("upsample_nearest3d_backward.grad_input",
+        &StructuredKernel<&upsample_nearest3d_backward_vulkan, at::meta::structured_upsample_nearest3d_backward>::out);
+    m.impl("_upsample_nearest_exact3d_backward.grad_input",
+        &StructuredKernel<&upsample_nearest_exact3d_backward_vulkan, at::meta::structured__upsample_nearest_exact3d_backward>::out);
+    m.impl(
+        "upsample_linear1d_backward.grad_input", &StructuredKernel<&upsample_linear1d_backward_vulkan, at::meta::structured_upsample_linear1d_backward>::out);
+    m.impl("upsample_bilinear2d_backward.grad_input",
+        &StructuredKernel<&upsample_bilinear2d_backward_vulkan, at::meta::structured_upsample_bilinear2d_backward>::out);
+    m.impl("upsample_trilinear3d_backward.grad_input",
+        &StructuredKernel<&upsample_trilinear3d_backward_vulkan, at::meta::structured_upsample_trilinear3d_backward>::out);
+    m.impl("upsample_bicubic2d_backward.grad_input",
+        &StructuredKernel<&upsample_bicubic2d_backward_vulkan, at::meta::structured_upsample_bicubic2d_backward>::out);
+    m.impl("_upsample_bilinear2d_aa_backward.grad_input",
+        &StructuredKernel<&upsample_bilinear2d_aa_backward_vulkan, at::meta::structured__upsample_bilinear2d_aa_backward>::out);
+    m.impl("_upsample_bicubic2d_aa_backward.grad_input",
+        &StructuredKernel<&upsample_bicubic2d_aa_backward_vulkan, at::meta::structured__upsample_bicubic2d_aa_backward>::out);
+    m.impl("_upsample_lanczos2d_aa_backward.grad_input",
+        &StructuredKernel<&upsample_lanczos2d_aa_backward_vulkan, at::meta::structured__upsample_lanczos2d_aa_backward>::out);
 }

@@ -125,6 +125,29 @@ class Kernel:
     coop_dims: tuple = None # (spec constant id, placeholder) pairs that scripts/splice_coop_dims.py swaps into CoopMat dimensions
 
 
+@dataclass(frozen=True)
+class SpecGroup:
+    name: str        # the C++ struct (kernels::<name>)
+    member: str      # its member in the Spec of every kernel that declares all of the constants
+    constants: tuple # in constant_id order
+
+
+SPEC_GROUPS = [
+    # helpers/gemm_coop.slang
+    SpecGroup('GemmTile', 'tile', (
+        'WORKGROUP_SIZE', 'SUBGROUP_SIZE', 'WARPS_M', 'WARPS_N', 'WARP_FRAGS_M', 'WARP_FRAGS_N', 'BK', 'BLOCK_SIZE', 'USE_SHARED_MEMORY')),
+    # ops/matmul_coop.slang and ops/int_mm_coop.slang
+    SpecGroup('GemmLoads', 'loads', (
+        'A_TRANSPOSED', 'B_TRANSPOSED', 'OUT_ALIGNED', 'LOADS_A', 'M_ALIGNED', 'N_ALIGNED', 'A_VEC_ALIGNED', 'B_VEC_ALIGNED', 'LOADS_B', 'PAD', 'BLOCK_K')),
+    # helpers/conv.slang
+    SpecGroup('ConvGeometry', 'geometry', (
+        'MODE', 'KERNEL_D', 'KERNEL_H', 'KERNEL_W', 'STRIDE_D', 'STRIDE_H', 'STRIDE_W', 'PAD_D', 'PAD_H', 'PAD_W',
+        'DILATION_D', 'DILATION_H', 'DILATION_W', 'PADDED', 'UNIT_STRIDE', 'SUBPIXEL')),
+    # ops/attention_simd.slang and ops/attention_coop.slang
+    SpecGroup('AttentionShape', 'shape', (
+        'WG', 'BR', 'BC', 'D', 'DV', 'GROUP', 'HAS_BIAS', 'CAUSAL', 'SPLITS', 'SPLIT_KEYS')),
+]
+
 KERNELS = [
     Kernel('binary', 'ops/binary.slang', [
         Entry('binary_main', ALL_DTYPES, ('vec',)),
@@ -147,8 +170,8 @@ KERNELS = [
     Kernel('where', 'ops/where.slang', [
         Entry('where_main', ALL_DTYPES, dtypes2=BOOLS),
     ]),
-    Kernel('addc', 'ops/addc.slang', [
-        Entry('addc_main', ALL_DTYPES),
+    Kernel('ternary', 'ops/ternary.slang', [
+        Entry('ternary_main', ALL_DTYPES),
     ]),
     Kernel('reduce', 'ops/reduce.slang', [
         Entry('reduce_main', ALL_DTYPES),

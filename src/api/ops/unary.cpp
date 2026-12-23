@@ -1,17 +1,65 @@
 #include <torch/extension.h>
-#include <c10/core/MemoryFormat.h>
-#include <functional>
+#include <ATen/TensorIterator.h>
+#include <ATen/native/Activation.h>
+#include <ATen/native/Gelu.h>
+#include <ATen/native/UnaryOps.h>
+#include <ATen/ops/abs_native.h>
+#include <ATen/ops/acos_native.h>
+#include <ATen/ops/acosh_native.h>
+#include <ATen/ops/asin_native.h>
+#include <ATen/ops/asinh_native.h>
+#include <ATen/ops/atan_native.h>
+#include <ATen/ops/atanh_native.h>
+#include <ATen/ops/ceil_native.h>
+#include <ATen/ops/cos_native.h>
+#include <ATen/ops/cosh_native.h>
+#include <ATen/ops/digamma_native.h>
+#include <ATen/ops/erf_native.h>
+#include <ATen/ops/erfc_native.h>
+#include <ATen/ops/erfinv_native.h>
+#include <ATen/ops/exp2_native.h>
+#include <ATen/ops/exp_native.h>
+#include <ATen/ops/expm1_native.h>
+#include <ATen/ops/floor_native.h>
+#include <ATen/ops/frac_native.h>
+#include <ATen/ops/gelu_native.h>
+#include <ATen/ops/i0_native.h>
+#include <ATen/ops/lgamma_native.h>
+#include <ATen/ops/log10_native.h>
+#include <ATen/ops/log1p_native.h>
+#include <ATen/ops/log2_native.h>
+#include <ATen/ops/log_native.h>
+#include <ATen/ops/neg_native.h>
+#include <ATen/ops/reciprocal_native.h>
+#include <ATen/ops/relu_native.h>
+#include <ATen/ops/round_native.h>
+#include <ATen/ops/rsqrt_native.h>
+#include <ATen/ops/sgn_native.h>
+#include <ATen/ops/sigmoid_native.h>
+#include <ATen/ops/sign_native.h>
+#include <ATen/ops/silu_native.h>
+#include <ATen/ops/sin_native.h>
+#include <ATen/ops/sinc_native.h>
+#include <ATen/ops/sinh_native.h>
+#include <ATen/ops/special_entr_native.h>
+#include <ATen/ops/special_erfcx_native.h>
+#include <ATen/ops/special_i0e_native.h>
+#include <ATen/ops/special_i1_native.h>
+#include <ATen/ops/special_i1e_native.h>
+#include <ATen/ops/special_log_ndtr_native.h>
+#include <ATen/ops/sqrt_native.h>
+#include <ATen/ops/tan_native.h>
+#include <ATen/ops/tanh_native.h>
+#include <ATen/ops/trunc_native.h>
 #include <limits>
-#include "vulkan/memory.h"
-#include "vulkan/vulkan_context.h"
-#include "vulkan/allocator.h"
+#include "api/fallback.h"
 #include "api/ops/helpers.h"
 #include "api/ops/internal.h"
-#include "api/fallback.h"
 
 namespace {
 
-enum class UnaryOp {
+// OP_TYPE in unary.slang
+enum class UnaryOp : uint32_t {
     RELU = 0,
     EXP = 1,
     LOG = 2,
@@ -64,116 +112,86 @@ enum class UnaryOp {
     SILU = 49
 };
 
-enum class ComplexArcOp : uint32_t
-{ 
-    ASINH = 0, 
-    ASIN = 1, 
-    ACOS = 2, 
-    ACOSH = 3, 
-    ATANH = 4, 
-    ATAN = 5 
+// OP in complex_arc.slang
+enum class ComplexArcOp : uint32_t {
+    ASINH = 0,
+    ASIN = 1,
+    ACOS = 2,
+    ACOSH = 3,
+    ATANH = 4,
+    ATAN = 5
 };
 
-at::Tensor unary_op_vulkan(
-    const at::Tensor& src,
-    UnaryOp operation,
-    const std::function<at::Tensor(const at::Tensor&)>& fallback)
+using ComplexFn = torchvulkan::ComplexParts (*)(const torchvulkan::ComplexParts&);
+
+void dispatch_unary_shader(at::TensorIteratorBase& iter, UnaryOp op)
 {
-    DeviceContext* device = get_device_context(src);
-    at::ScalarType dtype = src.scalar_type();
-    bool supported = can_dispatch(device, torchvulkan::Kernel::UNARY, dtype);
+    at::ScalarType dtype = iter.common_dtype();
+    DeviceContext* device = get_device_context(iter.output());
+    IterLayout layout(iter, {1, 0}, dtype, get_dtype_vec_size(dtype));
 
-    at::Tensor dst = OutputTarget::take(dtype, src.sizes(), {src});
-    if (!dst.defined()) dst = at::empty_like(src);
-    at::TensorIterator iter = at::TensorIteratorConfig()
-        .set_check_mem_overlap(true)
-        .add_output(dst)
-        .add_const_input(src)
-        .build();
+    kernels::Unary::Spec spec{
+        .OP_TYPE = op,
+        .IS_CONTIG = layout.contiguous,
+        .NDIM = layout.ndim,
+        .WG_x = layout.workgroup_size,
+    };
 
-    uint64_t numel = iter.numel();
-    if (numel == 0) return dst;
-
-    int32_t out_dims = static_cast<int32_t>(iter.ndim());
-    if (!supported || out_dims > MAX_DIMS || !fits_32bit_indexing(iter)) {
-        TORCHVULKAN_FALLBACK("A unary op on ", dtype, " can't run on the Vulkan device. Falling back to CPU.");
-        return fallback(src.cpu()).to(src.device());
-    }
-
-    uint32_t vecSize = get_dtype_vec_size(dtype);
-    uint32_t workgroupSizeX = get_dtype_workgroup_size(dtype, vecSize, device);
-    uint32_t contiguous = iter.is_contiguous() ? 1 : 0;
-
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(operation))
-        .push(contiguous)
-        .push(out_dims)
-        .push(workgroupSizeX);
-
-    MetadataBuilder metadataBuilder = get_iter_metadata(iter, {1, 0});
-    Metadata metadata = metadataBuilder.build();
-
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(src))
-        .push(get_output_address(dst))
-        .push_metadata(contiguous ? nullptr : &metadata)
-        .push(numel);
-
-    uint64_t threads = contiguous ? (numel + (vecSize - 1)) / vecSize : numel;
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::UNARY, dtype},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {src},
-        /* write = */ {dst},
-        get_group_count(threads, workgroupSizeX), 1, 1
-    );
-
-    return dst;
+    Bindings io;
+    kernels::Unary::Push push{
+        .tensor_in = bind_iter_operand(io, iter, 1),
+        .tensor_out = bind_iter_operand(io, iter, 0),
+        .metadata = layout.metadata(),
+        .numel = layout.numel,
+    };
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::UNARY, dtype}, device->default_subgroup_size, spec, push, io, layout.groups);
 }
 
-at::Tensor complex_unary(const at::Tensor& z, torchvulkan::ComplexParts (*fn)(const torchvulkan::ComplexParts&))
+void complex_unary(at::TensorIteratorBase& iter, ComplexFn fn)
 {
-    return torchvulkan::complex_from(fn(torchvulkan::complex_parts(z)), z.scalar_type());
+    at::ScalarType dtype = iter.common_dtype();
+    iter_output(iter).copy_(torchvulkan::complex_from(fn(torchvulkan::complex_parts(iter.tensor(1).to(dtype))), dtype));
 }
 
-at::Tensor complex_arc(const at::Tensor& self, ComplexArcOp op, torchvulkan::ComplexParts (*fn)(const torchvulkan::ComplexParts&))
+template <typename Stub, typename... Args>
+void unary_kernel(at::TensorIteratorBase& iter, UnaryOp op, Dtypes dtypes, ComplexFn complex, Stub& stub, const Args&... args)
 {
-    if (self.scalar_type() != at::kComplexFloat) return complex_unary(self, fn);
-    at::Tensor input = self.resolve_conj().contiguous();
-    at::Tensor out = at::empty(input.sizes(), input.options());
-    uint64_t numel = static_cast<uint64_t>(input.numel());
-    if (numel == 0) return out;
+    if (complex && at::isComplexType(iter.common_dtype())) return complex_unary(iter, complex);
+    run_elementwise(
+        iter, torchvulkan::Kernel::UNARY, dtypes, ScalarOperands::NONE, [op](at::TensorIteratorBase& sub) { dispatch_unary_shader(sub, op); }, stub, args...);
+}
+
+void complex_arc(at::TensorIteratorBase& iter, ComplexArcOp op, ComplexFn fn)
+{
+    if (iter.numel() == 0) return;
+    if (iter.common_dtype() != at::kComplexFloat) return complex_unary(iter, fn);
+    at::Tensor input = iter.tensor(1).to(at::kComplexFloat).resolve_conj().contiguous();
+    at::Tensor& out = iter_output(iter);
+    bool direct = out.scalar_type() == at::kComplexFloat && out.is_contiguous() && !out.is_conj();
+    at::Tensor result = direct ? out : at::empty(input.sizes(), input.options());
 
     DeviceContext* device = get_device_context(input);
     uint32_t workgroupSizeX = get_dtype_workgroup_size(at::kFloat, 1, device);
+    uint64_t numel = static_cast<uint64_t>(input.numel());
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(op))
-       .push(workgroupSizeX);
+    kernels::ComplexArc::Spec spec{
+        .OP = op,
+        .WG_x = workgroupSizeX,
+    };
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(input))
-       .push(get_output_address(out))
-       .push(numel);
+    Bindings io;
+    kernels::ComplexArc::Push push{
+        .input = io.read(input),
+        .output = io.write(result),
+        .numel = numel,
+    };
 
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::COMPLEX_ARC, at::kFloat},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {input},
-        /* write = */ {out},
-        get_group_count(numel, workgroupSizeX), 1, 1
-    );
-    return out;
+    dispatch_kernel(
+        device, ShaderKey{torchvulkan::Kernel::COMPLEX_ARC, at::kFloat}, device->default_subgroup_size, spec, push, io, get_group_count(numel, workgroupSizeX));
+    if (!direct) out.copy_(result);
 }
 
-torchvulkan::ComplexParts complex_neg(const torchvulkan::ComplexParts& z)
-{
-    return {at::neg(z.re), at::neg(z.im)};
-}
+torchvulkan::ComplexParts complex_neg(const torchvulkan::ComplexParts& z) { return {at::neg(z.re), at::neg(z.im)}; }
 
 torchvulkan::ComplexParts complex_reciprocal(const torchvulkan::ComplexParts& z)
 {
@@ -188,16 +206,7 @@ torchvulkan::ComplexParts complex_rsqrt(const torchvulkan::ComplexParts& z)
     return torchvulkan::complex_div({at::ones_like(root.re), at::zeros_like(root.im)}, root);
 }
 
-torchvulkan::ComplexParts complex_exp2(const torchvulkan::ComplexParts& z) 
-{
-    return torchvulkan::complex_exp({at::mul(z.re, M_LN2), at::mul(z.im, M_LN2)});
-}
-
-torchvulkan::ComplexParts complex_log_scaled(const torchvulkan::ComplexParts& z, double scale)
-{
-    torchvulkan::ComplexParts l = torchvulkan::complex_log(z);
-    return {at::div(l.re, scale), at::div(l.im, scale)};
-}
+torchvulkan::ComplexParts complex_exp2(const torchvulkan::ComplexParts& z) { return torchvulkan::complex_exp({at::mul(z.re, M_LN2), at::mul(z.im, M_LN2)}); }
 
 torchvulkan::ComplexParts complex_log2(const torchvulkan::ComplexParts& z)
 {
@@ -207,7 +216,8 @@ torchvulkan::ComplexParts complex_log2(const torchvulkan::ComplexParts& z)
 
 torchvulkan::ComplexParts complex_log10(const torchvulkan::ComplexParts& z)
 {
-    return complex_log_scaled(z, M_LN10);
+    torchvulkan::ComplexParts l = torchvulkan::complex_log(z);
+    return {at::div(l.re, M_LN10), at::div(l.im, M_LN10)};
 }
 
 torchvulkan::ComplexParts complex_sigmoid(const torchvulkan::ComplexParts& z)
@@ -224,232 +234,6 @@ torchvulkan::ComplexParts complex_sgn(const torchvulkan::ComplexParts& z)
     return {at::where(zero, at::zeros_like(z.re), q.re), at::where(zero, at::zeros_like(z.im), q.im)};
 }
 
-at::Tensor gelu_vulkan(const at::Tensor& self, std::string_view approximate)
-{
-    auto fallback = [approximate](const at::Tensor& a) { return at::gelu(a, approximate); };
-    if (!self.is_floating_point() || (approximate != "none" && approximate != "tanh")) return fallback(self.cpu()).to(self.device());
-    return unary_op_vulkan(self, approximate == "tanh" ? UnaryOp::GELU_TANH : UnaryOp::GELU, fallback);
-}
-
-at::Tensor silu_vulkan(const at::Tensor& self)
-{
-    if (!self.is_floating_point()) return at::mul(self, at::sigmoid(self));
-    return unary_op_vulkan(self, UnaryOp::SILU, [](const at::Tensor& a) { return at::silu(a); });
-}
-
-at::Tensor relu_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(self, UnaryOp::RELU, [](const at::Tensor& a) { return at::relu(a); });
-}
-
-at::Tensor exp_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_exp);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::EXP, [](const at::Tensor& a) { return at::exp(a); });
-}
-
-at::Tensor log_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_log);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::LOG, [](const at::Tensor& a) { return at::log(a); });
-}
-
-at::Tensor sqrt_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_sqrt);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::SQRT, [](const at::Tensor& a) { return at::sqrt(a); });
-}
-
-at::Tensor neg_vulkan(const at::Tensor& self)
-{
-    TORCH_CHECK(self.scalar_type() != at::kBool, "Negation, the `-` operator, on a bool tensor is not supported. "
-        "If you are trying to invert a mask, use the `~` or `logical_not()` operator instead.");
-    if (self.is_complex()) return complex_unary(self, complex_neg);
-    return unary_op_vulkan(self, UnaryOp::NEG, [](const at::Tensor& a) { return at::neg(a); });
-}
-
-at::Tensor reciprocal_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, complex_reciprocal);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::RECIPROCAL, [](const at::Tensor& a) { return at::reciprocal(a); });
-}
-
-at::Tensor sin_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_sin);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::SIN, [](const at::Tensor& a) { return at::sin(a); });
-}
-
-at::Tensor cos_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_cos);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::COS, [](const at::Tensor& a) { return at::cos(a); });
-}
-
-at::Tensor tan_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_tan);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::TAN, [](const at::Tensor& a) { return at::tan(a); });
-}
-
-at::Tensor asin_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_arc(self, ComplexArcOp::ASIN, torchvulkan::complex_asin);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ASIN, [](const at::Tensor& a) { return at::asin(a); });
-}
-
-at::Tensor acos_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_arc(self, ComplexArcOp::ACOS, torchvulkan::complex_acos);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ACOS, [](const at::Tensor& a) { return at::acos(a); });
-}
-
-at::Tensor atan_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_arc(self, ComplexArcOp::ATAN, torchvulkan::complex_atan);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ATAN, [](const at::Tensor& a) { return at::atan(a); });
-}
-
-at::Tensor sinh_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_sinh);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::SINH, [](const at::Tensor& a) { return at::sinh(a); });
-}
-
-at::Tensor cosh_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_cosh);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::COSH, [](const at::Tensor& a) { return at::cosh(a); });
-}
-
-at::Tensor tanh_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_tanh);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::TANH, [](const at::Tensor& a) { return at::tanh(a); });
-}
-
-at::Tensor exp2_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, complex_exp2);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::EXP2, [](const at::Tensor& a) { return at::exp2(a); });
-}
-
-at::Tensor log2_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, complex_log2);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::LOG2, [](const at::Tensor& a) { return at::log2(a); });
-}
-
-at::Tensor log10_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, complex_log10);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::LOG10, [](const at::Tensor& a) { return at::log10(a); });
-}
-
-at::Tensor expm1_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_expm1);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::EXPM1, [](const at::Tensor& a) { return at::expm1(a); });
-}
-
-at::Tensor log1p_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, torchvulkan::complex_log1p);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::LOG1P, [](const at::Tensor& a) { return at::log1p(a); });
-}
-
-at::Tensor rsqrt_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, complex_rsqrt);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::RSQRT, [](const at::Tensor& a) { return at::rsqrt(a); });
-}
-
-at::Tensor sigmoid_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, complex_sigmoid);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::SIGMOID, [](const at::Tensor& a) { return at::sigmoid(a); });
-}
-
-at::Tensor asinh_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_arc(self, ComplexArcOp::ASINH, torchvulkan::complex_asinh);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ASINH, [](const at::Tensor& a) { return at::asinh(a); });
-}
-
-at::Tensor acosh_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_arc(self, ComplexArcOp::ACOSH, torchvulkan::complex_acosh);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ACOSH, [](const at::Tensor& a) { return at::acosh(a); });
-}
-
-at::Tensor atanh_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_arc(self, ComplexArcOp::ATANH, torchvulkan::complex_atanh);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ATANH, [](const at::Tensor& a) { return at::atanh(a); });
-}
-
-at::Tensor deg2rad_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::DEG2RAD, [](const at::Tensor& a) { return at::deg2rad(a); });
-}
-
-at::Tensor rad2deg_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::RAD2DEG, [](const at::Tensor& a) { return at::rad2deg(a); });
-}
-
-at::Tensor floor_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(self, UnaryOp::FLOOR, [](const at::Tensor& a) { return at::floor(a); });
-}
-
-at::Tensor ceil_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(self, UnaryOp::CEIL, [](const at::Tensor& a) { return at::ceil(a); });
-}
-
-at::Tensor trunc_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(self, UnaryOp::TRUNC, [](const at::Tensor& a) { return at::trunc(a); });
-}
-
-at::Tensor round_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(self, UnaryOp::ROUND, [](const at::Tensor& a) { return at::round(a); });
-}
-
-at::Tensor frac_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(self, UnaryOp::FRAC, [](const at::Tensor& a) { return at::frac(a); });
-}
-
-at::Tensor abs_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return torchvulkan::complex_abs(torchvulkan::complex_parts(self)).to(c10::toRealValueType(self.scalar_type()));
-    return unary_op_vulkan(self, UnaryOp::ABS, [](const at::Tensor& a) { return at::abs(a); });
-}
-
-at::Tensor sign_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(self, UnaryOp::SIGN, [](const at::Tensor& a) { return at::sign(a); });
-}
-
-at::Tensor sgn_vulkan(const at::Tensor& self)
-{
-    if (self.is_complex()) return complex_unary(self, complex_sgn);
-    return sign_vulkan(self);
-}
-
-at::Tensor erf_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ERF, [](const at::Tensor& a) { return at::erf(a); });
-}
-
-at::Tensor erfinv_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ERFINV, [](const at::Tensor& a) { return at::erfinv(a); });
-}
-
 torchvulkan::ComplexParts complex_sinc(const torchvulkan::ComplexParts& z)
 {
     torchvulkan::ComplexParts pz{at::mul(z.re, M_PI), at::mul(z.im, M_PI)};
@@ -458,219 +242,334 @@ torchvulkan::ComplexParts complex_sinc(const torchvulkan::ComplexParts& z)
     return {at::where(zero, at::ones_like(r.re), r.re), at::where(zero, at::zeros_like(r.im), r.im)};
 }
 
-at::Tensor sinc_vulkan(const at::Tensor& self)
+torchvulkan::ComplexParts complex_abs(const torchvulkan::ComplexParts& z) { return {torchvulkan::complex_abs(z), at::zeros_like(z.im)}; }
+
+void exp_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::EXP, Dtypes::FLOATING, torchvulkan::complex_exp, at::native::exp_stub); }
+void log_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::LOG, Dtypes::FLOATING, torchvulkan::complex_log, at::native::log_stub); }
+void sqrt_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::SQRT, Dtypes::FLOATING, torchvulkan::complex_sqrt, at::native::sqrt_stub); }
+void neg_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::NEG, Dtypes::NO_BOOL, complex_neg, at::native::neg_stub); }
+void reciprocal_kernel(at::TensorIteratorBase& iter)
 {
-    if (self.is_complex()) return complex_unary(self, complex_sinc);
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::SINC, [](const at::Tensor& a) { return at::sinc(a); });
+    unary_kernel(iter, UnaryOp::RECIPROCAL, Dtypes::FLOATING, complex_reciprocal, at::native::reciprocal_stub);
+}
+void sin_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::SIN, Dtypes::FLOATING, torchvulkan::complex_sin, at::native::sin_stub); }
+void cos_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::COS, Dtypes::FLOATING, torchvulkan::complex_cos, at::native::cos_stub); }
+void tan_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::TAN, Dtypes::FLOATING, torchvulkan::complex_tan, at::native::tan_stub); }
+void sinh_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::SINH, Dtypes::FLOATING, torchvulkan::complex_sinh, at::native::sinh_stub); }
+void cosh_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::COSH, Dtypes::FLOATING, torchvulkan::complex_cosh, at::native::cosh_stub); }
+void tanh_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::TANH, Dtypes::FLOATING, torchvulkan::complex_tanh, at::native::tanh_stub); }
+void exp2_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::EXP2, Dtypes::FLOATING, complex_exp2, at::native::exp2_stub); }
+void log2_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::LOG2, Dtypes::FLOATING, complex_log2, at::native::log2_stub); }
+void log10_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::LOG10, Dtypes::FLOATING, complex_log10, at::native::log10_stub); }
+void expm1_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::EXPM1, Dtypes::FLOATING, torchvulkan::complex_expm1, at::native::expm1_stub); }
+void log1p_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::LOG1P, Dtypes::FLOATING, torchvulkan::complex_log1p, at::native::log1p_stub); }
+void rsqrt_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::RSQRT, Dtypes::FLOATING, complex_rsqrt, at::native::rsqrt_stub); }
+void sigmoid_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::SIGMOID, Dtypes::FLOATING, complex_sigmoid, at::native::sigmoid_stub); }
+void floor_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::FLOOR, Dtypes::NO_BOOL, nullptr, at::native::floor_stub); }
+void ceil_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::CEIL, Dtypes::NO_BOOL, nullptr, at::native::ceil_stub); }
+void trunc_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::TRUNC, Dtypes::NO_BOOL, nullptr, at::native::trunc_stub); }
+void abs_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::ABS, Dtypes::NO_BOOL, complex_abs, at::native::abs_stub); }
+void sign_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::SIGN, Dtypes::ALL, nullptr, at::native::sign_stub); }
+void sgn_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::SIGN, Dtypes::ALL, complex_sgn, at::native::sgn_stub); }
+void erf_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::ERF, Dtypes::FLOATING, nullptr, at::native::erf_stub); }
+void erfc_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::ERFC, Dtypes::FLOATING, nullptr, at::native::erfc_stub); }
+void erfinv_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::ERFINV, Dtypes::FLOATING, nullptr, at::native::erfinv_stub); }
+void sinc_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::SINC, Dtypes::FLOATING, complex_sinc, at::native::sinc_stub); }
+void entr_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::ENTR, Dtypes::FLOATING, nullptr, at::native::special_entr_stub); }
+void lgamma_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::LGAMMA, Dtypes::FLOATING, nullptr, at::native::lgamma_stub); }
+void digamma_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::DIGAMMA, Dtypes::FLOATING, nullptr, at::native::digamma_stub); }
+void i0_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::I0, Dtypes::FLOATING, nullptr, at::native::i0_stub); }
+void i1_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::I1, Dtypes::FLOATING, nullptr, at::native::special_i1_stub); }
+void erfcx_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::ERFCX, Dtypes::FLOATING, nullptr, at::native::special_erfcx_stub); }
+void log_ndtr_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::LOG_NDTR, Dtypes::FLOATING, nullptr, at::native::special_log_ndtr_stub); }
+void i0e_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::I0E, Dtypes::FLOATING, nullptr, at::native::special_i0e_stub); }
+void i1e_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::I1E, Dtypes::FLOATING, nullptr, at::native::special_i1e_stub); }
+
+void asin_kernel(at::TensorIteratorBase& iter)
+{
+    if (at::isComplexType(iter.common_dtype())) return complex_arc(iter, ComplexArcOp::ASIN, torchvulkan::complex_asin);
+    unary_kernel(iter, UnaryOp::ASIN, Dtypes::FLOATING, nullptr, at::native::asin_stub);
 }
 
-at::Tensor entr_vulkan(const at::Tensor& self)
+void acos_kernel(at::TensorIteratorBase& iter)
 {
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ENTR, [](const at::Tensor& a) { return at::special_entr(a); });
+    if (at::isComplexType(iter.common_dtype())) return complex_arc(iter, ComplexArcOp::ACOS, torchvulkan::complex_acos);
+    unary_kernel(iter, UnaryOp::ACOS, Dtypes::FLOATING, nullptr, at::native::acos_stub);
 }
 
-at::Tensor lgamma_vulkan(const at::Tensor& self)
+void atan_kernel(at::TensorIteratorBase& iter)
 {
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::LGAMMA, [](const at::Tensor& a) { return at::lgamma(a); });
+    if (at::isComplexType(iter.common_dtype())) return complex_arc(iter, ComplexArcOp::ATAN, torchvulkan::complex_atan);
+    unary_kernel(iter, UnaryOp::ATAN, Dtypes::FLOATING, nullptr, at::native::atan_stub);
 }
 
-at::Tensor digamma_vulkan(const at::Tensor& self)
+void asinh_kernel(at::TensorIteratorBase& iter)
 {
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::DIGAMMA, [](const at::Tensor& a) { return at::digamma(a); });
+    if (at::isComplexType(iter.common_dtype())) return complex_arc(iter, ComplexArcOp::ASINH, torchvulkan::complex_asinh);
+    unary_kernel(iter, UnaryOp::ASINH, Dtypes::FLOATING, nullptr, at::native::asinh_stub);
 }
 
-at::Tensor i0_vulkan(const at::Tensor& self)
+void acosh_kernel(at::TensorIteratorBase& iter)
 {
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::I0, [](const at::Tensor& a) { return at::i0(a); });
+    if (at::isComplexType(iter.common_dtype())) return complex_arc(iter, ComplexArcOp::ACOSH, torchvulkan::complex_acosh);
+    unary_kernel(iter, UnaryOp::ACOSH, Dtypes::FLOATING, nullptr, at::native::acosh_stub);
 }
 
-at::Tensor i1_vulkan(const at::Tensor& self)
+void atanh_kernel(at::TensorIteratorBase& iter)
 {
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::I1, [](const at::Tensor& a) { return at::special_i1(a); });
+    if (at::isComplexType(iter.common_dtype())) return complex_arc(iter, ComplexArcOp::ATANH, torchvulkan::complex_atanh);
+    unary_kernel(iter, UnaryOp::ATANH, Dtypes::FLOATING, nullptr, at::native::atanh_stub);
 }
 
-at::Tensor erfc_vulkan(const at::Tensor& self)
+void frac_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::FRAC, Dtypes::FLOATING, nullptr, at::native::frac_stub); }
+
+void gelu_kernel(at::TensorIteratorBase& iter, at::native::GeluType approximate)
 {
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ERFC, [](const at::Tensor& a) { return at::erfc(a); });
+    UnaryOp op = approximate == at::native::GeluType::Tanh ? UnaryOp::GELU_TANH : UnaryOp::GELU;
+    unary_kernel(iter, op, Dtypes::FLOATING, nullptr, at::native::GeluKernel, approximate);
 }
 
-at::Tensor erfcx_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::ERFCX, [](const at::Tensor& a) { return at::special_erfcx(a); });
-}
+torchvulkan::ComplexParts complex_silu(const torchvulkan::ComplexParts& z) { return torchvulkan::complex_mul(z, complex_sigmoid(z)); }
 
-at::Tensor log_ndtr_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::LOG_NDTR, [](const at::Tensor& a) { return at::special_log_ndtr(a); });
-}
+void silu_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::SILU, Dtypes::FLOATING, complex_silu, at::native::silu_stub); }
 
-at::Tensor i0e_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::I0E, [](const at::Tensor& a) { return at::special_i0e(a); });
-}
+// torch's is per backend
+struct GeluOut : at::meta::structured_gelu {
+    void impl(const at::Tensor&, std::string_view approximate, const at::Tensor&) { ::gelu_kernel(*this, at::native::get_gelutype_enum(approximate)); }
+};
 
-at::Tensor i1e_vulkan(const at::Tensor& self)
-{
-    return unary_op_vulkan(promote_to_float(self), UnaryOp::I1E, [](const at::Tensor& a) { return at::special_i1e(a); });
-}
-
-at::Tensor& relu_vulkan_(at::Tensor& self)
-{
-    return copy_inplace_result(self, [&] { return relu_vulkan(self); });
-}
-
-// the out= variants, which torch also routes the in-place forms (exp_, sigmoid_, ...) through
-at::Tensor& exp_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return exp_vulkan(self); }); }
-at::Tensor& log_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return log_vulkan(self); }); }
-at::Tensor& sqrt_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return sqrt_vulkan(self); }); }
-at::Tensor& neg_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_exact_out(out, [&] { return neg_vulkan(self); }); }
-at::Tensor& reciprocal_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return reciprocal_vulkan(self); }); }
-at::Tensor& sin_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return sin_vulkan(self); }); }
-at::Tensor& cos_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return cos_vulkan(self); }); }
-at::Tensor& tan_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return tan_vulkan(self); }); }
-at::Tensor& asin_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return asin_vulkan(self); }); }
-at::Tensor& acos_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return acos_vulkan(self); }); }
-at::Tensor& atan_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return atan_vulkan(self); }); }
-at::Tensor& sinh_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return sinh_vulkan(self); }); }
-at::Tensor& cosh_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return cosh_vulkan(self); }); }
-at::Tensor& tanh_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return tanh_vulkan(self); }); }
-at::Tensor& asinh_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return asinh_vulkan(self); }); }
-at::Tensor& acosh_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return acosh_vulkan(self); }); }
-at::Tensor& atanh_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return atanh_vulkan(self); }); }
-at::Tensor& exp2_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return exp2_vulkan(self); }); }
-at::Tensor& log2_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return log2_vulkan(self); }); }
-at::Tensor& log10_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return log10_vulkan(self); }); }
-at::Tensor& expm1_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return expm1_vulkan(self); }); }
-at::Tensor& log1p_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return log1p_vulkan(self); }); }
-at::Tensor& rsqrt_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return rsqrt_vulkan(self); }); }
-at::Tensor& sigmoid_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return sigmoid_vulkan(self); }); }
-at::Tensor& deg2rad_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return deg2rad_vulkan(self); }); }
-at::Tensor& rad2deg_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return rad2deg_vulkan(self); }); }
-at::Tensor& floor_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_exact_out(out, [&] { return floor_vulkan(self); }); }
-at::Tensor& ceil_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_exact_out(out, [&] { return ceil_vulkan(self); }); }
-at::Tensor& trunc_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_exact_out(out, [&] { return trunc_vulkan(self); }); }
-at::Tensor& round_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_exact_out(out, [&] { return round_vulkan(self); }); }
-at::Tensor& frac_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_exact_out(out, [&] { return frac_vulkan(self); }); }
-at::Tensor& abs_out_vulkan(const at::Tensor& self, at::Tensor& out) { return self.is_complex() ? fill_out(out, [&] { return abs_vulkan(self); }) : fill_exact_out(out, [&] { return abs_vulkan(self); }); }
-at::Tensor& sign_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_exact_out(out, [&] { return sign_vulkan(self); }); }
-at::Tensor& sgn_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_exact_out(out, [&] { return sgn_vulkan(self); }); }
-at::Tensor& erf_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return erf_vulkan(self); }); }
-at::Tensor& erfc_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return erfc_vulkan(self); }); }
-at::Tensor& erfinv_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return erfinv_vulkan(self); }); }
-at::Tensor& sinc_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return sinc_vulkan(self); }); }
-at::Tensor& entr_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return entr_vulkan(self); }); }
-at::Tensor& lgamma_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return lgamma_vulkan(self); }); }
-at::Tensor& digamma_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return digamma_vulkan(self); }); }
-at::Tensor& i0_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return i0_vulkan(self); }); }
-at::Tensor& i1_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return i1_vulkan(self); }); }
-at::Tensor& erfcx_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return erfcx_vulkan(self); }); }
-at::Tensor& log_ndtr_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return log_ndtr_vulkan(self); }); }
-at::Tensor& i0e_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return i0e_vulkan(self); }); }
-at::Tensor& i1e_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return i1e_vulkan(self); }); }
-at::Tensor& gelu_out_vulkan(const at::Tensor& self, std::string_view approximate, at::Tensor& out) { return fill_out(out, [&] { return gelu_vulkan(self, approximate); }); }
-at::Tensor& silu_out_vulkan(const at::Tensor& self, at::Tensor& out) { return fill_out(out, [&] { return silu_vulkan(self); }); }
+using ExpOp = Structured<at::native::structured_exp_out>;
+using LogOp = Structured<at::native::structured_log_out>;
+using SqrtOp = Structured<at::native::structured_sqrt_out>;
+using NegOp = Structured<at::native::structured_neg_out>;
+using ReciprocalOp = Structured<at::native::structured_reciprocal_out>;
+using SinOp = Structured<at::native::structured_sin_out>;
+using CosOp = Structured<at::native::structured_cos_out>;
+using TanOp = Structured<at::native::structured_tan_out>;
+using AsinOp = Structured<at::native::structured_asin_out>;
+using AcosOp = Structured<at::native::structured_acos_out>;
+using AtanOp = Structured<at::native::structured_atan_out>;
+using SinhOp = Structured<at::native::structured_sinh_out>;
+using CoshOp = Structured<at::native::structured_cosh_out>;
+using TanhOp = Structured<at::native::structured_tanh_out>;
+using AsinhOp = Structured<at::native::structured_asinh_out>;
+using AcoshOp = Structured<at::native::structured_acosh_out>;
+using AtanhOp = Structured<at::native::structured_atanh_out>;
+using Exp2Op = Structured<at::native::structured_exp2_out>;
+using Log2Op = Structured<at::native::structured_log2_out>;
+using Log10Op = Structured<at::native::structured_log10_out>;
+using Expm1Op = Structured<at::native::structured_expm1_out>;
+using Log1pOp = Structured<at::native::structured_log1p_out>;
+using RsqrtOp = Structured<at::native::structured_rsqrt_out>;
+using SigmoidOp = Structured<at::native::structured_sigmoid_out>;
+using FloorOp = Structured<at::native::structured_floor_out>;
+using CeilOp = Structured<at::native::structured_ceil_out>;
+using TruncOp = Structured<at::native::structured_trunc_out>;
+using RoundOp = Structured<at::native::structured_round_out>;
+using FracOp = Structured<at::native::structured_frac_out>;
+using SignOp = Structured<at::native::structured_sign_out>;
+using SgnOp = Structured<at::native::structured_sgn_out>;
+using ErfOp = Structured<at::native::structured_erf_out>;
+using ErfcOp = Structured<at::native::structured_erfc_out>;
+using ErfinvOp = Structured<at::native::structured_erfinv_out>;
+using SincOp = Structured<at::native::structured_sinc_out>;
+using EntrOp = Structured<at::native::structured_special_entr_out>;
+using LgammaOp = Structured<at::native::structured_lgamma_out>;
+using DigammaOp = Structured<at::native::structured_digamma_out>;
+using I0Op = Structured<at::native::structured_i0_out>;
+using I1Op = Structured<at::native::structured_special_i1_out>;
+using ErfcxOp = Structured<at::native::structured_special_erfcx_out>;
+using LogNdtrOp = Structured<at::native::structured_special_log_ndtr_out>;
+using I0eOp = Structured<at::native::structured_special_i0e_out>;
+using I1eOp = Structured<at::native::structured_special_i1e_out>;
+using GeluOp = Structured<GeluOut>;
+using SiluOp = Structured<at::native::structured_silu_out>;
 
 } // namespace
 
+namespace at::native {
+REGISTER_PRIVATEUSE1_DISPATCH(exp_stub, &::exp_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(log_stub, &::log_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(sqrt_stub, &::sqrt_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(neg_stub, &::neg_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(reciprocal_stub, &::reciprocal_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(sin_stub, &::sin_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(cos_stub, &::cos_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(tan_stub, &::tan_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(asin_stub, &::asin_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(acos_stub, &::acos_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(atan_stub, &::atan_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(sinh_stub, &::sinh_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(cosh_stub, &::cosh_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(tanh_stub, &::tanh_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(asinh_stub, &::asinh_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(acosh_stub, &::acosh_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(atanh_stub, &::atanh_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(exp2_stub, &::exp2_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(log2_stub, &::log2_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(log10_stub, &::log10_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(expm1_stub, &::expm1_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(log1p_stub, &::log1p_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(rsqrt_stub, &::rsqrt_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(sigmoid_stub, &::sigmoid_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(floor_stub, &::floor_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(ceil_stub, &::ceil_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(trunc_stub, &::trunc_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(frac_stub, &::frac_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(abs_stub, &::abs_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(sign_stub, &::sign_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(sgn_stub, &::sgn_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(erf_stub, &::erf_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(erfc_stub, &::erfc_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(erfinv_stub, &::erfinv_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(sinc_stub, &::sinc_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(special_entr_stub, &::entr_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(lgamma_stub, &::lgamma_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(digamma_stub, &::digamma_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(i0_stub, &::i0_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(special_i1_stub, &::i1_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(special_erfcx_stub, &::erfcx_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(special_log_ndtr_stub, &::log_ndtr_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(special_i0e_stub, &::i0e_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(special_i1e_stub, &::i1e_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(GeluKernel, &::gelu_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(silu_stub, &::silu_kernel)
+} // namespace at::native
+
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("relu", &relu_vulkan);
-    m.impl("gelu", &gelu_vulkan);
-    m.impl("gelu.out", &gelu_out_vulkan);
-    m.impl("silu", &silu_vulkan);
-    m.impl("silu.out", &silu_out_vulkan);
-    m.impl("exp", &exp_vulkan);
-    m.impl("log", &log_vulkan);
-    m.impl("sqrt", &sqrt_vulkan);
-    m.impl("neg", &neg_vulkan);
-    m.impl("reciprocal", &reciprocal_vulkan);
-    m.impl("sin", &sin_vulkan);
-    m.impl("cos", &cos_vulkan);
-    m.impl("tan", &tan_vulkan);
-    m.impl("asin", &asin_vulkan);
-    m.impl("acos", &acos_vulkan);
-    m.impl("atan", &atan_vulkan);
-    m.impl("sinh", &sinh_vulkan);
-    m.impl("cosh", &cosh_vulkan);
-    m.impl("tanh", &tanh_vulkan);
-    m.impl("asinh", &asinh_vulkan);
-    m.impl("acosh", &acosh_vulkan);
-    m.impl("atanh", &atanh_vulkan);
-    m.impl("exp2", &exp2_vulkan);
-    m.impl("log2", &log2_vulkan);
-    m.impl("log10", &log10_vulkan);
-    m.impl("expm1", &expm1_vulkan);
-    m.impl("log1p", &log1p_vulkan);
-    m.impl("rsqrt", &rsqrt_vulkan);
-    m.impl("sigmoid", &sigmoid_vulkan);
-    m.impl("deg2rad", &deg2rad_vulkan);
-    m.impl("rad2deg", &rad2deg_vulkan);
-    m.impl("floor", &floor_vulkan);
-    m.impl("ceil", &ceil_vulkan);
-    m.impl("trunc", &trunc_vulkan);
-    m.impl("round", &round_vulkan);
-    m.impl("frac", &frac_vulkan);
-    m.impl("abs", &abs_vulkan);
-    m.impl("sign", &sign_vulkan);
-    m.impl("sgn", &sgn_vulkan);
-    m.impl("erf", &erf_vulkan);
-    m.impl("erfinv", &erfinv_vulkan);
-    m.impl("sinc", &sinc_vulkan);
-    m.impl("special_entr", &entr_vulkan);
-    m.impl("lgamma", &lgamma_vulkan);
-    m.impl("digamma", &digamma_vulkan);
-    m.impl("i0", &i0_vulkan);
-    m.impl("special_i1", &i1_vulkan);
-    m.impl("erfc", &erfc_vulkan);
-    m.impl("special_erfcx", &erfcx_vulkan);
-    m.impl("special_log_ndtr", &log_ndtr_vulkan);
-    m.impl("relu_", &relu_vulkan_);
-    m.impl("exp.out", &exp_out_vulkan);
-    m.impl("log.out", &log_out_vulkan);
-    m.impl("sqrt.out", &sqrt_out_vulkan);
-    m.impl("neg.out", &neg_out_vulkan);
-    m.impl("reciprocal.out", &reciprocal_out_vulkan);
-    m.impl("sin.out", &sin_out_vulkan);
-    m.impl("cos.out", &cos_out_vulkan);
-    m.impl("tan.out", &tan_out_vulkan);
-    m.impl("asin.out", &asin_out_vulkan);
-    m.impl("acos.out", &acos_out_vulkan);
-    m.impl("atan.out", &atan_out_vulkan);
-    m.impl("sinh.out", &sinh_out_vulkan);
-    m.impl("cosh.out", &cosh_out_vulkan);
-    m.impl("tanh.out", &tanh_out_vulkan);
-    m.impl("asinh.out", &asinh_out_vulkan);
-    m.impl("acosh.out", &acosh_out_vulkan);
-    m.impl("atanh.out", &atanh_out_vulkan);
-    m.impl("exp2.out", &exp2_out_vulkan);
-    m.impl("log2.out", &log2_out_vulkan);
-    m.impl("log10.out", &log10_out_vulkan);
-    m.impl("expm1.out", &expm1_out_vulkan);
-    m.impl("log1p.out", &log1p_out_vulkan);
-    m.impl("rsqrt.out", &rsqrt_out_vulkan);
-    m.impl("sigmoid.out", &sigmoid_out_vulkan);
-    m.impl("deg2rad.out", &deg2rad_out_vulkan);
-    m.impl("rad2deg.out", &rad2deg_out_vulkan);
-    m.impl("floor.out", &floor_out_vulkan);
-    m.impl("ceil.out", &ceil_out_vulkan);
-    m.impl("trunc.out", &trunc_out_vulkan);
-    m.impl("round.out", &round_out_vulkan);
-    m.impl("frac.out", &frac_out_vulkan);
-    m.impl("abs.out", &abs_out_vulkan);
-    m.impl("sign.out", &sign_out_vulkan);
-    m.impl("sgn.out", &sgn_out_vulkan);
-    m.impl("erf.out", &erf_out_vulkan);
-    m.impl("erfc.out", &erfc_out_vulkan);
-    m.impl("erfinv.out", &erfinv_out_vulkan);
-    m.impl("sinc.out", &sinc_out_vulkan);
-    m.impl("special_entr.out", &entr_out_vulkan);
-    m.impl("lgamma.out", &lgamma_out_vulkan);
-    m.impl("digamma.out", &digamma_out_vulkan);
-    m.impl("i0.out", &i0_out_vulkan);
-    m.impl("special_i1.out", &i1_out_vulkan);
-    m.impl("special_erfcx.out", &erfcx_out_vulkan);
-    m.impl("special_log_ndtr.out", &log_ndtr_out_vulkan);
-    m.impl("special_i0e", &i0e_vulkan);
-    m.impl("special_i0e.out", &i0e_out_vulkan);
-    m.impl("special_i1e", &i1e_vulkan);
-    m.impl("special_i1e.out", &i1e_out_vulkan);
+    m.impl("relu", &at::native::relu);
+    m.impl("relu_", &at::native::relu_);
+    m.impl("abs.out", &at::native::abs_out);
+    m.impl("gelu", &GeluOp::functional);
+    m.impl("gelu.out", &GeluOp::out);
+    m.impl("gelu_", &GeluOp::inplace);
+    m.impl("silu", &SiluOp::functional);
+    m.impl("silu.out", &SiluOp::out);
+    m.impl("silu_", &SiluOp::inplace);
+    m.impl("exp", &ExpOp::functional);
+    m.impl("exp.out", &ExpOp::out);
+    m.impl("exp_", &ExpOp::inplace);
+    m.impl("log", &LogOp::functional);
+    m.impl("log.out", &LogOp::out);
+    m.impl("log_", &LogOp::inplace);
+    m.impl("sqrt", &SqrtOp::functional);
+    m.impl("sqrt.out", &SqrtOp::out);
+    m.impl("sqrt_", &SqrtOp::inplace);
+    m.impl("neg", &NegOp::functional);
+    m.impl("neg.out", &NegOp::out);
+    m.impl("neg_", &NegOp::inplace);
+    m.impl("reciprocal", &ReciprocalOp::functional);
+    m.impl("reciprocal.out", &ReciprocalOp::out);
+    m.impl("reciprocal_", &ReciprocalOp::inplace);
+    m.impl("sin", &SinOp::functional);
+    m.impl("sin.out", &SinOp::out);
+    m.impl("sin_", &SinOp::inplace);
+    m.impl("cos", &CosOp::functional);
+    m.impl("cos.out", &CosOp::out);
+    m.impl("cos_", &CosOp::inplace);
+    m.impl("tan", &TanOp::functional);
+    m.impl("tan.out", &TanOp::out);
+    m.impl("tan_", &TanOp::inplace);
+    m.impl("asin", &AsinOp::functional);
+    m.impl("asin.out", &AsinOp::out);
+    m.impl("asin_", &AsinOp::inplace);
+    m.impl("acos", &AcosOp::functional);
+    m.impl("acos.out", &AcosOp::out);
+    m.impl("acos_", &AcosOp::inplace);
+    m.impl("atan", &AtanOp::functional);
+    m.impl("atan.out", &AtanOp::out);
+    m.impl("atan_", &AtanOp::inplace);
+    m.impl("sinh", &SinhOp::functional);
+    m.impl("sinh.out", &SinhOp::out);
+    m.impl("sinh_", &SinhOp::inplace);
+    m.impl("cosh", &CoshOp::functional);
+    m.impl("cosh.out", &CoshOp::out);
+    m.impl("cosh_", &CoshOp::inplace);
+    m.impl("tanh", &TanhOp::functional);
+    m.impl("tanh.out", &TanhOp::out);
+    m.impl("tanh_", &TanhOp::inplace);
+    m.impl("asinh", &AsinhOp::functional);
+    m.impl("asinh.out", &AsinhOp::out);
+    m.impl("asinh_", &AsinhOp::inplace);
+    m.impl("acosh", &AcoshOp::functional);
+    m.impl("acosh.out", &AcoshOp::out);
+    m.impl("acosh_", &AcoshOp::inplace);
+    m.impl("atanh", &AtanhOp::functional);
+    m.impl("atanh.out", &AtanhOp::out);
+    m.impl("atanh_", &AtanhOp::inplace);
+    m.impl("exp2", &Exp2Op::functional);
+    m.impl("exp2.out", &Exp2Op::out);
+    m.impl("exp2_", &Exp2Op::inplace);
+    m.impl("log2", &Log2Op::functional);
+    m.impl("log2.out", &Log2Op::out);
+    m.impl("log2_", &Log2Op::inplace);
+    m.impl("log10", &Log10Op::functional);
+    m.impl("log10.out", &Log10Op::out);
+    m.impl("log10_", &Log10Op::inplace);
+    m.impl("expm1", &Expm1Op::functional);
+    m.impl("expm1.out", &Expm1Op::out);
+    m.impl("expm1_", &Expm1Op::inplace);
+    m.impl("log1p", &Log1pOp::functional);
+    m.impl("log1p.out", &Log1pOp::out);
+    m.impl("log1p_", &Log1pOp::inplace);
+    m.impl("rsqrt", &RsqrtOp::functional);
+    m.impl("rsqrt.out", &RsqrtOp::out);
+    m.impl("rsqrt_", &RsqrtOp::inplace);
+    m.impl("sigmoid", &SigmoidOp::functional);
+    m.impl("sigmoid.out", &SigmoidOp::out);
+    m.impl("sigmoid_", &SigmoidOp::inplace);
+    m.impl("floor", &FloorOp::functional);
+    m.impl("floor.out", &FloorOp::out);
+    m.impl("floor_", &FloorOp::inplace);
+    m.impl("ceil", &CeilOp::functional);
+    m.impl("ceil.out", &CeilOp::out);
+    m.impl("ceil_", &CeilOp::inplace);
+    m.impl("trunc", &TruncOp::functional);
+    m.impl("trunc.out", &TruncOp::out);
+    m.impl("trunc_", &TruncOp::inplace);
+    m.impl("round", &RoundOp::functional);
+    m.impl("round.out", &RoundOp::out);
+    m.impl("round_", &RoundOp::inplace);
+    m.impl("frac", &FracOp::functional);
+    m.impl("frac.out", &FracOp::out);
+    m.impl("frac_", &FracOp::inplace);
+    m.impl("sign", &SignOp::functional);
+    m.impl("sign.out", &SignOp::out);
+    m.impl("sign_", &SignOp::inplace);
+    m.impl("sgn", &SgnOp::functional);
+    m.impl("sgn.out", &SgnOp::out);
+    m.impl("sgn_", &SgnOp::inplace);
+    m.impl("erf", &ErfOp::functional);
+    m.impl("erf.out", &ErfOp::out);
+    m.impl("erf_", &ErfOp::inplace);
+    m.impl("erfc", &ErfcOp::functional);
+    m.impl("erfc.out", &ErfcOp::out);
+    m.impl("erfc_", &ErfcOp::inplace);
+    m.impl("erfinv", &ErfinvOp::functional);
+    m.impl("erfinv.out", &ErfinvOp::out);
+    m.impl("erfinv_", &ErfinvOp::inplace);
+    m.impl("sinc", &SincOp::functional);
+    m.impl("sinc.out", &SincOp::out);
+    m.impl("sinc_", &SincOp::inplace);
+    m.impl("lgamma", &LgammaOp::functional);
+    m.impl("lgamma.out", &LgammaOp::out);
+    m.impl("lgamma_", &LgammaOp::inplace);
+    m.impl("digamma", &DigammaOp::functional);
+    m.impl("digamma.out", &DigammaOp::out);
+    m.impl("digamma_", &DigammaOp::inplace);
+    m.impl("i0", &I0Op::functional);
+    m.impl("i0.out", &I0Op::out);
+    m.impl("i0_", &I0Op::inplace);
+    m.impl("special_entr", &EntrOp::functional);
+    m.impl("special_entr.out", &EntrOp::out);
+    m.impl("special_i1", &I1Op::functional);
+    m.impl("special_i1.out", &I1Op::out);
+    m.impl("special_erfcx", &ErfcxOp::functional);
+    m.impl("special_erfcx.out", &ErfcxOp::out);
+    m.impl("special_log_ndtr", &LogNdtrOp::functional);
+    m.impl("special_log_ndtr.out", &LogNdtrOp::out);
+    m.impl("special_i0e", &I0eOp::functional);
+    m.impl("special_i0e.out", &I0eOp::out);
+    m.impl("special_i1e", &I1eOp::functional);
+    m.impl("special_i1e.out", &I1eOp::out);
 }

@@ -111,11 +111,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> native_batch_norm_out_vulkan(
     at::Tensor& save_mean,
     at::Tensor& save_invstd)
 {
-    auto [y, mean, invstd] = native_batch_norm_vulkan(input, weight, bias, running_mean, running_var, training, momentum, eps);
-    fill_out(out, y);
-    fill_out(save_mean, mean);
-    fill_out(save_invstd, invstd);
-    return std::forward_as_tuple(out, save_mean, save_invstd);
+    return fill_outs(native_batch_norm_vulkan(input, weight, bias, running_mean, running_var, training, momentum, eps), out, save_mean, save_invstd);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> native_batch_norm_legit_vulkan(
@@ -144,11 +140,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> native_batch_norm_legit_out_vu
     at::Tensor& save_mean,
     at::Tensor& save_invstd)
 {
-    auto [y, mean, invstd] = native_batch_norm_legit_vulkan(input, weight, bias, running_mean, running_var, training, momentum, eps);
-    fill_out(out, y);
-    fill_out(save_mean, mean);
-    fill_out(save_invstd, invstd);
-    return std::forward_as_tuple(out, save_mean, save_invstd);
+    return fill_outs(native_batch_norm_legit_vulkan(input, weight, bias, running_mean, running_var, training, momentum, eps), out, save_mean, save_invstd);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> native_batch_norm_legit_no_stats_vulkan(
@@ -173,11 +165,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> native_batch_norm_legit_no_sta
     at::Tensor& save_mean,
     at::Tensor& save_invstd)
 {
-    auto [y, mean, invstd] = native_batch_norm_legit_no_stats_vulkan(input, weight, bias, training, momentum, eps);
-    fill_out(out, y);
-    fill_out(save_mean, mean);
-    fill_out(save_invstd, invstd);
-    return std::forward_as_tuple(out, save_mean, save_invstd);
+    return fill_outs(native_batch_norm_legit_no_stats_vulkan(input, weight, bias, training, momentum, eps), out, save_mean, save_invstd);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> batch_norm_with_update_vulkan(
@@ -206,12 +194,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> batch_norm_with_u
     at::Tensor& save_invstd,
     at::Tensor& reserve)
 {
-    auto [y, mean, invstd, r] = batch_norm_with_update_vulkan(input, weight, bias, running_mean, running_var, momentum, eps);
-    fill_out(out, y);
-    fill_out(save_mean, mean);
-    fill_out(save_invstd, invstd);
-    fill_out(reserve, r);
-    return std::forward_as_tuple(out, save_mean, save_invstd, reserve);
+    return fill_outs(batch_norm_with_update_vulkan(input, weight, bias, running_mean, running_var, momentum, eps), out, save_mean, save_invstd, reserve);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> batch_norm_backward_impl(
@@ -230,7 +213,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> batch_norm_backward_impl(
         return *fused;
     }
     at::ScalarType dtype = input.scalar_type();
-    at::ScalarType compute = is_low_prec(dtype) ? at::kFloat : dtype;
+    at::ScalarType compute = reduce_accumulate_dtype(dtype);
     at::Tensor x = input.to(compute);
     at::Tensor dy = grad_out.to(compute);
     std::vector<int64_t> dims = batch_norm_dims(input);
@@ -306,7 +289,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm_backward_vulkan
     int64_t c = C_.guard_int(__FILE__, __LINE__);
     int64_t hw = HxW_.guard_int(__FILE__, __LINE__);
     at::ScalarType dtype = input.scalar_type();
-    at::ScalarType compute = is_low_prec(dtype) ? at::kFloat : dtype;
+    at::ScalarType compute = reduce_accumulate_dtype(dtype);
 
     at::Tensor x = input.to(compute).reshape({n, group, c / group, hw});
     at::Tensor dy = grad_out.to(compute).reshape({n, group, c / group, hw});
@@ -447,10 +430,7 @@ std::tuple<at::Tensor&, at::Tensor&> nll_loss2d_forward_out_vulkan(
     at::Tensor& output,
     at::Tensor& total_weight)
 {
-    auto [o, w] = nll_loss2d_forward_vulkan(self, target, weight, reduction, ignore_index);
-    fill_out(output, o);
-    fill_out(total_weight, w);
-    return std::forward_as_tuple(output, total_weight);
+    return fill_outs(nll_loss2d_forward_vulkan(self, target, weight, reduction, ignore_index), output, total_weight);
 }
 
 at::Tensor nll_loss2d_backward_vulkan(
@@ -616,10 +596,7 @@ std::tuple<at::Tensor&, at::Tensor&> multilabel_margin_loss_forward_out_vulkan(
     at::Tensor& output,
     at::Tensor& is_target)
 {
-    auto [o, t] = multilabel_margin_loss_forward_vulkan(self, target, reduction);
-    fill_out(output, o);
-    fill_out(is_target, t);
-    return std::forward_as_tuple(output, is_target);
+    return fill_outs(multilabel_margin_loss_forward_vulkan(self, target, reduction), output, is_target);
 }
 
 at::Tensor multilabel_margin_loss_backward_vulkan(
@@ -975,7 +952,7 @@ at::Tensor& rrelu_with_noise_vulkan_(
     bool training,
     c10::optional<at::Generator> generator)
 {
-    return copy_inplace_result(self, rrelu_with_noise_vulkan(self, noise, lower, upper, training, generator));
+    return rrelu_with_noise_out_vulkan(self, noise, lower, upper, training, generator, self);
 }
 
 // the fused RNN cells, as CUDA computes them: the workspace keeps the activated gates for the backward
@@ -1146,7 +1123,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> batch_norm_backward_r
     const at::Tensor& mean, const at::Tensor& invstd, const c10::optional<at::Tensor>& weight, bool input_g, bool weight_g, bool bias_g)
 {
     std::vector<int64_t> dims = sync_bn_reduce_dims(input), shape = sync_bn_channel_shape(input);
-    at::ScalarType acc = is_low_prec(input.scalar_type()) ? at::kFloat : input.scalar_type();
+    at::ScalarType acc = reduce_accumulate_dtype(input.scalar_type());
     at::Tensor dy = grad_out.to(acc), x = input.to(acc);
     at::Tensor sum_dy = at::sum(dy, dims);
     at::Tensor sum_dy_xmu = at::sum(at::mul(dy, at::sub(x, mean.view(shape))), dims);
@@ -1161,7 +1138,7 @@ at::Tensor batch_norm_backward_elemt_vulkan(const at::Tensor& grad_out, const at
     const c10::optional<at::Tensor>& weight, const at::Tensor& sum_dy, const at::Tensor& sum_dy_xmu, const at::Tensor& count)
 {
     std::vector<int64_t> shape = sync_bn_channel_shape(input);
-    at::ScalarType acc = is_low_prec(input.scalar_type()) ? at::kFloat : input.scalar_type();
+    at::ScalarType acc = reduce_accumulate_dtype(input.scalar_type());
     at::Tensor n = at::sum(count.to(acc));
     at::Tensor istd = invstd.to(acc).view(shape);
     at::Tensor dy = grad_out.to(acc), xmu = at::sub(input.to(acc), mean.to(acc).view(shape));

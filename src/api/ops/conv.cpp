@@ -1,4 +1,5 @@
 #include <torch/extension.h>
+#include <ATen/ops/slow_conv_transpose2d_meta.h>
 #include <c10/util/safe_numerics.h>
 #include <c10/util/accumulate.h>
 #include <algorithm>
@@ -122,8 +123,6 @@ at::Tensor im2col_vulkan(const at::Tensor& self, at::IntArrayRef kernel_size, at
     bool batched = self.dim() == 4;
     at::Tensor input = batched ? self : self.unsqueeze(0);
     ConvGeometry g = make_geometry(kernel_size, stride, padding, dilation);
-    for (int64_t d = 0; d < 2; d++) {
-    }
     // im2col_shape_check's messages
     TORCH_CHECK(kernel_size[0] > 0 && kernel_size[1] > 0, "kernel size should be greater than zero, but got kernel_height: ", kernel_size[0],
         " kernel_width: ", kernel_size[1]);
@@ -261,9 +260,6 @@ const uint32_t CONV_WG = 16;
 const int64_t CONV_DIRECT_ROWS = 8;
 const int64_t CONV_DIRECT_COLUMNS = 8;
 const size_t CONV_PARAMS = 33; // PARAMS in helpers/conv.slang
-// conv's and winograd's own spec constants start here, past the GEMM libraries': CONV_SPEC in helpers/conv.slang, FLIP in
-// helpers/winograd.slang
-const uint32_t OP_SPEC = 24;
 
 uint32_t conv_tile_m(DeviceContext* device, at::ScalarType dtype)
 {
@@ -382,307 +378,234 @@ SubpixelSplit subpixel_split(ConvMode mode, const ConvProblem& p, DeviceContext*
     return split;
 }
 
-void push_conv_geometry(SpecializationBuilder& spd, const ConvGeometry& g, const SubpixelSplit& subpixel)
-{
-    for (const std::vector<int64_t>* values : {&g.kernel, &g.stride, &g.padding, &g.dilation}) {
-        uint32_t fill = values == &g.padding ? 0 : 1;
-        for (size_t i = values->size(); i < 3; i++) spd.push(fill);
-        for (int64_t v : *values) spd.push(static_cast<uint32_t>(v));
+struct ConvPass {
+    ConvMode mode;
+    const ConvProblem& p;
+    const at::Tensor& x;
+    const at::Tensor& weight;
+    const at::Tensor& y;
+    const at::Tensor& bias;
+    int64_t splits;
+    int64_t chunk;
+
+    DeviceContext* device;
+    at::ScalarType dtype;
+    SubpixelSplit subpixel;
+    int64_t taps;
+    int64_t rows;
+    int64_t positions;
+    int64_t depth;
+    int64_t planes;
+    MetadataBuilder metadata_builder;
+    Metadata metadata; // points into metadata_builder
+
+    ConvPass(ConvMode mode, const ConvProblem& p, const at::Tensor& x, const at::Tensor& weight, const at::Tensor& y, const at::Tensor& bias, int64_t splits,
+        int64_t chunk)
+        : mode(mode), p(p), x(x), weight(weight), y(y), bias(bias), splits(splits), chunk(chunk), device(get_device_context(x)), dtype(x.scalar_type()),
+          subpixel(subpixel_split(mode, p, device)), taps(c10::multiply_integers(p.g.kernel)), rows(mode == ConvMode::GRAD_INPUT ? p.cx : p.cy),
+          planes(p.groups * (subpixel.phases ? subpixel.phases : splits)), metadata_builder(conv_metadata(p)), metadata(metadata_builder.build())
+    {
+        switch (mode) {
+            case ConvMode::FORWARD:
+                positions = c10::multiply_integers(p.out);
+                depth = p.cx * taps;
+                break;
+            case ConvMode::GRAD_INPUT:
+                positions = subpixel.phases ? subpixel.positions : c10::multiply_integers(p.in);
+                depth = p.cy * (subpixel.phases ? subpixel.taps : taps);
+                break;
+            case ConvMode::GRAD_WEIGHT:
+                positions = 0;
+                depth = chunk;
+                break;
+        }
     }
-    spd.push(static_cast<uint32_t>(conv_padded(g)))
-       .push(static_cast<uint32_t>(conv_unit_stride(g)))
-       .push(static_cast<uint32_t>(subpixel.phases > 0));
+    ConvPass(const ConvPass&) = delete;
+    ConvPass& operator=(const ConvPass&) = delete;
+
+    int64_t columns(int64_t items) const { return mode == ConvMode::GRAD_WEIGHT ? p.cx * taps : items * positions; }
+
+    int64_t items_per_dispatch(int64_t columns_per_group) const
+    {
+        if (mode == ConvMode::GRAD_WEIGHT) return p.n;
+        int64_t max_groups = device->properties.limits.maxComputeWorkGroupCount[0];
+        return std::clamp<int64_t>(max_groups * columns_per_group / positions, 1, p.n);
+    }
+};
+
+kernels::ConvGeometry conv_geometry_spec(const ConvPass& c)
+{
+    auto dim = [](const std::vector<int64_t>& values, size_t d, int64_t fill) {
+        size_t lead = 3 - values.size();
+        return d < lead ? fill : values[d - lead];
+    };
+    const ConvGeometry& g = c.p.g;
+    return kernels::ConvGeometry{
+        .MODE = c.mode,
+        .KERNEL_D = dim(g.kernel, 0, 1),
+        .KERNEL_H = dim(g.kernel, 1, 1),
+        .KERNEL_W = dim(g.kernel, 2, 1),
+        .STRIDE_D = dim(g.stride, 0, 1),
+        .STRIDE_H = dim(g.stride, 1, 1),
+        .STRIDE_W = dim(g.stride, 2, 1),
+        .PAD_D = dim(g.padding, 0, 0),
+        .PAD_H = dim(g.padding, 1, 0),
+        .PAD_W = dim(g.padding, 2, 0),
+        .DILATION_D = dim(g.dilation, 0, 1),
+        .DILATION_H = dim(g.dilation, 1, 1),
+        .DILATION_W = dim(g.dilation, 2, 1),
+        .PADDED = conv_padded(g),
+        .UNIT_STRIDE = conv_unit_stride(g),
+        .SUBPIXEL = c.subpixel.phases > 0,
+    };
 }
 
-void conv_operands(
-    ConvMode mode,
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const at::Tensor& y,
-    const at::Tensor& bias,
-    std::vector<at::Tensor>& reads,
-    std::vector<at::Tensor>& writes)
+template <typename Push>
+Push conv_push(Bindings& io, const ConvPass& c, int64_t item0, int64_t items)
 {
-    switch (mode) {
-        case ConvMode::FORWARD: reads = {x, weight}; writes = {y}; break;
-        case ConvMode::GRAD_INPUT: reads = {y, weight}; writes = {x}; break;
-        case ConvMode::GRAD_WEIGHT: reads = {x, y}; writes = {weight}; break;
-    }
-    if (bias.defined()) reads.push_back(bias);
-    for (const at::Tensor& t : writes) materialize_cow(t);
+    auto bind = [&](const at::Tensor& t, ConvMode writer, uint64_t byte_offset) {
+        return c.mode == writer ? io.write(t, byte_offset) : io.read(t, byte_offset);
+    };
+    return Push{
+        .x = bind(c.x, ConvMode::GRAD_INPUT, item0 * c.p.groups * c.p.cx * c10::multiply_integers(c.p.in) * c.x.element_size()),
+        .weight = bind(c.weight, ConvMode::GRAD_WEIGHT, 0),
+        .y = bind(c.y, ConvMode::FORWARD, item0 * c.p.groups * c.p.cy * c10::multiply_integers(c.p.out) * c.y.element_size()),
+        .bias = io.read(c.bias),
+        .metadata = &c.metadata,
+        .n = static_cast<uint32_t>(items),
+        .splits = static_cast<uint32_t>(c.splits),
+        .chunk = static_cast<uint32_t>(c.chunk),
+    };
 }
 
-// conv items per SIMD dispatch: the grid's x dimension is limited
-int64_t conv_simd_items(ConvMode mode, const ConvProblem& p, const at::Tensor& x)
+int64_t conv_simd_items(const ConvPass& c)
 {
-    if (mode == ConvMode::GRAD_WEIGHT) return p.n;
-    DeviceContext* device = get_device_context(x);
-    SubpixelSplit subpixel = subpixel_split(mode, p, device);
-    int64_t rows = mode == ConvMode::GRAD_INPUT ? p.cx : p.cy;
-    int64_t positions = mode == ConvMode::FORWARD ? c10::multiply_integers(p.out) : subpixel.phases ? subpixel.positions : c10::multiply_integers(p.in);
-    ConvLaunch launch = conv_launch(device, x.scalar_type(), rows);
-    int64_t columns_per_workgroup = launch.direct ? CONV_WG * CONV_WG * CONV_DIRECT_COLUMNS : CONV_TILE_N;
-    return std::max<int64_t>(1, static_cast<int64_t>(device->properties.limits.maxComputeWorkGroupCount[0]) * columns_per_workgroup / positions);
+    ConvLaunch launch = conv_launch(c.device, c.dtype, c.rows);
+    return c.items_per_dispatch(launch.direct ? CONV_WG * CONV_WG * CONV_DIRECT_COLUMNS : CONV_TILE_N);
 }
 
 // the cooperative-matrix tuner times this too: emulated cooperative matrices can lose to it by far
-TuneDispatch conv_simd_dispatch(
-    ConvMode mode,
-    const ConvProblem& p,
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const at::Tensor& y,
-    const at::Tensor& bias,
-    const std::vector<at::Tensor>& reads,
-    const std::vector<at::Tensor>& writes,
-    const Metadata& metadata,
-    int64_t splits,
-    int64_t chunk,
-    int64_t item0,
-    int64_t items)
+TuneDispatch conv_simd_dispatch(const ConvPass& c, int64_t item0, int64_t items)
 {
-    DeviceContext* device = get_device_context(x);
-    at::ScalarType dtype = x.scalar_type();
-    int64_t taps = c10::multiply_integers(p.g.kernel);
-    int64_t inputs = c10::multiply_integers(p.in);
-    int64_t outputs = c10::multiply_integers(p.out);
-    int64_t vec = get_dtype_vec_size(dtype);
-    bool has_bias = bias.defined();
-
-    SubpixelSplit subpixel = subpixel_split(mode, p, device);
-    int64_t rows = mode == ConvMode::GRAD_INPUT ? p.cx : p.cy;
-    int64_t positions = mode == ConvMode::FORWARD ? outputs : subpixel.phases ? subpixel.positions : inputs;
-    int64_t depth = mode == ConvMode::FORWARD ? p.cx * taps : mode == ConvMode::GRAD_INPUT ? p.cy * (subpixel.phases ? subpixel.taps : taps) : chunk;
-    ConvLaunch launch = conv_launch(device, dtype, rows);
-    int64_t columns = mode == ConvMode::GRAD_WEIGHT ? p.cx * taps : items * positions;
-    uint32_t aligned = !subpixel.phases && (depth % vec == 0) && (columns % vec == 0);
-
+    int64_t vec = get_dtype_vec_size(c.dtype);
+    int64_t columns = c.columns(items);
+    ConvLaunch launch = conv_launch(c.device, c.dtype, c.rows);
     TORCH_INTERNAL_ASSERT(launch.tile_m <= CONV_MAX_TILE_M, "SIMD conv tile_m ", launch.tile_m, " is over ", CONV_MAX_TILE_M);
-    TuneDispatch d;
-    d.key = ShaderKey{torchvulkan::Kernel::CONV_SIMD, dtype};
-    d.subgroupSize = device->default_subgroup_size;
-    d.spd.push(CONV_WG)
-         .push(CONV_WG)
-         .push(aligned)
-         .push(static_cast<uint32_t>(has_bias))
-         .push(uint32_t(0)) // ACTIVATION
-         .push(launch.tile_m)
-         .push(static_cast<uint32_t>(launch.direct))
-         .at(OP_SPEC)
-         .push(static_cast<uint32_t>(mode));
-    push_conv_geometry(d.spd, p.g, subpixel);
 
-    uint64_t x_address = get_tensor_address(x) + item0 * p.groups * p.cx * inputs * x.element_size();
-    uint64_t y_address = get_tensor_address(y) + item0 * p.groups * p.cy * outputs * y.element_size();
+    kernels::ConvSimd::Spec spec{
+        .geometry = conv_geometry_spec(c),
+        .WG_x = CONV_WG,
+        .WG_y = CONV_WG,
+        .IS_ALIGNED = !c.subpixel.phases && c.depth % vec == 0 && columns % vec == 0,
+        .HAS_BIAS = c.bias.defined(),
+        .TILE_M = launch.tile_m,
+        .DIRECT = launch.direct,
+    };
+    Bindings io;
+    auto push = conv_push<kernels::ConvSimd::Push>(io, c, item0, items);
 
-    d.pcs.push(x_address)
-         .push(get_tensor_address(weight))
-         .push(y_address)
-         .push(has_bias ? get_tensor_address(bias) : uint64_t(0))
-         .push_metadata(&metadata)
-         .push(static_cast<uint32_t>(items))
-         .push(static_cast<uint32_t>(splits))
-         .push(static_cast<uint32_t>(chunk));
-
-    auto [grid_x, grid_y] = conv_grid(launch, rows, columns);
-    d.read = reads;
-    d.write = writes;
-    d.groupX = static_cast<uint32_t>(grid_x);
-    d.groupY = static_cast<uint32_t>(grid_y);
-    d.groupZ = static_cast<uint32_t>(p.groups * (subpixel.phases ? subpixel.phases : splits));
-    return d;
+    auto [grid_x, grid_y] = conv_grid(launch, c.rows, columns);
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::CONV_SIMD, c.dtype}, c.device->default_subgroup_size, spec, push, io, static_cast<uint32_t>(grid_x),
+        static_cast<uint32_t>(grid_y), static_cast<uint32_t>(c.planes));
 }
 
-CoopTiling coop_tiling(const TuneConfig& config)
+bool dispatch_conv_coop_shader(const ConvPass& c)
 {
-    return CoopTiling{config[0], config[1], config[2], config[3], config[4], config[5], config[6]};
-}
-
-bool dispatch_conv_coop_shader(
-    ConvMode mode,
-    const ConvProblem& p,
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const at::Tensor& y,
-    const at::Tensor& bias,
-    int64_t splits,
-    int64_t chunk)
-{
-    DeviceContext* device = get_device_context(x);
-    const auto& limits = device->properties.limits;
-    at::ScalarType dtype = x.scalar_type();
-    at::ScalarType accumulate = reduce_accumulate_dtype(dtype);
-    std::vector<uint32_t> blocks = coop_block_sizes(device, dtype, accumulate);
+    DeviceContext* device = c.device;
+    at::ScalarType accumulate = reduce_accumulate_dtype(c.dtype);
+    std::vector<uint32_t> blocks = coop_block_sizes(device, c.dtype, accumulate);
     if (blocks.empty()) return false;
 
-    SubpixelSplit subpixel = subpixel_split(mode, p, device);
-    int64_t taps = c10::multiply_integers(p.g.kernel);
-    int64_t inputs = c10::multiply_integers(p.in);
-    int64_t outputs = c10::multiply_integers(p.out);
-    bool has_bias = bias.defined();
-
-    int64_t rows = mode == ConvMode::GRAD_INPUT ? p.cx : p.cy;
-    int64_t positions = mode == ConvMode::FORWARD ? outputs : subpixel.phases ? subpixel.positions : inputs;
-    int64_t depth = mode == ConvMode::FORWARD ? p.cx * taps : mode == ConvMode::GRAD_INPUT ? p.cy * (subpixel.phases ? subpixel.taps : taps) : chunk;
-    int64_t gemm_columns = mode == ConvMode::GRAD_WEIGHT ? p.cx * taps : p.n * positions;
-    int64_t planes = p.groups * (subpixel.phases ? subpixel.phases : splits);
     // grad weight gathers both operands along k, with B transposed
-    bool k_major = mode == ConvMode::GRAD_WEIGHT;
+    bool k_major = c.mode == ConvMode::GRAD_WEIGHT;
     uint32_t gathered = k_major ? 1 : CONV_GATHER_COLUMNS;
 
-    std::vector<at::Tensor> reads, writes;
-    conv_operands(mode, x, weight, y, bias, reads, writes);
-
-    MetadataBuilder metadataBuilder = conv_metadata(p);
-    Metadata metadata = metadataBuilder.build();
-
-    // the last param picks the cooperative-matrix kernel (1) or the SIMD one (0)
-    const size_t kernel_param = 7;
     auto items_per_dispatch = [&](const TuneConfig& config) {
-        if (config[kernel_param] == 0) return conv_simd_items(mode, p, x);
-        if (mode == ConvMode::GRAD_WEIGHT) return p.n;
-        return std::max<int64_t>(1, static_cast<int64_t>(limits.maxComputeWorkGroupCount[0]) * coop_tile_n(coop_tiling(config)) / positions);
+        return config["kernel"] == SIMD_KERNEL ? conv_simd_items(c) : c.items_per_dispatch(coop_tile_n(coop_tiling(config, config["block"])));
     };
 
     auto make_dispatch = [&](const TuneConfig& config, int64_t item0, int64_t items) {
-        if (config[kernel_param] == 0) return conv_simd_dispatch(mode, p, x, weight, y, bias, reads, writes, metadata, splits, chunk, item0, items);
-        CoopTiling t = coop_tiling(config);
-        uint32_t threads = coop_threads(t);
-        uint32_t tile_m = coop_tile_m(t);
-        uint32_t tile_n = coop_tile_n(t);
-        int64_t columns = mode == ConvMode::GRAD_WEIGHT ? p.cx * taps : items * positions;
+        if (config["kernel"] == SIMD_KERNEL) return conv_simd_dispatch(c, item0, items);
+        CoopTiling t = coop_tiling(config, config["block"]);
+        uint32_t tile_m = coop_tile_m(t), tile_n = coop_tile_n(t), threads = coop_threads(t);
 
-        TuneDispatch d;
-        d.key = ShaderKey{torchvulkan::Kernel::CONV_COOP, dtype};
-        d.subgroupSize = t.subgroup;
-        d.spd.push(threads)
-             .push(t.subgroup)
-             .push(t.warps_m)
-             .push(t.warps_n)
-             .push(t.frags_m)
-             .push(t.frags_n)
-             .push(t.bk)
-             .push(uint32_t(0)) // HAS_ALPHA
-             .push(uint32_t(0)) // ACTIVATION
-             .push(static_cast<uint32_t>(has_bias))
-             .push(uint32_t(0)) // A_TRANSPOSED
-             .push(static_cast<uint32_t>(k_major)) // B_TRANSPOSED
-             .push(uint32_t(0)) // OUT_ALIGNED
-             .push(static_cast<uint32_t>(ceil_div(tile_m * t.bk, threads))) // LOADS_A
-             .push(uint32_t(0)) // M_ALIGNED
-             .push(uint32_t(0)) // N_ALIGNED
-             .push(uint32_t(0)) // A_VEC_ALIGNED
-             .push(uint32_t(0)) // B_VEC_ALIGNED
-             .push(t.block)
-             .push(uint32_t(1)) // USE_SHARED_MEMORY
-             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / gathered, threads))) // LOADS_B
-             .at(OP_SPEC)
-             .push(static_cast<uint32_t>(mode));
-        push_conv_geometry(d.spd, p.g, subpixel);
-
-        uint64_t x_address = get_tensor_address(x) + item0 * p.groups * p.cx * inputs * x.element_size();
-        uint64_t y_address = get_tensor_address(y) + item0 * p.groups * p.cy * outputs * y.element_size();
-
-        d.pcs.push(x_address)
-             .push(get_tensor_address(weight))
-             .push(y_address)
-             .push(has_bias ? get_tensor_address(bias) : uint64_t(0))
-             .push_metadata(&metadata)
-             .push(static_cast<uint32_t>(items))
-             .push(static_cast<uint32_t>(splits))
-             .push(static_cast<uint32_t>(chunk));
-
-        d.read = reads;
-        d.write = writes;
-        d.groupX = static_cast<uint32_t>(ceil_div(columns, tile_n));
-        d.groupY = static_cast<uint32_t>(ceil_div(rows, tile_m));
-        d.groupZ = static_cast<uint32_t>(planes);
-        return d;
+        kernels::ConvCoop::Spec spec{
+            .tile = coop_tile_spec(t),
+            .geometry = conv_geometry_spec(c),
+            .HAS_BIAS = c.bias.defined(),
+            .A_TRANSPOSED = false,
+            .B_TRANSPOSED = k_major,
+            .LOADS_A = ceil_div(tile_m * t.bk, threads),
+            .LOADS_B = ceil_div(t.bk * tile_n / gathered, threads),
+            .PAD = COOP_PAD,
+        };
+        Bindings io;
+        auto push = conv_push<kernels::ConvCoop::Push>(io, c, item0, items);
+        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::CONV_COOP, c.dtype}, t.subgroup, spec, push, io, get_group_count(c.columns(items), tile_n),
+            get_group_count(c.rows, tile_m), static_cast<uint32_t>(c.planes));
     };
 
-    uint64_t max_m = uint64_t(1) << log2_ceil(rows);
-    uint64_t max_n = uint64_t(1) << log2_ceil(gemm_columns);
-    TuneSpace space;
-    space.params = {
-        {"block", blocks},
-        {"warps_m", {1, 2, 4, 8}},
-        {"warps_n", {1, 2, 4, 8}},
-        {"frags_m", {1, 2, 4}},
-        {"frags_n", {1, 2, 4}},
-        {"bk", {8, 16, 32, 64}},
-        {"subgroup", subgroup_size_options(device)},
-        {"kernel", {0, 1}},
-    };
-    space.kernel_param = kernel_param;
-    space.valid = [&](const TuneConfig& config) {
-        if (config[kernel_param] == 0) {
-            // the SIMD kernel takes only the first option of the cooperative-matrix params
-            for (size_t i = 0; i < kernel_param; i++) {
-                if (config[i] != space.params[i].options.front()) return false;
-            }
-            return true;
-        }
-        CoopTiling t = coop_tiling(config);
-        uint64_t subgroups = t.warps_m * t.warps_n;
-        uint64_t threads = coop_threads(t);
-        uint64_t tile_m = coop_tile_m(t);
-        uint64_t tile_n = coop_tile_n(t);
+    auto make_space = [&]() {
+        uint64_t max_m = std::bit_ceil(static_cast<uint64_t>(c.rows));
+        uint64_t max_n = std::bit_ceil(static_cast<uint64_t>(c.columns(c.p.n)));
+        TuneSpace space;
+        space.params = {
+            {"block", blocks, {COOP_KERNEL}},
+            {"warps_m", {1, 2, 4, 8}, {COOP_KERNEL}},
+            {"warps_n", {1, 2, 4, 8}, {COOP_KERNEL}},
+            {"frags_m", {1, 2, 4}, {COOP_KERNEL}},
+            {"frags_n", {1, 2, 4}, {COOP_KERNEL}},
+            {"bk", {8, 16, 32, 64}, {COOP_KERNEL}},
+            {"subgroup", subgroup_size_options(device), {COOP_KERNEL}},
+            {"kernel", {SIMD_KERNEL, COOP_KERNEL}},
+        };
+        space.valid = [&, max_m, max_n](const TuneConfig& config) {
+            if (config["kernel"] == SIMD_KERNEL) return true;
+            const auto& limits = device->properties.limits;
+            CoopTiling t = coop_tiling(config, config["block"]);
+            uint32_t tile_m = coop_tile_m(t), tile_n = coop_tile_n(t), threads = coop_threads(t);
+            if (t.bk % t.block != 0 || !coop_tile_fits(device, t, max_m, max_n)) return false;
 
-        // must match Shared<T> and EpilogueShared in helpers/gemm_coop.slang, and params and the phase taps in helpers/conv.slang
-        uint64_t stage_b = k_major ? tile_n * (t.bk + COOP_PAD) : t.bk * (tile_n + COOP_PAD);
-        uint64_t staged = c10::elementSize(dtype) * 2 * (tile_m * (t.bk + COOP_PAD) + stage_b);
-        uint64_t epilogue = c10::elementSize(accumulate) * subgroups * t.block * t.block;
-        uint64_t conv_shared = CONV_PARAMS * sizeof(uint32_t) + CONV_MAX_PHASE_TAPS * 20 + 4;
-        if (t.bk % t.block != 0 || staged + epilogue + conv_shared > limits.maxComputeSharedMemorySize) return false;
-
-        if (subgroups > 8 || !fits_workgroup_size(device, threads, t.subgroup)) return false;
-        if (k_major ? threads % t.bk != 0 : (tile_n % gathered != 0 || threads % (tile_n / gathered) != 0)) return false;
-        if (ceil_div(tile_m * t.bk, threads) > 16 || ceil_div(t.bk * tile_n / gathered, threads) * gathered > 16) return false;
-        if (tile_m > std::max<uint64_t>(2 * max_m, t.block) || tile_n > std::max<uint64_t>(2 * max_n, t.block)) return false;
-        return ceil_div(max_m, tile_m) <= limits.maxComputeWorkGroupCount[1];
+            // the params and the phase taps of helpers/conv.slang
+            uint64_t conv_shared = CONV_PARAMS * sizeof(uint32_t) + CONV_MAX_PHASE_TAPS * 20 + 4;
+            if (coop_shared_bytes(t, false, k_major, COOP_PAD, c.dtype, accumulate) + conv_shared > limits.maxComputeSharedMemorySize) return false;
+            if (k_major ? threads % t.bk != 0 : (tile_n % gathered != 0 || threads % (tile_n / gathered) != 0)) return false;
+            if (ceil_div(tile_m * t.bk, threads) > 16 || ceil_div(t.bk * tile_n / gathered, threads) * gathered > 16) return false;
+            return ceil_div(max_m, tile_m) <= limits.maxComputeWorkGroupCount[1];
+        };
+        return space;
     };
 
-    uint64_t problem = static_cast<uint64_t>(mode) | (log2_ceil(rows) << 8) | (log2_ceil(gemm_columns) << 16) | (log2_ceil(depth) << 24) | (log2_ceil(planes) << 32);
-    problem |= (log2_ceil(taps) << 40) | (uint64_t(conv_padded(p.g)) << 46) | (uint64_t(conv_unit_stride(p.g)) << 47) | (uint64_t(subpixel.phases > 0) << 48);
-
-    const TuneConfig& config = device->tuner->select(
-        ShaderKey{torchvulkan::Kernel::CONV_COOP, dtype},
-        problem,
-        space,
-        [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(p.n, items_per_dispatch(c))); }
-    );
+    TuneKey problem = TuneKey()
+                          .add("mode", static_cast<uint64_t>(c.mode))
+                          .add_log2("rows", c.rows)
+                          .add_log2("columns", c.columns(c.p.n))
+                          .add_log2("depth", c.depth)
+                          .add_log2("planes", c.planes)
+                          .add_log2("taps", c.taps)
+                          .add("padded", conv_padded(c.p.g))
+                          .add("unit_stride", conv_unit_stride(c.p.g))
+                          .add("subpixel", c.subpixel.phases > 0);
+    const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::CONV_COOP, c.dtype}, problem, make_space,
+        [&](const TuneConfig& candidate) { return make_dispatch(candidate, 0, items_per_dispatch(candidate)); });
     if (config.empty()) return false;
 
     int64_t per_dispatch = items_per_dispatch(config);
-    for (int64_t item0 = 0; item0 < p.n; item0 += per_dispatch) {
-        dispatch_tuned_shader(device, make_dispatch(config, item0, std::min(per_dispatch, p.n - item0)));
+    for (int64_t item0 = 0; item0 < c.p.n; item0 += per_dispatch) {
+        dispatch_tuned_shader(device, make_dispatch(config, item0, std::min(per_dispatch, c.p.n - item0)));
     }
     return true;
 }
 
-void dispatch_conv_shader(
-    ConvMode mode,
-    const ConvProblem& p,
-    const at::Tensor& x,
-    const at::Tensor& weight,
-    const at::Tensor& y,
-    const at::Tensor& bias,
-    int64_t splits = 1,
-    int64_t chunk = 0)
+void dispatch_conv_shader(ConvMode mode, const ConvProblem& p, const at::Tensor& x, const at::Tensor& weight, const at::Tensor& y, const at::Tensor& bias,
+    int64_t splits = 1, int64_t chunk = 0)
 {
-    DeviceContext* device = get_device_context(x);
-    if (device->support_coopmat && dispatch_conv_coop_shader(mode, p, x, weight, y, bias, splits, chunk)) return;
+    ConvPass c(mode, p, x, weight, y, bias, splits, chunk);
+    if (c.device->support_coopmat && dispatch_conv_coop_shader(c)) return;
 
-    std::vector<at::Tensor> reads, writes;
-    conv_operands(mode, x, weight, y, bias, reads, writes);
-
-    MetadataBuilder metadataBuilder = conv_metadata(p);
-    Metadata metadata = metadataBuilder.build();
-
-    int64_t items_per_dispatch = conv_simd_items(mode, p, x);
-    for (int64_t item0 = 0; item0 < p.n; item0 += items_per_dispatch) {
-        int64_t items = std::min(items_per_dispatch, p.n - item0);
-        dispatch_tuned_shader(device, conv_simd_dispatch(mode, p, x, weight, y, bias, reads, writes, metadata, splits, chunk, item0, items));
+    int64_t per_dispatch = conv_simd_items(c);
+    for (int64_t item0 = 0; item0 < p.n; item0 += per_dispatch) {
+        dispatch_tuned_shader(c.device, conv_simd_dispatch(c, item0, std::min(per_dispatch, p.n - item0)));
     }
 }
 
@@ -708,31 +631,27 @@ struct WinogradTiles {
     uint32_t out_width = 0;
 };
 
-void push_winograd_constants(
-    PushConstantBuilder& pcs,
-    const at::Tensor& src,
-    const at::Tensor& dst,
-    const at::Tensor& bias,
-    const at::Tensor& weight,
-    uint32_t rows,
-    uint32_t cols,
+template <typename Push>
+Push winograd_push(Bindings& io, const at::Tensor& src, const at::Tensor& dst, const at::Tensor& bias, const at::Tensor& weight, uint32_t rows, uint32_t cols,
     const WinogradTiles& t)
 {
-    pcs.push(get_tensor_address(src))
-       .push(get_tensor_address(dst))
-       .push(bias.defined() ? get_tensor_address(bias) : uint64_t(0))
-       .push(weight.defined() ? get_tensor_address(weight) : uint64_t(0))
-       .push(rows)
-       .push(cols)
-       .push(t.height)
-       .push(t.width)
-       .push(t.tiles_h)
-       .push(t.tiles_w)
-       .push(t.tiles)
-       .push(t.pad_h)
-       .push(t.pad_w)
-       .push(t.out_height)
-       .push(t.out_width);
+    return Push{
+        .src = io.read(src),
+        .dst = io.write(dst),
+        .bias = io.read(bias),
+        .weight = io.read(weight),
+        .rows = rows,
+        .cols = cols,
+        .height = t.height,
+        .width = t.width,
+        .tiles_h = t.tiles_h,
+        .tiles_w = t.tiles_w,
+        .tiles = t.tiles,
+        .pad_h = t.pad_h,
+        .pad_w = t.pad_w,
+        .out_height = t.out_height,
+        .out_width = t.out_width,
+    };
 }
 
 void dispatch_winograd_shader(
@@ -747,192 +666,140 @@ void dispatch_winograd_shader(
 {
     DeviceContext* device = get_device_context(src);
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(mode))
-       .push(WINOGRAD_WG)
-       .push(static_cast<uint32_t>(bias.defined()))
-       .at(OP_SPEC)
-       .push(static_cast<uint32_t>(flip));
-
-    PushConstantBuilder pcs{};
-    push_winograd_constants(pcs, src, dst, bias, at::Tensor(), rows, cols, t);
-
-    std::vector<at::Tensor> reads = {src};
-    if (bias.defined()) reads.push_back(bias);
+    kernels::WinogradTransform::Spec spec{
+        .MODE = mode,
+        .WG_x = WINOGRAD_WG,
+        .HAS_BIAS = bias.defined(),
+        .FLIP = flip,
+    };
+    Bindings io;
+    auto push = winograd_push<kernels::WinogradTransform::Push>(io, src, dst, bias, at::Tensor(), rows, cols, t);
     uint32_t columns = mode == WinogradMode::FILTER || mode == WinogradMode::FILTER_GRAD ? cols : t.tiles;
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::WINOGRAD_TRANSFORM, src.scalar_type()},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ {dst},
-        static_cast<uint32_t>(ceil_div(columns, WINOGRAD_WG)), rows, 1
-    );
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::WINOGRAD_TRANSFORM, src.scalar_type()}, device->default_subgroup_size, spec, push, io,
+        static_cast<uint32_t>(ceil_div(columns, WINOGRAD_WG)), rows);
 }
+
+struct FusedWinograd {
+    const at::Tensor& src;
+    const at::Tensor& weight;
+    const at::Tensor& bias;
+    const at::Tensor& dst;
+    bool flip;
+    uint32_t rows;
+    uint32_t cols;
+    const WinogradTiles& t;
+};
+
+struct WinogradSimdTiling {
+    uint32_t threads;
+    uint32_t row_threads;
+    uint32_t thread_rows;
+    uint32_t thread_cols;
+    uint32_t bk;
+
+    explicit WinogradSimdTiling(const TuneConfig& config)
+        : threads(config["simd_wg"]), row_threads(config["simd_row_threads"]), thread_rows(config["simd_thread_rows"]), thread_cols(config["simd_thread_cols"]),
+          bk(config["simd_bk"])
+    {}
+    uint32_t rows() const { return row_threads * thread_rows; }
+    uint32_t cols() const { return threads / row_threads * thread_cols; }
+};
 
 // the cooperative-matrix tuner times this too: emulated cooperative matrices can lose to it by far
-TuneDispatch winograd_simd_dispatch(
-    const at::Tensor& src,
-    const at::Tensor& weight,
-    const at::Tensor& bias,
-    const at::Tensor& dst,
-    bool flip,
-    uint32_t rows,
-    uint32_t cols,
-    const WinogradTiles& t,
-    uint32_t threads,
-    uint32_t row_threads,
-    uint32_t thread_rows,
-    uint32_t thread_cols,
-    uint32_t bk)
+TuneDispatch winograd_simd_dispatch(const FusedWinograd& w, const WinogradSimdTiling& tile)
 {
-    DeviceContext* device = get_device_context(src);
-
-    TuneDispatch d;
-    d.key = ShaderKey{torchvulkan::Kernel::WINOGRAD_SIMD, src.scalar_type()};
-    d.subgroupSize = device->default_subgroup_size;
-    d.spd.push(threads)
-         .push(static_cast<uint32_t>(bias.defined()))
-         .push(row_threads)
-         .push(thread_rows)
-         .push(thread_cols)
-         .push(bk)
-         .at(OP_SPEC)
-         .push(static_cast<uint32_t>(flip));
-
-    push_winograd_constants(d.pcs, src, dst, bias, weight, rows, cols, t);
-
-    d.read = {src, weight};
-    if (bias.defined()) d.read.push_back(bias);
-    d.write = {dst};
-    d.groupX = static_cast<uint32_t>(ceil_div(t.tiles, threads / row_threads * thread_cols));
-    d.groupY = static_cast<uint32_t>(ceil_div(rows, row_threads * thread_rows));
-    return d;
+    kernels::WinogradSimd::Spec spec{
+        .WG_x = tile.threads,
+        .HAS_BIAS = w.bias.defined(),
+        .ROW_THREADS = tile.row_threads,
+        .THREAD_ROWS = tile.thread_rows,
+        .THREAD_COLS = tile.thread_cols,
+        .BK = tile.bk,
+        .FLIP = w.flip,
+    };
+    Bindings io;
+    auto push = winograd_push<kernels::WinogradSimd::Push>(io, w.src, w.dst, w.bias, w.weight, w.rows, w.cols, w.t);
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::WINOGRAD_SIMD, w.src.scalar_type()}, get_device_context(w.src)->default_subgroup_size, spec, push, io,
+        get_group_count(w.t.tiles, tile.cols()), get_group_count(w.rows, tile.rows()));
 }
 
-bool dispatch_winograd_coop_shader(
-    const at::Tensor& src,
-    const at::Tensor& weight,
-    const at::Tensor& bias,
-    const at::Tensor& dst,
-    bool flip,
-    uint32_t rows,
-    uint32_t cols,
-    const WinogradTiles& t)
+TuneDispatch winograd_coop_dispatch(const FusedWinograd& w, const CoopTiling& tile)
 {
-    DeviceContext* device = get_device_context(src);
-    const auto& limits = device->properties.limits;
-    at::ScalarType dtype = src.scalar_type();
+    kernels::WinogradCoop::Spec spec{
+        .tile = coop_tile_spec(tile),
+        .HAS_BIAS = w.bias.defined(),
+        .PAD = COOP_PAD,
+        .FLIP = w.flip,
+    };
+    Bindings io;
+    auto push = winograd_push<kernels::WinogradCoop::Push>(io, w.src, w.dst, w.bias, w.weight, w.rows, w.cols, w.t);
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::WINOGRAD_COOP, w.src.scalar_type()}, tile.subgroup, spec, push, io,
+        get_group_count(w.t.tiles, coop_tile_n(tile)), get_group_count(w.rows, coop_tile_m(tile)));
+}
+
+bool dispatch_winograd_coop_shader(const FusedWinograd& w)
+{
+    DeviceContext* device = get_device_context(w.src);
+    at::ScalarType dtype = w.src.scalar_type();
     at::ScalarType accumulate = reduce_accumulate_dtype(dtype);
     std::vector<uint32_t> blocks = coop_block_sizes(device, dtype, accumulate);
     if (blocks.empty()) return false;
 
-    bool has_bias = bias.defined();
-    std::vector<at::Tensor> reads = {src, weight};
-    if (has_bias) reads.push_back(bias);
-
-    // param 7 picks the cooperative-matrix kernel (1) or the SIMD one (0), which takes params 8 on
-    const size_t kernel_param = 7;
     auto make_dispatch = [&](const TuneConfig& config) {
-        if (config[kernel_param] == 0) return winograd_simd_dispatch(src, weight, bias, dst, flip, rows, cols, t, config[8], config[9], config[10], config[11], config[12]);
-        CoopTiling c = coop_tiling(config);
-
-        TuneDispatch d;
-        d.key = ShaderKey{torchvulkan::Kernel::WINOGRAD_COOP, dtype};
-        d.subgroupSize = c.subgroup;
-        d.spd.push(coop_threads(c))
-             .push(c.subgroup)
-             .push(c.warps_m)
-             .push(c.warps_n)
-             .push(c.frags_m)
-             .push(c.frags_n)
-             .push(c.bk)
-             .push(uint32_t(0)) // HAS_ALPHA
-             .push(uint32_t(0)) // ACTIVATION
-             .push(static_cast<uint32_t>(has_bias))
-             .push(uint32_t(0)) // A_TRANSPOSED
-             .push(uint32_t(0)) // B_TRANSPOSED
-             .push(uint32_t(0)) // OUT_ALIGNED
-             .push(uint32_t(1)) // LOADS_A
-             .push(uint32_t(0)) // M_ALIGNED
-             .push(uint32_t(0)) // N_ALIGNED
-             .push(uint32_t(0)) // A_VEC_ALIGNED
-             .push(uint32_t(0)) // B_VEC_ALIGNED
-             .push(c.block)
-             .push(uint32_t(1)) // USE_SHARED_MEMORY
-             .push(uint32_t(1)) // LOADS_B
-             .at(OP_SPEC)
-             .push(static_cast<uint32_t>(flip));
-
-        push_winograd_constants(d.pcs, src, dst, bias, weight, rows, cols, t);
-
-        d.read = reads;
-        d.write = {dst};
-        d.groupX = static_cast<uint32_t>(ceil_div(t.tiles, coop_tile_n(c)));
-        d.groupY = static_cast<uint32_t>(ceil_div(rows, coop_tile_m(c)));
-        return d;
+        if (config["kernel"] == SIMD_KERNEL) return winograd_simd_dispatch(w, WinogradSimdTiling(config));
+        return winograd_coop_dispatch(w, coop_tiling(config, config["block"]));
     };
 
-    uint64_t max_rows = uint64_t(1) << log2_ceil(rows);
-    uint64_t max_cols = uint64_t(1) << log2_ceil(t.tiles);
-    TuneSpace space;
-    space.params = {
-        {"block", blocks},
-        {"warps_m", {1, 2, 4}},
-        {"warps_n", {1, 2, 4, 8}},
-        {"frags_m", {1, 2}},
-        {"frags_n", {1, 2, 4}},
-        {"bk", {8, 16, 32}},
-        {"subgroup", subgroup_size_options(device)},
-        {"kernel", {0, 1}},
-        {"simd_wg", {64, 128, 256}},
-        {"simd_row_threads", {1, 2, 4, 8, 16, 32}},
-        {"simd_thread_rows", {1, 2, 4}},
-        {"simd_thread_cols", {1, 2, 4}},
-        {"simd_bk", {4, 8, 16}},
-    };
-    space.kernel_param = kernel_param;
-    space.valid = [&](const TuneConfig& config) {
-        // each kernel takes only the first option of the other's params
-        bool coop = config[kernel_param] == 1;
-        for (size_t i = 0; i < space.params.size(); i++) {
-            if (i != kernel_param && (i < kernel_param) != coop && config[i] != space.params[i].options.front()) return false;
-        }
-        if (!coop) {
-            uint64_t threads = config[8], row_threads = config[9], thread_rows = config[10], thread_cols = config[11], bk = config[12];
-            uint64_t tile_rows = row_threads * thread_rows;
-            uint64_t tile_cols = threads / row_threads * thread_cols;
-            // must match Shared in winograd_simd.slang
-            uint64_t staged = c10::elementSize(dtype) * 16 * bk * (tile_rows + tile_cols);
-            if (thread_rows * thread_cols > 4 || staged > limits.maxComputeSharedMemorySize) return false;
-            if (!fits_workgroup_size(device, threads, device->default_subgroup_size)) return false;
-            if (tile_rows > std::max<uint64_t>(2 * max_rows, row_threads) || tile_cols > 2 * max_cols) return false;
-            return ceil_div(t.tiles, tile_cols) <= limits.maxComputeWorkGroupCount[0] && ceil_div(rows, tile_rows) <= limits.maxComputeWorkGroupCount[1];
-        }
-        CoopTiling c = coop_tiling(config);
-        uint64_t tile_rows = coop_tile_m(c);
-        uint64_t tile_cols = coop_tile_n(c);
-        if (c.bk % c.block != 0 || (c.block * c.block) % c.subgroup != 0) return false;
-        if (c.warps_m * c.warps_n > 8 || !fits_workgroup_size(device, coop_threads(c), c.subgroup)) return false;
-        if (16 * c.frags_m * c.frags_n * c.block * c.block / c.subgroup > 64) return false;
+    auto make_space = [&]() {
+        uint64_t max_rows = std::bit_ceil(w.rows), max_cols = std::bit_ceil(w.t.tiles);
+        TuneSpace space;
+        space.params = {
+            {"block", blocks, {COOP_KERNEL}},
+            {"warps_m", {1, 2, 4}, {COOP_KERNEL}},
+            {"warps_n", {1, 2, 4, 8}, {COOP_KERNEL}},
+            {"frags_m", {1, 2}, {COOP_KERNEL}},
+            {"frags_n", {1, 2, 4}, {COOP_KERNEL}},
+            {"bk", {8, 16, 32}, {COOP_KERNEL}},
+            {"subgroup", subgroup_size_options(device), {COOP_KERNEL}},
+            {"kernel", {SIMD_KERNEL, COOP_KERNEL}},
+            {"simd_wg", {64, 128, 256}, {SIMD_KERNEL}},
+            {"simd_row_threads", {1, 2, 4, 8, 16, 32}, {SIMD_KERNEL}},
+            {"simd_thread_rows", {1, 2, 4}, {SIMD_KERNEL}},
+            {"simd_thread_cols", {1, 2, 4}, {SIMD_KERNEL}},
+            {"simd_bk", {4, 8, 16}, {SIMD_KERNEL}},
+        };
+        space.valid = [&, max_rows, max_cols](const TuneConfig& config) {
+            const auto& limits = device->properties.limits;
+            auto grid_fits = [&](uint64_t tile_rows, uint64_t tile_cols) {
+                return ceil_div(w.t.tiles, tile_cols) <= limits.maxComputeWorkGroupCount[0] &&
+                    ceil_div(w.rows, tile_rows) <= limits.maxComputeWorkGroupCount[1];
+            };
+            if (config["kernel"] == SIMD_KERNEL) {
+                WinogradSimdTiling t(config);
+                // must match Shared in winograd_simd.slang
+                uint64_t staged = c10::elementSize(dtype) * 16 * t.bk * (t.rows() + t.cols());
+                if (t.thread_rows * t.thread_cols > 4 || staged > limits.maxComputeSharedMemorySize) return false;
+                if (!fits_workgroup_size(device, t.threads, device->default_subgroup_size)) return false;
+                if (t.rows() > std::max<uint64_t>(2 * max_rows, t.row_threads) || t.cols() > 2 * max_cols) return false;
+                return grid_fits(t.rows(), t.cols());
+            }
+            CoopTiling t = coop_tiling(config, config["block"]);
+            uint64_t tile_rows = coop_tile_m(t), tile_cols = coop_tile_n(t);
+            if (t.bk % t.block != 0 || (t.block * t.block) % t.subgroup != 0) return false;
+            if (!coop_tile_fits(device, t, max_rows, max_cols)) return false;
+            if (16 * t.frags_m * t.frags_n * t.block * t.block / t.subgroup > 64) return false;
 
-        // must match FusedShared and FusedScratch in winograd_coop.slang
-        uint64_t staged = c10::elementSize(dtype) * 16 * (tile_rows * (c.bk + COOP_PAD) + c.bk * (tile_cols + COOP_PAD));
-        uint64_t scratch = c10::elementSize(accumulate) * tile_rows * tile_cols;
-        if (staged + scratch > limits.maxComputeSharedMemorySize) return false;
-
-        if (tile_rows > std::max<uint64_t>(2 * max_rows, c.block) || tile_cols > std::max<uint64_t>(2 * max_cols, c.block)) return false;
-        return ceil_div(t.tiles, tile_cols) <= limits.maxComputeWorkGroupCount[0] && ceil_div(rows, tile_rows) <= limits.maxComputeWorkGroupCount[1];
+            // must match FusedShared and FusedScratch in winograd_coop.slang
+            uint64_t staged = c10::elementSize(dtype) * 16 * (tile_rows * (t.bk + COOP_PAD) + t.bk * (tile_cols + COOP_PAD));
+            uint64_t scratch = c10::elementSize(accumulate) * tile_rows * tile_cols;
+            return staged + scratch <= limits.maxComputeSharedMemorySize && grid_fits(tile_rows, tile_cols);
+        };
+        return space;
     };
 
-    const TuneConfig& config = device->tuner->select(
-        ShaderKey{torchvulkan::Kernel::WINOGRAD_COOP, dtype},
-        uint64_t(flip) | (log2_ceil(rows) << 8) | (log2_ceil(cols) << 16) | (log2_ceil(t.tiles) << 24) | (uint64_t(has_bias) << 40),
-        space,
-        make_dispatch
-    );
+    TuneKey problem =
+        TuneKey().add("flip", w.flip).add_log2("rows", w.rows).add_log2("cols", w.cols).add_log2("tiles", w.t.tiles).add("has_bias", w.bias.defined());
+    const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::WINOGRAD_COOP, dtype}, problem, make_space, make_dispatch);
     if (config.empty()) return false;
 
     dispatch_tuned_shader(device, make_dispatch(config));
@@ -978,7 +845,7 @@ at::Tensor winograd_conv(const ConvProblem& p, const at::Tensor& src, const at::
     WinogradTiles output{uint32_t(out[0]), uint32_t(out[1]), uint32_t(tiles_h), uint32_t(tiles_w), uint32_t(tiles), 0, 0};
 
     bool fused = std::max(channels_in, channels_out) <= 32 && get_device_context(src)->support_coopmat;
-    if (fused && dispatch_winograd_coop_shader(src, weight, bias, y, flip, uint32_t(channels_out), uint32_t(channels_in), input)) return y;
+    if (fused && dispatch_winograd_coop_shader({src, weight, bias, y, flip, uint32_t(channels_out), uint32_t(channels_in), input})) return y;
 
     at::Tensor U = at::empty({16, channels_out, channels_in}, options);
     at::Tensor V = at::empty({16, channels_in, tiles}, options);
@@ -1101,17 +968,28 @@ at::Tensor convolution_vulkan(
     for (const at::Tensor* t : {&weight, bias.has_value() ? &*bias : nullptr}) {
         TORCH_CHECK(!t || !t->defined() || t->device() == input.device(), "Expected all tensors to be on the same device, but found at least two devices, ",
             input.device(), " and ", t->device(), "!");
+        TORCH_CHECK(!t || !t->defined() || t->scalar_type() == input.scalar_type(), "Input type (", input.toString(), ") and ",
+            t == &weight ? "weight" : "bias", " type (", t->toString(), ") should be the same");
     }
+    TORCH_CHECK_NOT_IMPLEMENTED(input.scalar_type() != at::kBool, "convolution is not implemented for '", input.scalar_type(), "'");
     int64_t groups = groups_.guard_int(__FILE__, __LINE__);
     std::vector<int64_t> kernel = spatial_kernel(weight);
     int64_t dims = static_cast<int64_t>(kernel.size());
     ConvGeometry g = make_geometry(kernel, to_ints(stride_), to_ints(padding_), to_ints(dilation_));
-    at::Tensor x = input.to(weight.scalar_type());
-    std::vector<int64_t> output_size = transposed ? transposed_output_size(x, g, expand_param(to_ints(output_padding_), dims)) : std::vector<int64_t>();
+    std::vector<int64_t> output_size;
+    if (transposed) {
+        std::vector<int64_t> output_padding = expand_param(to_ints(output_padding_), dims);
+        for (int64_t d = 0; d < dims; d++) {
+            TORCH_CHECK(output_padding[d] < g.stride[d] || output_padding[d] < g.dilation[d],
+                "output padding must be smaller than either stride or dilation, but got output_padding ", output_padding[d], ", stride ", g.stride[d],
+                " and dilation ", g.dilation[d]);
+        }
+        output_size = transposed_output_size(input, g, output_padding);
+    }
 
-    at::Tensor xc = x.contiguous();
+    at::Tensor xc = input.contiguous();
     at::Tensor w = weight.contiguous();
-    at::Tensor b = bias.has_value() && bias->defined() ? bias->to(x.scalar_type()).contiguous() : at::Tensor();
+    at::Tensor b = bias.has_value() && bias->defined() ? bias->contiguous() : at::Tensor();
     ConvProblem p = transposed ? transposed_problem(xc, w, g, groups, output_size) : forward_problem(xc, w, g, groups);
     at::MemoryFormat format = conv_memory_format(input, weight);
     if (implicit_gemm_supported(p, {xc, w, b})) {
@@ -1119,9 +997,9 @@ at::Tensor convolution_vulkan(
     }
 
     // the composites round every matmul, col2im sum and the bias, so 16-bit floats run them in float32 and round once
-    at::ScalarType dtype = x.scalar_type();
+    at::ScalarType dtype = input.scalar_type();
     bool upcast = is_low_prec(dtype);
-    at::Tensor xa = upcast ? x.to(at::kFloat) : x;
+    at::Tensor xa = upcast ? input.to(at::kFloat) : input;
     at::Tensor wa = upcast ? weight.to(at::kFloat) : weight;
     c10::optional<at::Tensor> ba = upcast && b.defined() ? c10::optional<at::Tensor>(b.to(at::kFloat)) : bias;
     at::Tensor output = transposed ? conv_transpose_forward(xa, wa, g, groups, output_size) : conv_forward(xa, wa, g, groups);
@@ -1210,20 +1088,6 @@ at::Tensor slow_conv_transpose_vulkan(
     return direct_convolution(self, weight, kernel_size, bias, stride, padding, dilation, true, output_padding, 1);
 }
 
-at::Tensor& slow_conv_transpose_out_vulkan(
-    const at::Tensor& self,
-    const at::Tensor& weight,
-    c10::SymIntArrayRef kernel_size,
-    const c10::optional<at::Tensor>& bias,
-    c10::SymIntArrayRef stride,
-    c10::SymIntArrayRef padding,
-    c10::SymIntArrayRef output_padding,
-    c10::SymIntArrayRef dilation,
-    at::Tensor& out)
-{
-    return fill_out(out, slow_conv_transpose_vulkan(self, weight, kernel_size, bias, stride, padding, output_padding, dilation));
-}
-
 at::Tensor slow_conv_dilated_vulkan(
     const at::Tensor& self,
     const at::Tensor& weight,
@@ -1234,19 +1098,6 @@ at::Tensor slow_conv_dilated_vulkan(
     c10::SymIntArrayRef dilation)
 {
     return direct_convolution(self, weight, kernel_size, bias, stride, padding, dilation, false, {}, 1);
-}
-
-at::Tensor& slow_conv_dilated_out_vulkan(
-    const at::Tensor& self,
-    const at::Tensor& weight,
-    c10::SymIntArrayRef kernel_size,
-    const c10::optional<at::Tensor>& bias,
-    c10::SymIntArrayRef stride,
-    c10::SymIntArrayRef padding,
-    c10::SymIntArrayRef dilation,
-    at::Tensor& out)
-{
-    return fill_out(out, slow_conv_dilated_vulkan(self, weight, kernel_size, bias, stride, padding, dilation));
 }
 
 at::Tensor slow_conv_forward_vulkan(
@@ -1297,6 +1148,15 @@ at::Tensor& conv_depthwise_out_vulkan(
     return fill_out(out, conv_depthwise_vulkan(self, weight, kernel_size, bias, stride, padding, dilation));
 }
 
+at::Tensor& slow_conv_transpose3d_out_vulkan(const at::Tensor& self, const at::Tensor& weight, c10::SymIntArrayRef kernel_size,
+    const c10::optional<at::Tensor>& bias, c10::SymIntArrayRef stride, c10::SymIntArrayRef padding, c10::SymIntArrayRef output_padding,
+    c10::SymIntArrayRef dilation, at::Tensor& out)
+{
+    return fill_out(out, slow_conv_transpose_vulkan(self, weight, kernel_size, bias, stride, padding, output_padding, dilation));
+}
+
+using SlowConvTranspose2dOp = StructuredKernel<&slow_conv_transpose_vulkan, at::meta::structured_slow_conv_transpose2d>;
+
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
@@ -1306,14 +1166,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("col2im.out", &col2im_out_vulkan);
     m.impl("convolution_overrideable", &convolution_vulkan);
     m.impl("convolution_backward_overrideable", &convolution_backward_vulkan);
-    m.impl("slow_conv_transpose2d", &slow_conv_transpose_vulkan);
-    m.impl("slow_conv_transpose2d.out", &slow_conv_transpose_out_vulkan);
+    m.impl("slow_conv_transpose2d", &SlowConvTranspose2dOp::functional);
+    m.impl("slow_conv_transpose2d.out", &SlowConvTranspose2dOp::out);
     m.impl("slow_conv_transpose3d", &slow_conv_transpose_vulkan);
-    m.impl("slow_conv_transpose3d.out", &slow_conv_transpose_out_vulkan);
+    m.impl("slow_conv_transpose3d.out", &slow_conv_transpose3d_out_vulkan);
     m.impl("slow_conv_dilated2d", &slow_conv_dilated_vulkan);
-    m.impl("slow_conv_dilated2d.out", &slow_conv_dilated_out_vulkan);
     m.impl("slow_conv_dilated3d", &slow_conv_dilated_vulkan);
-    m.impl("slow_conv_dilated3d.out", &slow_conv_dilated_out_vulkan);
     m.impl("_slow_conv2d_forward", &slow_conv_forward_vulkan);
     m.impl("_slow_conv2d_forward.output", &slow_conv_forward_out_vulkan);
     m.impl("slow_conv3d_forward", &slow_conv_forward_vulkan);
@@ -1321,5 +1179,4 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("_conv_depthwise2d", &conv_depthwise_vulkan);
     m.impl("_conv_depthwise2d.out", &conv_depthwise_out_vulkan);
     m.impl("conv_depthwise3d", &conv_depthwise_vulkan);
-    m.impl("conv_depthwise3d.out", &conv_depthwise_out_vulkan);
 }
