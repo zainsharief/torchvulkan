@@ -1,4 +1,6 @@
 #include <torch/extension.h>
+#include <ATen/ops/cumprod_meta.h>
+#include <ATen/ops/cumsum_meta.h>
 #include <ATen/WrapDimUtils.h>
 #include <algorithm>
 #include <vector>
@@ -64,11 +66,11 @@ at::Tensor cumscan(
     uint32_t opv = static_cast<uint32_t>(op);
     int32_t ndim32 = static_cast<int32_t>(ndim);
 
-    SpecializationBuilder spd{};
-    spd.push(opv)
-       .push(ndim32)
-       .push(workgroupSizeX);
-    SpecializationArgs specialization = spd.build();
+    kernels::Scan::Spec spec{
+        .OP_TYPE = opv,
+        .NDIM = ndim32,
+        .WG_x = workgroupSizeX,
+    };
 
     std::vector<int64_t> sizes_kept(x.sizes().begin(), x.sizes().end());
     sizes_kept[d] = 1;
@@ -76,48 +78,28 @@ at::Tensor cumscan(
     MetadataBuilder metadataBuilder = get_shape_metadata(sizes_kept, {x.strides(), out.strides()});
     Metadata metadata = metadataBuilder.build();
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(x))
-       .push(get_output_address(out))
-       .push_metadata(&metadata)
-       .push(static_cast<uint64_t>(num_lines))
-       .push(static_cast<uint32_t>(scan_size))
-       .push(static_cast<uint32_t>(x.stride(d)))
-       .push(static_cast<uint32_t>(out.stride(d)));
+    Bindings io;
+    kernels::Scan::Push push{
+        .tensor_in = io.read(x),
+        .tensor_out = io.write(out),
+        .metadata = &metadata,
+        .num_lines = static_cast<uint64_t>(num_lines),
+        .scan_size = static_cast<uint32_t>(scan_size),
+        .scan_stride_in = static_cast<uint32_t>(x.stride(d)),
+        .scan_stride_out = static_cast<uint32_t>(out.stride(d)),
+    };
 
     // one workgroup per line - the shader itself distributes each line across workgroupSizeX threads
     uint32_t groupX = static_cast<uint32_t>(num_lines);
 
-    device->shader_manager->dispatchShader(
-        shader_key,
-        device->default_subgroup_size,
-        specialization,
-        pcs.build(),
-        /* read = */ {x},
-        /* write = */ {out},
-        groupX, 1, 1
-    );
+    dispatch_kernel(device, shader_key, device->default_subgroup_size, spec, push, io, groupX, 1, 1);
 
     return out.to(out_dtype);
 }
 
-at::Tensor& cumsum_out_vulkan(
-    const at::Tensor& self,
-    int64_t dim,
-    c10::optional<at::ScalarType> dtype,
-    at::Tensor& out)
-{
-    return fill_out(out, cumscan(self, dim, dtype, ScanOp::SUM));
-}
+at::Tensor cumsum_vulkan(const at::Tensor& self, int64_t dim, c10::optional<at::ScalarType> dtype) { return cumscan(self, dim, dtype, ScanOp::SUM); }
 
-at::Tensor& cumprod_out_vulkan(
-    const at::Tensor& self,
-    int64_t dim,
-    c10::optional<at::ScalarType> dtype,
-    at::Tensor& out)
-{
-    return fill_out(out, cumscan(self, dim, dtype, ScanOp::PROD));
-}
+at::Tensor cumprod_vulkan(const at::Tensor& self, int64_t dim, c10::optional<at::ScalarType> dtype) { return cumscan(self, dim, dtype, ScanOp::PROD); }
 
 at::Tensor logcumsumexp_vulkan(const at::Tensor& self, int64_t dim)
 {
@@ -220,11 +202,11 @@ void cumscanarg(
     uint32_t opv = static_cast<uint32_t>(op);
     int32_t ndim32 = static_cast<int32_t>(ndim);
 
-    SpecializationBuilder spd{};
-    spd.push(opv)
-       .push(ndim32)
-       .push(workgroupSizeX);
-    SpecializationArgs specialization = spd.build();
+    kernels::ScanArg::Spec spec{
+        .OP_TYPE = opv,
+        .NDIM = ndim32,
+        .WG_x = workgroupSizeX,
+    };
 
     std::vector<int64_t> sizes_kept(self.sizes().begin(), self.sizes().end());
     sizes_kept[d] = 1;
@@ -232,28 +214,22 @@ void cumscanarg(
     MetadataBuilder metadataBuilder = get_shape_metadata(sizes_kept, {self.strides(), val_t.strides()});
     Metadata metadata = metadataBuilder.build();
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(self))
-       .push(get_output_address(val_t))
-       .push(get_output_address(idx_t))
-       .push_metadata(&metadata)
-       .push(static_cast<uint64_t>(num_lines))
-       .push(static_cast<uint32_t>(scan_size))
-       .push(static_cast<uint32_t>(self.stride(d)))
-       .push(static_cast<uint32_t>(val_t.stride(d)));
+    Bindings io;
+    kernels::ScanArg::Push push{
+        .tensor_in = io.read(self),
+        .tensor_val = io.write(val_t),
+        .tensor_idx = io.write(idx_t),
+        .metadata = &metadata,
+        .num_lines = static_cast<uint64_t>(num_lines),
+        .scan_size = static_cast<uint32_t>(scan_size),
+        .scan_stride_in = static_cast<uint32_t>(self.stride(d)),
+        .scan_stride_out = static_cast<uint32_t>(val_t.stride(d)),
+    };
 
     // one workgroup per line - the shader itself distributes each line across workgroupSizeX threads
     uint32_t groupX = static_cast<uint32_t>(num_lines);
 
-    device->shader_manager->dispatchShader(
-        shader_key,
-        device->default_subgroup_size,
-        specialization,
-        pcs.build(),
-        /* read = */ {self},
-        /* write = */ {val_t, idx_t},
-        groupX, 1, 1
-    );
+    dispatch_kernel(device, shader_key, device->default_subgroup_size, spec, push, io, groupX, 1, 1);
 
     values.copy_(val_t);
     indices.copy_(idx_t);
@@ -280,8 +256,8 @@ void cummin_helper_vulkan(
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("cumsum.out", &cumsum_out_vulkan);
-    m.impl("cumprod.out", &cumprod_out_vulkan);
+    m.impl("cumsum.out", &StructuredKernel<&cumsum_vulkan, at::meta::structured_cumsum>::out);
+    m.impl("cumprod.out", &StructuredKernel<&cumprod_vulkan, at::meta::structured_cumprod>::out);
     m.impl("_logcumsumexp", &logcumsumexp_vulkan);
     m.impl("_logcumsumexp.out", &logcumsumexp_out_vulkan);
     m.impl("_cummax_helper", &cummax_helper_vulkan);

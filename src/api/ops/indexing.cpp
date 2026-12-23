@@ -47,11 +47,12 @@ bool dispatch_index_gather_shader(
     DeviceContext* device = get_device_context(out);
     uint32_t workgroupSizeX = get_dtype_workgroup_size(out.scalar_type(), 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(out_dims)
-       .push(static_cast<uint32_t>(num_indices))
-       .push(workgroupSizeX)
-       .push(static_cast<uint32_t>(wrap_negative));
+    kernels::IndexGather::Spec spec{
+        .NDIM = out_dims,
+        .NUM_INDICES = num_indices,
+        .WG_x = workgroupSizeX,
+        .WRAP_NEGATIVE = wrap_negative,
+    };
 
     MetadataBuilder metadataBuilder = get_iter_metadata(iter, {0, 1});
     for (size_t k = 0; k < INDEX_MAX_TENSORS; k++)
@@ -73,25 +74,16 @@ bool dispatch_index_gather_shader(
     metadataBuilder.push_array(bounds, static_cast<uint32_t>(2 * num_indices));
     Metadata metadata = metadataBuilder.build();
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_output_address(out))
-       .push(get_tensor_address(src));
-    for (size_t k = 0; k < INDEX_MAX_TENSORS; k++) pcs.push(k < num_indices ? get_tensor_address(indices[k]) : uint64_t(0));
-    pcs.push_metadata(&metadata)
-       .push(numel);
-
-    std::vector<at::Tensor> reads = {src};
-    reads.insert(reads.end(), indices.begin(), indices.end());
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::INDEX_GATHER, get_dtype_width_variant(out.scalar_type())},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ {out},
-        get_group_count(numel, workgroupSizeX), 1, 1
-    );
+    Bindings io;
+    kernels::IndexGather::Push push{
+        .tensor_out = io.write(out),
+        .tensor_src = io.read(src),
+        .indices = io.read_array<INDEX_MAX_TENSORS>(indices),
+        .metadata = &metadata,
+        .numel = numel,
+    };
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::INDEX_GATHER, get_dtype_width_variant(out.scalar_type())}, device->default_subgroup_size, spec, push,
+        io, get_group_count(numel, workgroupSizeX));
     return true;
 }
 
@@ -347,29 +339,25 @@ at::Tensor embedding_dense_backward_vulkan(
     uint64_t numel_out = grad_weight.numel();
     uint32_t workgroupSizeX = get_dtype_workgroup_size(grad_output.scalar_type(), 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(workgroupSizeX);
+    kernels::EmbeddingBackward::Spec spec{
+        .WG_x = workgroupSizeX,
+    };
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(flat_grad))
-       .push(get_tensor_address(sorted))
-       .push(get_tensor_address(permutation))
-       .push(get_output_address(grad_weight))
-       .push(padding_idx_)
-       .push(numel_out)
-       .push(static_cast<uint32_t>(n))
-       .push(static_cast<uint32_t>(dim))
-       .push(static_cast<uint32_t>(scale_grad_by_freq));
+    Bindings io;
+    kernels::EmbeddingBackward::Push push{
+        .grad = io.read(flat_grad),
+        .sorted_indices = io.read(sorted),
+        .permutation = io.read(permutation),
+        .grad_weight = io.write(grad_weight),
+        .padding_idx = padding_idx_,
+        .numel_out = numel_out,
+        .n = static_cast<uint32_t>(n),
+        .d = static_cast<uint32_t>(dim),
+        .scale_by_frequency = static_cast<uint32_t>(scale_grad_by_freq),
+    };
 
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::EMBEDDING_BACKWARD, grad_output.scalar_type()},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {flat_grad, sorted, permutation},
-        /* write = */ {grad_weight},
-        get_group_count(numel_out, workgroupSizeX), 1, 1
-    );
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::EMBEDDING_BACKWARD, grad_output.scalar_type()}, device->default_subgroup_size, spec, push, io,
+        get_group_count(numel_out, workgroupSizeX), 1, 1);
     return grad_weight;
 }
 
