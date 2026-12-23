@@ -65,19 +65,10 @@ at::Tensor attention_output(const Attention& a)
 
 int64_t chunk_rows(const Attention& a)
 {
-    DeviceContext* device = get_device_context(a.q);
-    int64_t row_elements = a.B * a.Hq * std::max({a.S, a.D, a.Dv});
+    int64_t row_elements = std::max<int64_t>(a.B * a.Hq * std::max({a.S, a.D, a.Dv}), 1);
     // scores, probabilities and two temporaries
     int64_t row_bytes = row_elements * static_cast<int64_t>(c10::elementSize(a.accumulate)) * 4;
-    // the allocator's cached blocks count as free: else each call's chunks, cached after it, shrink the next call's,
-    // until the device is paging
-    size_t available = device->memoryFree() + device->cache.cachedDeviceBytes();
-    int64_t budget = static_cast<int64_t>(std::max<size_t>(available / 2, size_t(64) << 20));
-    int64_t rows = std::max<int64_t>(1, budget / std::max<int64_t>(row_bytes, 1));
-    rows = std::min<int64_t>(rows, std::numeric_limits<int32_t>::max() / std::max<int64_t>(row_elements, 1));
-    rows = std::clamp<int64_t>(rows, 1, std::max<int64_t>(a.L, 1));
-    // a power of two, so small changes in free memory keep the same chunks (and their cached blocks and tunings)
-    return int64_t(1) << (log2_ceil(rows + 1) - 1);
+    return rows_in_budget(get_device_context(a.q), row_bytes, std::min(a.L, std::numeric_limits<int32_t>::max() / row_elements));
 }
 
 namespace {
@@ -120,6 +111,12 @@ AttentionTiling attention_tiling(const TuneConfig& c, AttentionMode mode)
         t.vg = c["vg"];
     }
     return t;
+}
+
+// two products forward, about four in each backward pass
+double attention_flops(const Attention& a, AttentionMode mode, int64_t batch)
+{
+    return (mode == AttentionMode::FORWARD ? 2.0 : 4.0) * batch * a.Hq * a.L * a.S * (a.D + a.Dv);
 }
 
 int64_t split_keys(const Attention& a, const AttentionTiling& t) { return round_up(ceil_div(a.S, t.splits), t.bc); }
@@ -280,7 +277,7 @@ TuneDispatch dot2_dispatch(const Attention& a, const AttentionTiling& t, const P
             .CAUSAL = a.causal,
         };
         auto push = forward_push<kernels::AttentionDot2::Push>(io, a, pass, b0, t.splits);
-        return kernel_dispatch(key, t.subgroup, spec, push, io, gx, gy, gz);
+        return kernel_dispatch(key, t.subgroup, spec, push, io, attention_flops(a, pass.mode, batch), gx, gy, gz);
     }
     kernels::AttentionDot2Backward::Spec spec{
         .GROUP = a.group,
@@ -289,7 +286,7 @@ TuneDispatch dot2_dispatch(const Attention& a, const AttentionTiling& t, const P
         .CAUSAL = a.causal,
     };
     auto push = backward_push<kernels::AttentionDot2Backward::Push>(io, a, pass, b0);
-    return kernel_dispatch(key, t.subgroup, spec, push, io, gx, gy, gz);
+    return kernel_dispatch(key, t.subgroup, spec, push, io, attention_flops(a, pass.mode, batch), gx, gy, gz);
 }
 
 const uint32_t ATTENTION_SIMD_PAD = 1; // must match PAD in attention_simd.slang
@@ -373,7 +370,8 @@ TuneDispatch simd_dispatch(const Attention& a, const AttentionTiling& t, const P
             .SMEM_P = simd_forward_shared_p(t.br, t.bc),
         };
         auto push = forward_push<kernels::AttentionSimd::Push>(io, a, pass, b0, t.splits);
-        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD, a.dtype}, subgroup, spec, push, io, gx, gy, gz);
+        return kernel_dispatch(
+            ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD, a.dtype}, subgroup, spec, push, io, attention_flops(a, pass.mode, batch), gx, gy, gz);
     }
     bool kv = pass.mode == AttentionMode::BACKWARD_KV;
     uint32_t rows = kv ? t.bc : t.br;
@@ -385,7 +383,8 @@ TuneDispatch simd_dispatch(const Attention& a, const AttentionTiling& t, const P
         .ACC_B = kv ? ceil_div(rows * a.Dv, t.wg) : 1,
     };
     auto push = backward_push<kernels::AttentionSimdBackward::Push>(io, a, pass, b0);
-    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype}, subgroup, spec, push, io, gx, gy, gz);
+    return kernel_dispatch(
+        ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype}, subgroup, spec, push, io, attention_flops(a, pass.mode, batch), gx, gy, gz);
 }
 
 const uint32_t ATTENTION_COOP_PAD = 8; // must match PAD in attention_coop.slang
@@ -486,7 +485,8 @@ TuneDispatch coop_dispatch(const Attention& a, const AttentionTiling& t, const P
             .MMA_WARPS = c.mma_warps,
         };
         auto push = forward_push<kernels::AttentionCoop::Push>(io, a, pass, b0, t.splits);
-        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_COOP, a.dtype}, t.subgroup, spec, push, io, gx, gy, gz);
+        return kernel_dispatch(
+            ShaderKey{torchvulkan::Kernel::ATTENTION_COOP, a.dtype}, t.subgroup, spec, push, io, attention_flops(a, pass.mode, batch), gx, gy, gz);
     }
     uint32_t subgroups = t.wg / t.subgroup;
     kernels::AttentionCoopBackward::Spec spec{
@@ -501,7 +501,8 @@ TuneDispatch coop_dispatch(const Attention& a, const AttentionTiling& t, const P
         .FRAGS = coop_backward_frags(pass.mode, t.br, t.bc, Dp, Dvp, t.block, subgroups),
     };
     auto push = backward_push<kernels::AttentionCoopBackward::Push>(io, a, pass, b0);
-    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_COOP_BACKWARD, a.dtype}, t.subgroup, spec, push, io, gx, gy, gz);
+    return kernel_dispatch(
+        ShaderKey{torchvulkan::Kernel::ATTENTION_COOP_BACKWARD, a.dtype}, t.subgroup, spec, push, io, attention_flops(a, pass.mode, batch), gx, gy, gz);
 }
 
 TuneDispatch attention_dispatch(const Attention& a, const AttentionTiling& t, const Pass& pass, int64_t b0, int64_t batch)
@@ -604,19 +605,7 @@ void run(const Attention& a, const TuneConfig& config, const Pass& pass)
     DeviceContext* device = get_device_context(a.q);
     AttentionTiling t = attention_tiling(config, pass.mode);
     int64_t max_batch = device->properties.limits.maxComputeWorkGroupCount[2] / t.splits;
-    for (int64_t b0 = 0; b0 < a.B; b0 += max_batch) {
-        TuneDispatch d = attention_dispatch(a, t, pass, b0, std::min(max_batch, a.B - b0));
-        int64_t blocks = d.groupX;
-        int64_t slices = std::clamp<int64_t>(static_cast<int64_t>(std::ceil(config.ns / MAX_DISPATCH_NS)), 1, blocks);
-        int64_t per_slice = ceil_div(blocks, slices);
-        for (int64_t x0 = 0; x0 < blocks; x0 += per_slice) {
-            TuneDispatch slice = d;
-            slice.baseX = static_cast<uint32_t>(x0);
-            slice.groupX = static_cast<uint32_t>(std::min(per_slice, blocks - x0));
-            dispatch_tuned_shader(device, slice);
-            if (slices > 1) device->flush();
-        }
-    }
+    for_each_range(a.B, max_batch, [&](int64_t b0, int64_t batch) { dispatch_tuned_shader(device, attention_dispatch(a, t, pass, b0, batch), config); });
 }
 
 // out is the splits' outputs weighted by exp(lse_split - lse); a split that saw no unmasked key (lse +inf) drops out

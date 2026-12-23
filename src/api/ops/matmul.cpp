@@ -270,6 +270,7 @@ TuneDispatch matmul_simd_dispatch(
     uint32_t groupX = static_cast<uint32_t>(ceil_div(N, MATMUL_TILE_N));
     uint32_t groupY = static_cast<uint32_t>(ceil_div(M, tile_m));
     uint32_t groupZ = static_cast<uint32_t>(batch);
+    double flops = 2.0 * M * N * K * batch;
     Bindings io;
     Dot2Kind dot2 = use_dot2 ? matmul_dot2_kind(get_device_context(out), result_dtype) : Dot2Kind::None;
     if (dot2 != Dot2Kind::None)
@@ -309,7 +310,7 @@ TuneDispatch matmul_simd_dispatch(
             .alpha = static_cast<float>(alpha.toDouble()),
             .beta = static_cast<float>(beta.toDouble()),
         };
-        return kernel_dispatch(key, subgroup, spec, push, io, groupX, groupY, groupZ);
+        return kernel_dispatch(key, subgroup, spec, push, io, flops, groupX, groupY, groupZ);
     }
 
     kernels::MatmulSimd::Spec spec{
@@ -335,7 +336,7 @@ TuneDispatch matmul_simd_dispatch(
         .alpha = PushScalar{alpha, compute_type},
         .beta = PushScalar{beta, compute_type},
     };
-    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype}, subgroup, spec, push, io, groupX, groupY, groupZ);
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype}, subgroup, spec, push, io, flops, groupX, groupY, groupZ);
 }
 
 at::Tensor dispatch_matmul_simd_shader(
@@ -414,10 +415,7 @@ at::Tensor dispatch_matmul_simd_shader(
     }
 
     // the batch is the grid's z dimension, so it goes in chunks of the device's limit
-    for (int64_t b0 = 0; b0 < B; b0 += max_batch)
-    {
-        dispatch_tuned_shader(device, make_dispatch(config, b0, std::min(max_batch, B - b0)));
-    }
+    for_each_range(B, max_batch, [&](int64_t b0, int64_t batch) { dispatch_tuned_shader(device, make_dispatch(config, b0, batch), config); });
 
     return finish_matmul_output(out, shape);
 }
@@ -582,8 +580,8 @@ at::Tensor dispatch_matmul_coop_shader(
             .alpha = PushScalar{alpha, accumulate_type},
             .beta = PushScalar{beta, accumulate_type},
         };
-        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_COOP, promoted_type}, t.subgroup, spec, push, io, get_group_count(N, coop_tile_n(t)),
-            get_group_count(M, coop_tile_m(t)), static_cast<uint32_t>(batch));
+        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_COOP, promoted_type}, t.subgroup, spec, push, io, 2.0 * M * N * K * batch,
+            get_group_count(N, coop_tile_n(t)), get_group_count(M, coop_tile_m(t)), static_cast<uint32_t>(batch));
     };
 
     auto make_space = [&]() {
@@ -646,10 +644,7 @@ at::Tensor dispatch_matmul_coop_shader(
         return apply_matmul_activation(result, activation);
     }
 
-    for (int64_t b0 = 0; b0 < B; b0 += max_batch)
-    {
-        dispatch_tuned_shader(device, make_dispatch(config, b0, std::min(max_batch, B - b0)));
-    }
+    for_each_range(B, max_batch, [&](int64_t b0, int64_t batch) { dispatch_tuned_shader(device, make_dispatch(config, b0, batch), config); });
 
     return finish_matmul_output(out, shape);
 }
@@ -824,12 +819,11 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
             .K = static_cast<uint32_t>(K),
         };
         return kernel_dispatch(ShaderKey{torchvulkan::Kernel::INT_MM, at::kChar}, device->default_subgroup_size, kernels::IntMm::Spec{}, push, io,
-            static_cast<uint32_t>(ceil_div(cols, 64)), static_cast<uint32_t>(ceil_div(rows, 64)));
+            2.0 * rows * cols * K, static_cast<uint32_t>(ceil_div(cols, 64)), static_cast<uint32_t>(ceil_div(rows, 64)));
     };
     auto run_scalar = [&]() -> at::Tensor& {
-        for (int64_t m0 = 0; m0 < M; m0 += chunk_m)
-            for (int64_t n0 = 0; n0 < N; n0 += chunk_n)
-                dispatch_tuned_shader(device, scalar_dispatch(m0, n0));
+        for_each_range(M, chunk_m,
+            [&](int64_t m0, int64_t) { for_each_range(N, chunk_n, [&](int64_t n0, int64_t) { dispatch_tuned_shader(device, scalar_dispatch(m0, n0)); }); });
         if (!result.is_same(out)) out.copy_(result);
         return out;
     };
@@ -879,8 +873,8 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
             .alpha = 1,
             .beta = 0,
         };
-        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, t.subgroup, spec, push, io, get_group_count(N, coop_tile_n(t)),
-            get_group_count(M, coop_tile_m(t)));
+        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, t.subgroup, spec, push, io, 2.0 * M * N * K,
+            get_group_count(N, coop_tile_n(t)), get_group_count(M, coop_tile_m(t)));
     };
 
     auto make_space = [&]() {
@@ -928,7 +922,7 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
                       .add("direct_aligned", coop.direct_aligned);
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, key, make_space, make_dispatch);
     if (config.empty() || config["kernel"] == SIMD_KERNEL) return run_scalar();
-    dispatch_tuned_shader(device, make_dispatch(config));
+    dispatch_tuned_shader(device, make_dispatch(config), config);
     if (!result.is_same(out)) out.copy_(result);
     return out;
 }
