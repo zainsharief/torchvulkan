@@ -12,9 +12,12 @@ import core.indexing;
 [[vk::constant_id(6)]] public const uint RMS = 0;
 [[vk::constant_id(7)]] public const uint STATS_ACCUM = 0;
 [[vk::constant_id(8)]] public const uint OUTPUTS = 0;
+[[vk::constant_id(9)]] public const uint CHANNELS_LAST = 0;
 
 public static const int NORM_SMEM_SIZE = 256;
 public static const uint PARAM_COLUMNS = 32;
+// group norm: elements of one (sample, group) row that one workgroup sums in the partial pass
+public static const uint GROUP_CHUNK = 16384;
 
 public struct NormPushConstants
 {
@@ -34,6 +37,8 @@ public struct NormPushConstants
     public uint inner;
     public float eps;
     public float momentum;
+    public uint groups; // group norm: groups per sample
+    public uint chunks; // group norm: partial sums per row (partial and combine passes), workgroups (apply pass)
 }
 
 // statistics of float16 and bfloat16 are float32 (STATS_ACCUM), the others the input's dtype
@@ -303,6 +308,100 @@ void rowBackwardParams<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum sm
     }
 }
 
+// Group norm, row = sample * groups + group over `channels` channels (of that group) x `inner` spatial elements.
+// One workgroup per row would leave the GPU nearly idle (a VAE has 32 rows of millions of elements), so it runs as
+// three passes: shifted partial sums per chunk of a row, their combination into mean and rstd per row, and an
+// elementwise pass. The partial sums are shifted by the row's first element against cancellation in E[x^2] - E[x]^2.
+uint64_t groupAddress(uint row, uint k, NormPushConstants pcs)
+{
+    uint n = row / pcs.groups;
+    uint g = row - n * pcs.groups;
+    uint c = pcs.groups * pcs.channels;
+    if (CHANNELS_LAST == 1)
+    {
+        // k walks the group's channels fastest, the way they lie in memory
+        uint s = k / pcs.channels;
+        return (uint64_t(n) * pcs.inner + s) * c + g * pcs.channels + (k - s * pcs.channels);
+    }
+    return (uint64_t(n) * c + g * pcs.channels) * pcs.inner + k;
+}
+
+void groupPartial<T : ITorchVulkan>(uint id, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+{
+    typealias A = T.Accum;
+    if (id >= pcs.outer * pcs.chunks) return;
+    uint row = id / pcs.chunks;
+    uint begin = (id - row * pcs.chunks) * GROUP_CHUNK;
+    uint end = min(begin + GROUP_CHUNK, pcs.channels * pcs.inner);
+    A shift = T.load(pcs.x, groupAddress(row, 0, pcs)).toAccum();
+    A s1 = A.ext_zero();
+    A s2 = A.ext_zero();
+    for (uint k = begin + lane; k < end; k += WG_x)
+    {
+        A d = T.load(pcs.x, groupAddress(row, k, pcs)).toAccum() - shift;
+        s1 = s1 + d;
+        s2 = s2 + d * d;
+    }
+    s1 = blockSum<T>(s1, lane, smem);
+    s2 = blockSum<T>(s2, lane, smem);
+    if (lane == 0)
+    {
+        A.store(pcs.running_mean, id, s1);
+        A.store(pcs.running_var, id, s2);
+    }
+}
+
+void groupCombine<T : ITorchVulkan>(uint row, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+{
+    typealias A = T.Accum;
+    if (row >= pcs.outer) return;
+    A s1 = A.ext_zero();
+    A s2 = A.ext_zero();
+    for (uint j = lane; j < pcs.chunks; j += WG_x)
+    {
+        s1 = s1 + A.load(pcs.running_mean, uint64_t(row) * pcs.chunks + j);
+        s2 = s2 + A.load(pcs.running_var, uint64_t(row) * pcs.chunks + j);
+    }
+    s1 = blockSum<T>(s1, lane, smem);
+    s2 = blockSum<T>(s2, lane, smem);
+    if (lane == 0)
+    {
+        A n = A.castFromU64(uint64_t(pcs.channels) * pcs.inner);
+        A m1 = s1 / n;
+        A var = s2 / n - m1 * m1;
+        var = A.ext_max(var, A.ext_zero());
+        storeStat<T>(pcs.mean, row, T.load(pcs.x, groupAddress(row, 0, pcs)).toAccum() + m1);
+        storeStat<T>(pcs.rstd, row, A.ext_rsqrt(var + A.castFromF32(pcs.eps)));
+    }
+}
+
+void groupApply<T : ITorchVulkan>(uint id, uint lane, NormPushConstants pcs)
+{
+    typealias A = T.Accum;
+    uint c = pcs.groups * pcs.channels;
+    uint total = pcs.outer * pcs.channels * pcs.inner;
+    for (uint i = id * WG_x + lane; i < total; i += pcs.chunks * WG_x)
+    {
+        uint ch, n;
+        if (CHANNELS_LAST == 1)
+        {
+            ch = i % c;
+            n = i / c / pcs.inner;
+        }
+        else
+        {
+            uint r = i / pcs.inner;
+            ch = r % c;
+            n = r / c;
+        }
+        uint row = n * pcs.groups + ch / pcs.channels;
+        A v = (T.load(pcs.x, i).toAccum() - loadStat<T>(pcs.mean, row)) * loadStat<T>(pcs.rstd, row);
+        if (HAS_WEIGHT == 1) v = v * T.load(pcs.weight, ch).toAccum();
+        if (HAS_BIAS == 1) v = v + T.load(pcs.bias, ch).toAccum();
+        T.store(pcs.y, i, T.fromAccum(v));
+    }
+}
+
 public void dispatchNorm<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
 {
     switch (MODE)
@@ -312,6 +411,9 @@ public void dispatchNorm<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum 
     case 2: rowForward<T>(group, lane, smem, pcs); break;
     case 3: rowBackwardInput<T>(group, lane, smem, pcs); break;
     case 4: rowBackwardParams<T>(group, lane, smem, pcs); break;
+    case 5: groupPartial<T>(group, lane, smem, pcs); break;
+    case 6: groupCombine<T>(group, lane, smem, pcs); break;
+    case 7: groupApply<T>(group, lane, pcs); break;
     default: break;
     }
 }
