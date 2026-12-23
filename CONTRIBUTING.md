@@ -111,6 +111,9 @@ Match the code around your change. In particular:
   `run_elementwise` (see `binary.cpp`). Other structured ops register `StructuredKernel` (see `upsample.cpp`). Both run
   PyTorch's own argument checks, so don't repeat them. An op that isn't structured writes its `out=` with `fill_out`.
 - If PyTorch's composite for an op already works on the device, don't register the op.
+- Don't chunk an op for time or call `flush()` to break it up: the dispatcher slices long dispatches and submits by
+  estimated time. Pass a `DispatchCost` when a kernel does far more work than its tensors' sizes suggest.
+- Split work for the device's limits with `for_each_range`, and temporaries for its memory with `rows_in_budget`.
 - Name tuning params and read them by name (`config["bk"]`). List the kernels that read a param if not all do.
 - Don't register a `CompositeImplicitAutograd` op at `PrivateUse1`: it breaks autograd.
 - torchvulkan builds against one PyTorch minor version (see `pyproject.toml`). Don't widen the pin.

@@ -424,6 +424,7 @@ struct ConvPass {
     ConvPass& operator=(const ConvPass&) = delete;
 
     int64_t columns(int64_t items) const { return mode == ConvMode::GRAD_WEIGHT ? p.cx * taps : items * positions; }
+    double flops(int64_t items) const { return 2.0 * rows * columns(items) * depth * planes; }
 
     int64_t items_per_dispatch(int64_t columns_per_group) const
     {
@@ -505,8 +506,8 @@ TuneDispatch conv_simd_dispatch(const ConvPass& c, int64_t item0, int64_t items)
     auto push = conv_push<kernels::ConvSimd::Push>(io, c, item0, items);
 
     auto [grid_x, grid_y] = conv_grid(launch, c.rows, columns);
-    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::CONV_SIMD, c.dtype}, c.device->default_subgroup_size, spec, push, io, static_cast<uint32_t>(grid_x),
-        static_cast<uint32_t>(grid_y), static_cast<uint32_t>(c.planes));
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::CONV_SIMD, c.dtype}, c.device->default_subgroup_size, spec, push, io, c.flops(items),
+        static_cast<uint32_t>(grid_x), static_cast<uint32_t>(grid_y), static_cast<uint32_t>(c.planes));
 }
 
 bool dispatch_conv_coop_shader(const ConvPass& c)
@@ -541,8 +542,8 @@ bool dispatch_conv_coop_shader(const ConvPass& c)
         };
         Bindings io;
         auto push = conv_push<kernels::ConvCoop::Push>(io, c, item0, items);
-        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::CONV_COOP, c.dtype}, t.subgroup, spec, push, io, get_group_count(c.columns(items), tile_n),
-            get_group_count(c.rows, tile_m), static_cast<uint32_t>(c.planes));
+        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::CONV_COOP, c.dtype}, t.subgroup, spec, push, io, c.flops(items),
+            get_group_count(c.columns(items), tile_n), get_group_count(c.rows, tile_m), static_cast<uint32_t>(c.planes));
     };
 
     auto make_space = [&]() {
@@ -590,10 +591,8 @@ bool dispatch_conv_coop_shader(const ConvPass& c)
         [&](const TuneConfig& candidate) { return make_dispatch(candidate, 0, items_per_dispatch(candidate)); });
     if (config.empty()) return false;
 
-    int64_t per_dispatch = items_per_dispatch(config);
-    for (int64_t item0 = 0; item0 < c.p.n; item0 += per_dispatch) {
-        dispatch_tuned_shader(device, make_dispatch(config, item0, std::min(per_dispatch, c.p.n - item0)));
-    }
+    for_each_range(
+        c.p.n, items_per_dispatch(config), [&](int64_t item0, int64_t items) { dispatch_tuned_shader(device, make_dispatch(config, item0, items), config); });
     return true;
 }
 
@@ -603,10 +602,7 @@ void dispatch_conv_shader(ConvMode mode, const ConvProblem& p, const at::Tensor&
     ConvPass c(mode, p, x, weight, y, bias, splits, chunk);
     if (c.device->support_coopmat && dispatch_conv_coop_shader(c)) return;
 
-    int64_t per_dispatch = conv_simd_items(c);
-    for (int64_t item0 = 0; item0 < p.n; item0 += per_dispatch) {
-        dispatch_tuned_shader(c.device, conv_simd_dispatch(c, item0, std::min(per_dispatch, p.n - item0)));
-    }
+    for_each_range(p.n, conv_simd_items(c), [&](int64_t item0, int64_t items) { dispatch_tuned_shader(c.device, conv_simd_dispatch(c, item0, items)); });
 }
 
 enum class WinogradMode : uint32_t {
@@ -688,6 +684,8 @@ struct FusedWinograd {
     uint32_t rows;
     uint32_t cols;
     const WinogradTiles& t;
+    // a product of 4x4 transforms per tile
+    double flops() const { return 2.0 * 16 * rows * cols * t.tiles; }
 };
 
 struct WinogradSimdTiling {
@@ -720,7 +718,7 @@ TuneDispatch winograd_simd_dispatch(const FusedWinograd& w, const WinogradSimdTi
     Bindings io;
     auto push = winograd_push<kernels::WinogradSimd::Push>(io, w.src, w.dst, w.bias, w.weight, w.rows, w.cols, w.t);
     return kernel_dispatch(ShaderKey{torchvulkan::Kernel::WINOGRAD_SIMD, w.src.scalar_type()}, get_device_context(w.src)->default_subgroup_size, spec, push, io,
-        get_group_count(w.t.tiles, tile.cols()), get_group_count(w.rows, tile.rows()));
+        w.flops(), get_group_count(w.t.tiles, tile.cols()), get_group_count(w.rows, tile.rows()));
 }
 
 TuneDispatch winograd_coop_dispatch(const FusedWinograd& w, const CoopTiling& tile)
@@ -733,7 +731,7 @@ TuneDispatch winograd_coop_dispatch(const FusedWinograd& w, const CoopTiling& ti
     };
     Bindings io;
     auto push = winograd_push<kernels::WinogradCoop::Push>(io, w.src, w.dst, w.bias, w.weight, w.rows, w.cols, w.t);
-    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::WINOGRAD_COOP, w.src.scalar_type()}, tile.subgroup, spec, push, io,
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::WINOGRAD_COOP, w.src.scalar_type()}, tile.subgroup, spec, push, io, w.flops(),
         get_group_count(w.t.tiles, coop_tile_n(tile)), get_group_count(w.rows, coop_tile_m(tile)));
 }
 
@@ -802,7 +800,7 @@ bool dispatch_winograd_coop_shader(const FusedWinograd& w)
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::WINOGRAD_COOP, dtype}, problem, make_space, make_dispatch);
     if (config.empty()) return false;
 
-    dispatch_tuned_shader(device, make_dispatch(config));
+    dispatch_tuned_shader(device, make_dispatch(config), config);
     return true;
 }
 

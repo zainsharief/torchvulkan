@@ -239,9 +239,9 @@ at::Tensor scatter_along_dim(const at::Tensor& self, int64_t dim, const at::Tens
         return cpu.to(self.device()).view(self.sizes());
     }
 
-    // a large scatter in slices along another dim: an int64 key per element and its sort would take ~24 bytes each.
+    // a large scatter in slices along another dim: an int64 key per element and its sort take ~24 bytes each.
     // The slices hit disjoint outputs (an output's key holds that dim's coordinate), so every mode composes exactly
-    constexpr int64_t chunk = int64_t(1) << 25;
+    int64_t chunk = rows_in_budget(get_device_context(self), 24, int64_t(1) << 25);
     int64_t split = -1;
     for (int64_t d = 0; d < ndim; d++) {
         if (d != dim && idx.size(d) > 1 && (split < 0 || idx.size(d) > idx.size(split))) split = d;

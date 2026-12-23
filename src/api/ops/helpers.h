@@ -131,9 +131,8 @@ inline bool fits_workgroup_size(const DeviceContext* device, uint64_t threads, u
 namespace kernels = torchvulkan::kernels;
 using torchvulkan::PushScalar;
 
-// a kernel's dispatch from its generated Spec and Push structs, for the tuner or dispatch_tuned_shader
 template <typename Spec, typename Push>
-TuneDispatch kernel_dispatch(ShaderKey key, uint32_t subgroupSize, const Spec& spec, const Push& push, const Bindings& bindings, uint32_t groupX,
+TuneDispatch kernel_dispatch(ShaderKey key, uint32_t subgroupSize, const Spec& spec, const Push& push, const Bindings& bindings, double flops, uint32_t groupX,
     uint32_t groupY = 1, uint32_t groupZ = 1)
 {
     TuneDispatch d;
@@ -144,19 +143,38 @@ TuneDispatch kernel_dispatch(ShaderKey key, uint32_t subgroupSize, const Spec& s
     d.groupX = groupX;
     d.groupY = groupY;
     d.groupZ = groupZ;
+    d.flops = flops;
     return d;
 }
 
-inline void dispatch_tuned_shader(DeviceContext* device, const TuneDispatch& d)
+inline void dispatch_tuned_shader(DeviceContext* device, const TuneDispatch& d, const TuneConfig& config = {})
 {
-    device->shader_manager->dispatchShader(d.key, d.subgroupSize, d.spd, d.pcs, d.groupX, d.groupY, d.groupZ, d.baseX);
+    DispatchCost cost{config.ns, d.flops};
+    if (d.flops > 0 && config.flops > 0) cost.ns *= d.flops / config.flops;
+    device->shader_manager->dispatchShader(d.key, d.subgroupSize, d.spd, d.pcs, d.groupX, d.groupY, d.groupZ, cost);
 }
 
 template <typename Spec, typename Push>
 void dispatch_kernel(DeviceContext* device, ShaderKey key, uint32_t subgroupSize, const Spec& spec, const Push& push, const Bindings& bindings, uint32_t groupX,
-    uint32_t groupY = 1, uint32_t groupZ = 1)
+    uint32_t groupY = 1, uint32_t groupZ = 1, const DispatchCost& cost = {})
 {
-    device->shader_manager->dispatchShader(key, subgroupSize, torchvulkan::build_spec(spec), torchvulkan::build_push(push, bindings), groupX, groupY, groupZ);
+    device->shader_manager->dispatchShader(
+        key, subgroupSize, torchvulkan::build_spec(spec), torchvulkan::build_push(push, bindings), groupX, groupY, groupZ, cost);
+}
+
+template <typename Fn>
+void for_each_range(int64_t total, int64_t limit, Fn&& fn)
+{
+    for (int64_t start = 0; start < total; start += limit) fn(start, std::min(limit, total - start));
+}
+
+// cached blocks count as free, and a power of two keeps the same tunings as free memory changes
+inline int64_t rows_in_budget(DeviceContext* device, int64_t row_bytes, int64_t rows)
+{
+    size_t available = device->memoryFree() + device->cache.cachedDeviceBytes();
+    int64_t budget = static_cast<int64_t>(std::max<size_t>(available / 2, size_t(64) << 20));
+    int64_t fits = std::clamp<int64_t>(budget / std::max<int64_t>(row_bytes, 1), 1, std::max<int64_t>(rows, 1));
+    return static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(fits)));
 }
 
 // Kernels index in uint32 and IntDivider is exact below 2^31, so every element of every operand must be
