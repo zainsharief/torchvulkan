@@ -170,8 +170,8 @@ KERNELS = [
     Kernel('where', 'ops/where.slang', [
         Entry('where_main', ALL_DTYPES, dtypes2=BOOLS),
     ]),
-    Kernel('addc', 'ops/addc.slang', [
-        Entry('addc_main', ALL_DTYPES),
+    Kernel('ternary', 'ops/ternary.slang', [
+        Entry('ternary_main', ALL_DTYPES),
     ]),
     Kernel('reduce', 'ops/reduce.slang', [
         Entry('reduce_main', ALL_DTYPES),

@@ -1,147 +1,201 @@
 #include <torch/extension.h>
+#include <ATen/ScalarOps.h>
 #include <ATen/TensorIterator.h>
-#include <c10/core/MemoryFormat.h>
-#include <cmath>
-#include <functional>
-#include <optional>
-#include "vulkan/memory.h"
-#include "vulkan/vulkan_context.h"
-#include "vulkan/allocator.h"
-#include "api/ops/helpers.h"
-#include "api/ops/internal.h"
-#include <ATen/native/TypeProperties.h>
+#include <ATen/native/Activation.h>
 #include <ATen/native/BinaryOps.h>
+#include <ATen/native/Gelu.h>
+#include <ATen/native/Lerp.h>
+#include <ATen/native/PointwiseOps.h>
+#include <ATen/native/Pow.h>
+#include <ATen/native/TensorCompare.h>
+#include <ATen/native/UnaryOps.h>
+#include <ATen/ops/_add_relu_native.h>
 #include <ATen/ops/_foreach_add_native.h>
 #include <ATen/ops/_foreach_mul_native.h>
+#include <ATen/ops/add_native.h>
+#include <ATen/ops/addcdiv_native.h>
+#include <ATen/ops/addcmul_native.h>
+#include <ATen/ops/atan2_native.h>
+#include <ATen/ops/clamp_max_native.h>
+#include <ATen/ops/clamp_min_native.h>
+#include <ATen/ops/clamp_native.h>
+#include <ATen/ops/copysign_native.h>
+#include <ATen/ops/div_native.h>
+#include <ATen/ops/floor_divide_native.h>
+#include <ATen/ops/fmax_native.h>
+#include <ATen/ops/fmin_native.h>
+#include <ATen/ops/fmod_native.h>
+#include <ATen/ops/frexp_native.h>
+#include <ATen/ops/gelu_backward_native.h>
+#include <ATen/ops/hypot_native.h>
+#include <ATen/ops/lerp_native.h>
+#include <ATen/ops/logaddexp2_native.h>
+#include <ATen/ops/logaddexp_native.h>
+#include <ATen/ops/maximum_native.h>
+#include <ATen/ops/minimum_native.h>
+#include <ATen/ops/mul_native.h>
+#include <ATen/ops/nextafter_native.h>
+#include <ATen/ops/pow_native.h>
+#include <ATen/ops/remainder_native.h>
+#include <ATen/ops/round_native.h>
+#include <ATen/ops/rsub_native.h>
+#include <ATen/ops/signbit_native.h>
+#include <ATen/ops/sub_native.h>
+#include <ATen/ops/threshold_backward_native.h>
+#include <ATen/ops/xlogy_native.h>
+#include <cmath>
+#include <cstdlib>
+#include <optional>
 #include "api/fallback.h"
+#include "api/ops/helpers.h"
+#include "api/ops/internal.h"
 
 namespace {
 
-enum class BinaryOp {
+// OP in binary.slang
+enum class BinaryOp : uint32_t {
     ADD = 0,
-    SUB = 1,
-    RSUB = 2,
-    MUL = 3,
-    DIV = 4,
-    MAX = 5,
-    MIN = 6,
-    POW = 7,
-    RPOW = 8,
-    ATAN2 = 9,
-    THRESHOLD_BACKWARD = 10,
-    FMAX = 11,
-    FMIN = 12,
-    FMOD = 13,
-    REMAINDER = 14,
-    HYPOT = 15,
-    XLOGY = 16,
-    LOGADDEXP = 17,
-    LOGADDEXP2 = 18,
-    FLOOR_DIVIDE = 19,
-    GELU_BACKWARD = 20,
-    GELU_TANH_BACKWARD = 21,
-    CLAMP = 22
+    MUL = 1,
+    DIV = 2,
+    DIV_TRUNC = 3,
+    DIV_FLOOR = 4,
+    MAXIMUM = 5,
+    MINIMUM = 6,
+    FMAX = 7,
+    FMIN = 8,
+    POW = 9,
+    ATAN2 = 10,
+    FMOD = 11,
+    REMAINDER = 12,
+    HYPOT = 13,
+    XLOGY = 14,
+    LOGADDEXP = 15,
+    LOGADDEXP2 = 16,
+    THRESHOLD = 17,
+    GELU_BACKWARD = 18,
+    GELU_TANH_BACKWARD = 19,
+    CLAMP = 20,
+    ADD_CLAMP = 21,
+    LERP = 22,
+    ROUND_DECIMALS = 23,
 };
 
-// at::native::alpha_check
-void alpha_check(at::ScalarType dtype, const at::Scalar& alpha)
+// OP in ternary.slang
+enum class TernaryOp : uint32_t {
+    ADDCMUL = 0,
+    ADDCDIV = 1,
+    LERP = 2,
+    CLAMP = 3,
+};
+
+// p0, p1 and p2 in binary.slang
+struct BinaryParams {
+    at::Scalar p0 = 0;
+    at::Scalar p1 = 0;
+    at::Scalar p2 = 0;
+};
+
+bool is_integer_division(BinaryOp op, at::ScalarType dtype)
 {
-    TORCH_CHECK(!alpha.isBoolean() || dtype == at::kBool, "Boolean alpha only supported for Boolean results.");
-    TORCH_CHECK(at::isFloatingType(dtype) || at::isComplexType(dtype) || alpha.isIntegral(true),
-        "For integral input tensors, argument alpha must not be a floating point number.");
-    TORCH_CHECK(at::isComplexType(dtype) || !alpha.isComplex(), "For non-complex input tensors, argument alpha must not be a complex number.");
+    bool divides = op == BinaryOp::DIV_TRUNC || op == BinaryOp::DIV_FLOOR || op == BinaryOp::FMOD || op == BinaryOp::REMAINDER;
+    return divides && at::isIntegralType(dtype, /*includeBool=*/false);
 }
 
-// a 0-dim CPU tensor (or a wrapped Python number) mixed with vulkan tensors acts as a scalar
-bool is_cpu_scalar(const at::Tensor& t)
+// an integer divided by zero gives all bits set, as on CUDA (its int64 only the low 32 for a non-negative dividend)
+BinaryParams division_by_zero(at::ScalarType dtype) { return {dtype == at::kLong ? at::Scalar(int64_t(4294967295LL)) : at::Scalar(-1), -1, 0}; }
+
+void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std::optional<at::Scalar>& scalar, const BinaryParams& params)
 {
-    return t.unsafeGetTensorImpl()->is_wrapped_number() || (t.dim() == 0 && t.device().is_cpu());
+    at::ScalarType dtype = iter.common_dtype();
+    at::ScalarType accum = reduce_accumulate_dtype(dtype);
+    DeviceContext* device = get_device_context(iter.output());
+
+    OperandSource a_source = operand_source(iter, 1);
+    OperandSource b_source = scalar.has_value() ? OperandSource::SCALAR : operand_source(iter, 2);
+    int a_arg = a_source == OperandSource::TENSOR ? 1 : -1;
+    int b_arg = b_source == OperandSource::TENSOR ? 2 : -1;
+    bool int_div = is_integer_division(op, dtype);
+
+    IterLayout layout(iter, {a_arg, b_arg, 0}, dtype, get_dtype_vec_size(dtype));
+
+    kernels::Binary::Spec spec{
+        .OP = op,
+        .IS_CONTIG = layout.contiguous,
+        .NDIM = layout.ndim,
+        .WG_x = layout.workgroup_size,
+        .A_SOURCE = a_source,
+        .B_SOURCE = b_source,
+        .IS_BOOL = dtype == at::kBool,
+        .INT_DIV = int_div,
+    };
+
+    at::Scalar a_scalar = a_source == OperandSource::SCALAR ? iter.tensor(1).item() : at::Scalar(0);
+    at::Scalar b_scalar = scalar.has_value() ? *scalar : b_source == OperandSource::SCALAR ? iter.tensor(2).item() : at::Scalar(0);
+    BinaryParams p = int_div ? division_by_zero(dtype) : params;
+
+    Bindings io;
+    kernels::Binary::Push push{
+        .tensor_a = a_source == OperandSource::SCALAR ? 0 : bind_iter_operand(io, iter, 1),
+        .tensor_b = b_source == OperandSource::SCALAR ? 0 : bind_iter_operand(io, iter, 2),
+        .tensor_out = bind_iter_operand(io, iter, 0),
+        .metadata = layout.metadata(),
+        .numel = layout.numel,
+        .scalar_a = PushScalar{a_scalar, accum, true},
+        .scalar_b = PushScalar{b_scalar, accum, true},
+        .p0 = PushScalar{p.p0, accum},
+        .p1 = PushScalar{p.p1, accum},
+        .p2 = PushScalar{p.p2, accum},
+    };
+
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::BINARY, dtype}, device->default_subgroup_size, spec, push, io, layout.groups);
 }
 
-std::optional<at::Tensor> dispatch_binary_shader(
-    const at::Tensor& self,
-    const at::Tensor& other,
-    const at::Scalar& scalar,
-    const at::Scalar& alpha,
-    BinaryOp operation,
-    c10::ScalarType promoted_type)
+void dispatch_ternary_shader(at::TensorIteratorBase& iter, TernaryOp op, const at::Scalar& value)
 {
-    DeviceContext* device = get_device_context(self);
-    if (!can_dispatch(device, torchvulkan::Kernel::BINARY, promoted_type)) return std::nullopt;
+    at::ScalarType dtype = iter.common_dtype();
+    at::ScalarType accum = reduce_accumulate_dtype(dtype);
+    DeviceContext* device = get_device_context(iter.output());
 
-    bool use_scalar = !other.defined();
-    at::Tensor a = self.to(promoted_type);
-    at::Tensor b = use_scalar ? at::Tensor() : other.to(a.options());
+    OperandSource sources[3];
+    int args[3];
+    for (int i = 0; i < 3; i++) {
+        sources[i] = operand_source(iter, i + 1);
+        args[i] = sources[i] == OperandSource::TENSOR ? i + 1 : -1;
+    }
+    IterLayout layout(iter, {args[0], args[1], args[2], 0}, dtype);
 
-    at::Tensor target = OutputTarget::take(promoted_type, use_scalar ? a.sizes() : at::IntArrayRef(at::infer_size(a.sizes(), b.sizes())), {a, b});
-    // with a scalar the CPU's iterator also holds the 0-dim scalar, which makes a dense output take self's strides
-    // exactly (size-1 dims included): allocated so here
-    if (!target.defined() && use_scalar && a.is_non_overlapping_and_dense()) target = at::empty_strided(a.sizes(), a.strides(), a.options());
-    at::TensorIteratorConfig config;
-    config.set_check_mem_overlap(true).add_output(target).add_const_input(a);
-    if (!use_scalar) config.add_const_input(b);
-    at::TensorIterator iter = config.build();
+    kernels::Ternary::Spec spec{
+        .OP = op,
+        .IS_CONTIG = layout.contiguous,
+        .NDIM = layout.ndim,
+        .WG_x = layout.workgroup_size,
+        .A_SOURCE = sources[0],
+        .B_SOURCE = sources[1],
+        .C_SOURCE = sources[2],
+    };
 
-    at::Tensor out = iter.output();
-    uint64_t numel = iter.numel();
-    if (numel == 0) return out;
+    Bindings io;
+    auto operand = [&](int i) { return sources[i] == OperandSource::SCALAR ? 0 : bind_iter_operand(io, iter, i + 1); };
+    auto scalar = [&](int i) { return PushScalar{sources[i] == OperandSource::SCALAR ? iter.tensor(i + 1).item() : at::Scalar(0), accum, true}; };
+    kernels::Ternary::Push push{
+        .tensor_a = operand(0),
+        .tensor_b = operand(1),
+        .tensor_c = operand(2),
+        .tensor_out = bind_iter_operand(io, iter, 0),
+        .metadata = layout.metadata(),
+        .numel = layout.numel,
+        .scalar_a = scalar(0),
+        .scalar_b = scalar(1),
+        .scalar_c = scalar(2),
+        .value = PushScalar{value, accum},
+    };
 
-    int32_t out_dims = static_cast<int32_t>(iter.ndim());
-    if (out_dims > MAX_DIMS || !fits_32bit_indexing(iter)) return std::nullopt;
-
-    uint32_t vecSize = get_dtype_vec_size(promoted_type);
-    uint32_t workgroupSizeX = get_dtype_workgroup_size(promoted_type, vecSize, device);
-    uint32_t contiguous = iter.is_contiguous() ? 1 : 0;
-    uint32_t has_alpha = (alpha.toDouble() != 1.0) ? 1u : 0u;
-
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(operation))
-       .push(contiguous)
-       .push(use_scalar ? 1u : 0u)
-       .push(out_dims)
-       .push(workgroupSizeX)
-       .push(has_alpha);
-
-    MetadataBuilder metadataBuilder = get_iter_metadata(iter, {1, use_scalar ? -1 : 2, 0});
-    Metadata metadata = metadataBuilder.build();
-
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(a))
-       .push(use_scalar ? uint64_t(0) : get_tensor_address(b))
-       .push(get_output_address(out))
-       .push_metadata(contiguous ? nullptr : &metadata)
-       .push(numel)
-       .push_scalar(alpha, promoted_type)
-       .push_operand_scalar(use_scalar ? scalar : at::Scalar(0), promoted_type);
-
-    std::vector<at::Tensor> reads = {a};
-    if (!use_scalar) reads.push_back(b);
-
-    uint64_t threads = contiguous ? (numel + (vecSize - 1)) / vecSize : numel;
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::BINARY, promoted_type},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ {out},
-        get_group_count(threads, workgroupSizeX), 1, 1
-    );
-
-    return out;
-}
-
-bool fits_dtype(const at::Scalar& s, at::ScalarType dtype)
-{
-    if (s.isComplex() || !s.isFloatingPoint()) return true;
-    double v = s.toDouble();
-    if (!std::isfinite(v)) return true;
-    return std::abs(v) <= get_dtype_limits(dtype).second;
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::TERNARY, dtype}, device->default_subgroup_size, spec, push, io, layout.groups);
 }
 
 torchvulkan::ComplexParts complex_pow(const torchvulkan::ComplexParts& base, const torchvulkan::ComplexParts& exponent)
 {
-    return torchvulkan::complex_exp(torchvulkan::complex_mul(torchvulkan::complex_log(base), exponent));  // base first: broadcast errors name it as a
+    return torchvulkan::complex_exp(torchvulkan::complex_mul(torchvulkan::complex_log(base), exponent));
 }
 
 std::optional<torchvulkan::ComplexParts> complex_pow_scalar(const torchvulkan::ComplexParts& z, const at::Scalar& exponent)
@@ -158,741 +212,207 @@ std::optional<torchvulkan::ComplexParts> complex_pow_scalar(const torchvulkan::C
     return std::nullopt;
 }
 
-std::optional<at::Tensor> complex_binary(
-    const at::Tensor& self,
-    const at::Tensor& other,
-    const at::Scalar* scalar,
-    const at::Scalar& alpha,
-    BinaryOp op,
-    at::ScalarType promoted)
+torchvulkan::ComplexParts complex_operand(const at::TensorIteratorBase& iter, int arg, at::ScalarType real)
 {
-    if (!at::isComplexType(promoted)) return std::nullopt;
-    bool supported = op == BinaryOp::ADD || op == BinaryOp::SUB || op == BinaryOp::RSUB || op == BinaryOp::MUL || op == BinaryOp::DIV ||
-                     op == BinaryOp::POW || op == BinaryOp::RPOW || op == BinaryOp::LOGADDEXP;
-    if (!supported) return std::nullopt;
+    if (iter.is_cpu_scalar(arg)) {
+        return torchvulkan::complex_scalar_parts(iter.tensor(arg).item(), at::empty({}, iter.output().options().dtype(real)));
+    }
+    torchvulkan::ComplexParts p = torchvulkan::complex_parts(iter.tensor(arg));
+    return {p.re.to(real), p.im.to(real)};
+}
 
-    at::ScalarType real = c10::toRealValueType(promoted == at::kComplexHalf ? at::kComplexFloat : promoted);
-    auto parts_of = [real](const at::Tensor& t) {
-        torchvulkan::ComplexParts p = torchvulkan::complex_parts(t);
-        return torchvulkan::ComplexParts{p.re.to(real), p.im.to(real)};
-    };
-    torchvulkan::ComplexParts a = parts_of(self);
-    torchvulkan::ComplexParts b = scalar != nullptr ? torchvulkan::complex_scalar_parts(*scalar, a.re) : parts_of(other);
-    bool scaled = op == BinaryOp::SUB || op == BinaryOp::RSUB ||
-                  (alpha.isComplex() ? alpha.toComplexDouble() != c10::complex<double>(1.0) : alpha.toDouble() != 1.0);
-    torchvulkan::ComplexParts alpha_parts = scaled ? torchvulkan::complex_scalar_parts(alpha, a.re) : torchvulkan::ComplexParts{};
+bool has_complex(BinaryOp op)
+{
+    return op == BinaryOp::ADD || op == BinaryOp::MUL || op == BinaryOp::DIV || op == BinaryOp::POW || op == BinaryOp::LOGADDEXP || op == BinaryOp::LERP;
+}
 
+void complex_binary(at::TensorIteratorBase& iter, BinaryOp op, const std::optional<at::Scalar>& scalar, const at::Scalar& p0)
+{
+    if (iter.numel() == 0) return;
+    at::ScalarType dtype = iter.common_dtype();
+    if (op == BinaryOp::LERP) {
+        at::Tensor start = iter.tensor(1).to(dtype);
+        at::Tensor end = iter.tensor(2).to(dtype);
+        at::Tensor diff = at::sub(end, start);
+        c10::complex<double> w = p0.toComplexDouble();
+        iter_output(iter).copy_(std::abs(w) < 0.5 ? at::add(start, diff, p0) : at::sub(end, diff, c10::complex<double>(1.0) - w));
+        return;
+    }
+
+    at::ScalarType real = c10::toRealValueType(dtype == at::kComplexHalf ? at::kComplexFloat : dtype);
+    torchvulkan::ComplexParts a = complex_operand(iter, 1, real);
+    torchvulkan::ComplexParts b = scalar.has_value() ? torchvulkan::complex_scalar_parts(*scalar, a.re) : complex_operand(iter, 2, real);
     torchvulkan::ComplexParts r;
     switch (op) {
         case BinaryOp::ADD:
-        case BinaryOp::SUB: {
-            if (scaled) b = torchvulkan::complex_mul(b, alpha_parts);
-            r = op == BinaryOp::ADD ? torchvulkan::ComplexParts{at::add(a.re, b.re), at::add(a.im, b.im)} : torchvulkan::ComplexParts{at::sub(a.re, b.re), at::sub(a.im, b.im)};
+            if (p0.toComplexDouble() != c10::complex<double>(1.0)) b = torchvulkan::complex_mul(b, torchvulkan::complex_scalar_parts(p0, a.re));
+            r = {at::add(a.re, b.re), at::add(a.im, b.im)};
             break;
-        }
-        case BinaryOp::RSUB: {
-            if (scaled) a = torchvulkan::complex_mul(a, alpha_parts);
-            r = {at::sub(b.re, a.re), at::sub(b.im, a.im)};
-            break;
-        }
         case BinaryOp::MUL: r = torchvulkan::complex_mul(a, b); break;
         case BinaryOp::DIV: r = torchvulkan::complex_div(a, b); break;
         case BinaryOp::POW: {
-            std::optional<torchvulkan::ComplexParts> shortcut = scalar != nullptr ? complex_pow_scalar(a, *scalar) : std::nullopt;
+            std::optional<at::Scalar> exponent = scalar;
+            if (!exponent.has_value() && iter.is_cpu_scalar(2)) exponent = iter.tensor(2).item();
+            std::optional<torchvulkan::ComplexParts> shortcut = exponent.has_value() ? complex_pow_scalar(a, *exponent) : std::nullopt;
             r = shortcut.has_value() ? *shortcut : complex_pow(a, b);
             break;
         }
-        case BinaryOp::LOGADDEXP: r = torchvulkan::complex_logaddexp(a, b); break;
-        default: r = complex_pow(b, a); break;  // RPOW: scalar ** self
+        default: r = torchvulkan::complex_logaddexp(a, b); break;
     }
-    return torchvulkan::complex_from(r, promoted);
+    iter_output(iter).copy_(torchvulkan::complex_from(r, dtype));
 }
 
-at::Tensor binary_op_vulkan(
-    const at::Tensor& self_, 
-    const at::Scalar& other, 
-    const at::Scalar& alpha, 
-    BinaryOp operation, 
-    const std::function<at::Tensor(const at::Tensor&, const at::Scalar&)>& fallback)
+bool has_complex(TernaryOp op) { return op != TernaryOp::CLAMP; }
+
+void complex_ternary(at::TensorIteratorBase& iter, TernaryOp op, const at::Scalar& value)
 {
-    // a bool result computes on the raw bytes; other dtypes cast (and so normalize) bools on the way in
-    at::Tensor self = at::result_type(self_, other) == at::kBool ? normalize_bool(self_) : self_;
-    at::ScalarType promoted = at::result_type(self, other);
-    // the shader takes scalars in the tensor's dtype: one that half or bfloat16 can't hold computes in float32, as the CPU's opmath does
-    if (is_low_prec(promoted) && (!fits_dtype(other, promoted) || !fits_dtype(alpha, promoted))) {
-        return binary_op_vulkan(self.to(at::kFloat), other, alpha, operation, fallback).to(promoted);
+    if (iter.numel() == 0) return;
+    const at::Tensor& a = iter.tensor(1);
+    const at::Tensor& b = iter.tensor(2);
+    const at::Tensor& c = iter.tensor(3);
+    at::Tensor r;
+    if (op == TernaryOp::ADDCMUL) r = at::add(a, at::mul(b, c), value);
+    else if (op == TernaryOp::ADDCDIV) r = at::add(a, at::div(b, c), value);
+    else {
+        at::Tensor diff = at::sub(b, a);
+        r = at::where(at::lt(at::abs(c), 0.5), at::add(a, at::mul(c, diff)), at::sub(b, at::mul(diff, at::rsub(c, 1))));
     }
-    std::optional<at::Tensor> out = complex_binary(self, at::Tensor(), &other, alpha, operation, promoted);
-    if (!out.has_value()) out = dispatch_binary_shader(self, at::Tensor(), other, alpha, operation, promoted);
-    if (out.has_value()) return *out;
-
-    TORCHVULKAN_FALLBACK("A binary op on ", self.scalar_type(), " can't run on the Vulkan device. Falling back to CPU.");
-    return fallback(self.cpu(), other).to(self.device());
+    iter_output(iter).copy_(r);
 }
 
-at::Tensor binary_op_vulkan(
-    const at::Tensor& self_, 
-    const at::Tensor& other_, 
-    const at::Scalar& alpha, 
-    BinaryOp operation, 
-    const std::function<at::Tensor(const at::Tensor&, const at::Tensor&)>& fallback)
+template <typename Stub, typename... Args>
+void binary_kernel(at::TensorIteratorBase& iter, BinaryOp op, Dtypes dtypes, const std::optional<at::Scalar>& scalar, const BinaryParams& params, Stub& stub,
+    const Args&... args)
 {
-    bool bool_result = at::result_type(self_, other_) == at::kBool;
-    at::Tensor self = bool_result ? normalize_bool(self_) : self_, other = bool_result ? normalize_bool(other_) : other_;
-    if (is_cpu_scalar(other) && self.device().type() == c10::DeviceType::PrivateUse1) 
-    {
-        return binary_op_vulkan(
-            self, other.item(), alpha, operation,
-            [&fallback, &other](const at::Tensor& a, const at::Scalar&) { return fallback(a, other); }
-        );
-    }
-
-    if (self.device() != other.device() && !is_cpu_scalar(self) && !is_cpu_scalar(other)) {
-        const at::Tensor& on_vulkan = self.device().type() == c10::DeviceType::PrivateUse1 ? self : other;
-        const at::Tensor& elsewhere = self.device().type() == c10::DeviceType::PrivateUse1 ? other : self;
-        TORCH_CHECK(false, "Expected all tensors to be on the same device, but found at least two devices, ", on_vulkan.device(), " and ",
-            elsewhere.device(), "!");
-    }
-    at::Tensor lhs = is_cpu_scalar(self) ? self.to(other.device()) : self;
-    at::Tensor rhs = other.device() == lhs.device() ? other : other.to(lhs.device());
-
-    std::optional<at::Tensor> out = complex_binary(lhs, rhs, nullptr, alpha, operation, at::result_type(self, other));
-    if (!out.has_value()) out = dispatch_binary_shader(lhs, rhs, at::Scalar(0), alpha, operation, at::result_type(self, other));
-    if (out.has_value()) return *out;
-
-    TORCHVULKAN_FALLBACK("A binary op on ", at::result_type(self, other), " can't run on the Vulkan device. Falling back to CPU.");
-    return fallback(lhs.cpu(), rhs.cpu()).to(lhs.device());
+    if (at::isComplexType(iter.common_dtype()) && has_complex(op)) return complex_binary(iter, op, scalar, params.p0);
+    auto dispatch = [&](at::TensorIteratorBase& sub) { dispatch_binary_shader(sub, op, scalar, params); };
+    run_elementwise(iter, torchvulkan::Kernel::BINARY, dtypes, ScalarOperands::ANY, dispatch, stub, args...);
 }
 
-} // namespace
-
-at::Tensor torchvulkan::add_vulkan(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) 
-{    
-    alpha_check(at::result_type(self, other), alpha);
-    if (self.scalar_type() == at::kBool) {
-        if (alpha.to<bool>() == false) return self.clone();
-        return binary_op_vulkan(self, other, alpha, BinaryOp::MAX, [alpha](const at::Tensor& a, const at::Tensor& b) { return at::add(a, b, alpha); });
-    }
-    return binary_op_vulkan(self, other, alpha, BinaryOp::ADD, [alpha](const at::Tensor& a, const at::Tensor& b) { return at::add(a, b, alpha); });
-}
-
-at::Tensor torchvulkan::multiply_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::MUL, [](const at::Tensor& a, const at::Tensor& b) { return at::mul(a, b); });
-}
-
-at::Tensor torchvulkan::divide_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    at::Tensor self_vulkan = self;
-    at::Tensor other_vulkan = other;
-
-    // true division of integers gives the default dtype
-    if (!self.is_floating_point() && !other.is_floating_point() && !self.is_complex() && !other.is_complex()) {
-        self_vulkan = promote_to_float(self);
-        other_vulkan = promote_to_float(other);
-    }
-
-    return binary_op_vulkan(self_vulkan, other_vulkan, (int)1, BinaryOp::DIV, [](const at::Tensor& a, const at::Tensor& b) { return at::div(a, b); });
-}
-
-at::Tensor torchvulkan::divide_scalar_vulkan(const at::Tensor& self, const at::Scalar& other) {
-    at::Tensor self_vulkan = self;
-
-    if (at::isIntegralType(self.scalar_type(), /* includeBool = */ true)) self_vulkan = promote_to_float(self);
-
-    return binary_op_vulkan(self_vulkan, other, (int)1, BinaryOp::DIV, [](const at::Tensor& a, const at::Scalar& b) { return at::div(a, b); });
-}
-
-namespace {
-
-at::Tensor add_scalar_vulkan(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) 
+template <typename Stub, typename... Args>
+void ternary_kernel(at::TensorIteratorBase& iter, TernaryOp op, Dtypes dtypes, const at::Scalar& value, Stub& stub, const Args&... args)
 {
-    alpha_check(at::result_type(self, other), alpha);
-    if (self.scalar_type() == at::kBool) {
-        if (alpha.to<bool>() == false) return self.clone();
-        return binary_op_vulkan(self, other, alpha, BinaryOp::MAX, [alpha](const at::Tensor& a, const at::Scalar& b) { return at::add(a, b, alpha); });
-    }
-    return binary_op_vulkan(self, other, alpha, BinaryOp::ADD, [alpha](const at::Tensor& a, const at::Scalar& b) { return at::add(a, b, alpha); });
+    if (at::isComplexType(iter.common_dtype()) && has_complex(op)) return complex_ternary(iter, op, value);
+    auto dispatch = [&](at::TensorIteratorBase& sub) { dispatch_ternary_shader(sub, op, value); };
+    run_elementwise(iter, torchvulkan::Kernel::TERNARY, dtypes, ScalarOperands::ANY, dispatch, stub, args...);
 }
 
-// an in-place op writes self, so a CPU self (even 0-dim) can't take a vulkan result
-void check_inplace_device(const at::Tensor& self, const at::Tensor& other)
+void add_kernel(at::TensorIteratorBase& iter, const at::Scalar& alpha)
 {
-    TORCH_CHECK(self.device() == other.device() || other.device().is_cpu(), "Expected all tensors to be on the same device, but found at least two devices, ",
-        other.device(), " and ", self.device(), "!");
+    binary_kernel(iter, BinaryOp::ADD, Dtypes::ALL, std::nullopt, {alpha}, at::native::add_stub, alpha);
 }
 
-void sub_check(at::ScalarType a, at::ScalarType b)
+void mul_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::MUL, Dtypes::ALL, std::nullopt, {}, at::native::mul_stub); }
+
+void div_true_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::DIV, Dtypes::FLOATING, std::nullopt, {}, at::native::div_true_stub); }
+
+void div_trunc_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::DIV_TRUNC, Dtypes::NO_BOOL, std::nullopt, {}, at::native::div_trunc_stub); }
+
+void div_floor_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::DIV_FLOOR, Dtypes::NO_BOOL, std::nullopt, {}, at::native::div_floor_stub); }
+
+void maximum_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::MAXIMUM, Dtypes::ALL, std::nullopt, {}, at::native::maximum_stub); }
+
+void minimum_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::MINIMUM, Dtypes::ALL, std::nullopt, {}, at::native::minimum_stub); }
+
+void fmax_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::FMAX, Dtypes::ALL, std::nullopt, {}, at::native::fmax_stub); }
+
+void fmin_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::FMIN, Dtypes::ALL, std::nullopt, {}, at::native::fmin_stub); }
+
+void pow_tensor_tensor_kernel(at::TensorIteratorBase& iter)
 {
-    TORCH_CHECK_NOT_IMPLEMENTED(a != at::kBool || b != at::kBool,
-        "Subtraction, the `-` operator, with two bool tensors is not supported. Use the `^` or `logical_xor()` operator instead.");
-    TORCH_CHECK_NOT_IMPLEMENTED(a != at::kBool && b != at::kBool,
-        "Subtraction, the `-` operator, with a bool tensor is not supported. If you are trying to invert a mask, use the `~` or `logical_not()` operator instead.");
+    binary_kernel(iter, BinaryOp::POW, Dtypes::NO_BOOL, std::nullopt, {}, at::native::pow_tensor_tensor_stub);
 }
 
-at::Tensor subtract_vulkan(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
-    sub_check(self.scalar_type(), other.scalar_type());
-    alpha_check(at::result_type(self, other), alpha);
-    return binary_op_vulkan(self, other, alpha, BinaryOp::SUB, [alpha](const at::Tensor& a, const at::Tensor& b) { return at::sub(a, b, alpha); });
-}
-
-at::Tensor subtract_scalar_vulkan(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
-    sub_check(self.scalar_type(), other.isBoolean() ? at::kBool : at::kLong);
-    alpha_check(at::result_type(self, other), alpha);
-    return binary_op_vulkan(self, other, alpha, BinaryOp::SUB, [alpha](const at::Tensor& a, const at::Scalar& b) { return at::sub(a, b, alpha); });
-}
-
-at::Tensor rsub_scalar_vulkan(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
-    sub_check(self.scalar_type(), other.isBoolean() ? at::kBool : at::kLong);
-    alpha_check(at::result_type(self, other), alpha);
-    return binary_op_vulkan(self, other, alpha, BinaryOp::RSUB, [alpha](const at::Tensor& a, const at::Scalar& b) { return at::rsub(a, b, alpha); });
-}
-
-at::Tensor multiply_scalar_vulkan(const at::Tensor& self, const at::Scalar& other) {
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::MUL, [](const at::Tensor& a, const at::Scalar& b) { return at::mul(a, b); });
-}
-
-at::Tensor maximum_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    TORCH_CHECK_TYPE(!self.is_complex() && !other.is_complex(), "maximum not implemented for complex tensors.");
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::MAX, [](const at::Tensor& a, const at::Tensor& b) { return at::max(a, b); });
-}
-
-at::Tensor minimum_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    TORCH_CHECK_TYPE(!self.is_complex() && !other.is_complex(), "minimum not implemented for complex tensors.");
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::MIN, [](const at::Tensor& a, const at::Tensor& b) { return at::min(a, b); });
-}
-
-at::Tensor pow_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::POW, [](const at::Tensor& a, const at::Tensor& b) { return at::pow(a, b); });
-}
-
-at::Tensor pow_tensor_scalar_vulkan(const at::Tensor& self, const at::Scalar& other) {
-    TORCH_CHECK(!at::isIntegralType(self.scalar_type(), /*includeBool=*/true) || !other.isIntegral(/*includeBool=*/true) || other.toLong() >= 0,
-        "Integers to negative integer powers are not allowed.");
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::POW, [](const at::Tensor& a, const at::Scalar& b) { return at::pow(a, b); });
-}
-
-at::Tensor pow_scalar_vulkan(const at::Scalar& self, const at::Tensor& other) {
-    return binary_op_vulkan(other, self, (int)1, BinaryOp::RPOW, [](const at::Tensor& a, const at::Scalar& b) { return at::pow(b, a); });
-}
-
-at::Tensor atan2_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    at::Tensor self_vulkan = self;
-    at::Tensor other_vulkan = other;
-
-    if (!self.is_floating_point() && !other.is_floating_point() && !self.is_complex() && !other.is_complex()) {
-        self_vulkan = self.to(c10::kFloat);
-        other_vulkan = other.to(c10::kFloat);
-    }
-
-    return binary_op_vulkan(self_vulkan, other_vulkan, (int)1, BinaryOp::ATAN2, [](const at::Tensor& a, const at::Tensor& b) { return at::atan2(a, b); });
-}
-
-at::Tensor threshold_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& threshold) {
-    return binary_op_vulkan(grad_output, self, threshold, BinaryOp::THRESHOLD_BACKWARD, [threshold](const at::Tensor& a, const at::Tensor& b) { return at::threshold_backward(a, b, threshold); });
-}
-
-at::Tensor gelu_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, std::string_view approximate) {
-    auto fallback = [approximate](const at::Tensor& a, const at::Tensor& b) { return at::gelu_backward(a, b, approximate); };
-    if (!self.is_floating_point() || (approximate != "none" && approximate != "tanh")) return fallback(grad_output.cpu(), self.cpu()).to(self.device());
-    return binary_op_vulkan(grad_output, self, (int)1, approximate == "tanh" ? BinaryOp::GELU_TANH_BACKWARD : BinaryOp::GELU_BACKWARD, fallback);
-}
-
-at::Tensor fmax_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    TORCH_CHECK_TYPE(!self.is_complex() && !other.is_complex(), "fmax not implemented for complex tensors.");
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::FMAX, [](const at::Tensor& a, const at::Tensor& b) { return at::fmax(a, b); });
-}
-
-at::Tensor fmin_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    TORCH_CHECK_TYPE(!self.is_complex() && !other.is_complex(), "fmin not implemented for complex tensors.");
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::FMIN, [](const at::Tensor& a, const at::Tensor& b) { return at::fmin(a, b); });
-}
-
-// an integer divided by zero gives all bits set (as CUDA): 32 of them for int64, so 2^32 - 1 for non-negative x and -1 otherwise
-at::Tensor integer_by_zero(const at::Tensor& self, const at::Tensor& other, const at::Tensor& result)
+void pow_tensor_scalar_kernel(at::TensorIteratorBase& iter, const at::Scalar& exponent)
 {
-    if (!at::isIntegralType(result.scalar_type(), /*includeBool=*/false)) return result;
-    at::Tensor pattern = result.scalar_type() == at::kLong
-        ? at::where(at::ge(self, 0), at::full_like(result, 4294967295LL), at::full_like(result, -1))
-        : at::full_like(result, result.scalar_type() == at::kByte ? 255 : -1);
-    return at::where(at::eq(other, 0), pattern, result);
+    binary_kernel(iter, BinaryOp::POW, Dtypes::NO_BOOL, exponent, {}, at::native::pow_tensor_scalar_stub, exponent);
 }
 
-at::Tensor fmod_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    at::Tensor r = binary_op_vulkan(self, other, (int)1, BinaryOp::FMOD, [](const at::Tensor& a, const at::Tensor& b) { return at::fmod(a, b); });
-    return integer_by_zero(self, other, r);
-}
+void atan2_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::ATAN2, Dtypes::FLOATING, std::nullopt, {}, at::native::atan2_stub); }
 
-at::Tensor fmod_scalar_vulkan(const at::Tensor& self, const at::Scalar& other) {
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::FMOD, [](const at::Tensor& a, const at::Scalar& b) { return at::fmod(a, b); });
-}
+void fmod_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::FMOD, Dtypes::NO_BOOL, std::nullopt, {}, at::native::fmod_stub); }
 
-at::Tensor remainder_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    at::Tensor r = binary_op_vulkan(self, other, (int)1, BinaryOp::REMAINDER, [](const at::Tensor& a, const at::Tensor& b) { return at::remainder(a, b); });
-    return integer_by_zero(self, other, r);
-}
+void remainder_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::REMAINDER, Dtypes::NO_BOOL, std::nullopt, {}, at::native::remainder_stub); }
 
-at::Tensor remainder_scalar_vulkan(const at::Tensor& self, const at::Scalar& other) {
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::REMAINDER, [](const at::Tensor& a, const at::Scalar& b) { return at::remainder(a, b); });
-}
+void hypot_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::HYPOT, Dtypes::FLOATING, std::nullopt, {}, at::native::hypot_stub); }
 
-at::Tensor hypot_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    at::Tensor a = self, b = other;
-    if (!self.is_floating_point() && !other.is_floating_point()) {
-        a = self.to(c10::kFloat);
-        b = other.to(c10::kFloat);
-    }
-    return binary_op_vulkan(a, b, (int)1, BinaryOp::HYPOT, [](const at::Tensor& x, const at::Tensor& y) { return at::hypot(x, y); });
-}
+void xlogy_kernel(at::TensorIteratorBase& iter) { binary_kernel(iter, BinaryOp::XLOGY, Dtypes::FLOATING, std::nullopt, {}, at::native::xlogy_stub); }
 
-at::Tensor xlogy_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    at::Tensor a = self, b = other;
-    if (!self.is_floating_point() && !other.is_floating_point()) {
-        a = self.to(c10::kFloat);
-        b = other.to(c10::kFloat);
-    }
-    return binary_op_vulkan(a, b, (int)1, BinaryOp::XLOGY, [](const at::Tensor& x, const at::Tensor& y) { return at::xlogy(x, y); });
-}
-
-at::Tensor logaddexp_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::LOGADDEXP, [](const at::Tensor& a, const at::Tensor& b) { return at::logaddexp(a, b); });
-}
-
-at::Tensor logaddexp2_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::LOGADDEXP2, [](const at::Tensor& a, const at::Tensor& b) { return at::logaddexp2(a, b); });
-}
-
-// an integer bound outside an integer tensor's range saturates to it (clamp_min(uint8, -1) leaves the tensor alone)
-// torch's prepare_clamp_bound: an integral bound past the dtype's range on the side it can't reach changes nothing and
-// is dropped; on the other side every element would be unrepresentable, which raises
-std::optional<at::Scalar> clamp_bound(at::ScalarType dtype, const at::Scalar& bound, bool lower)
+void logaddexp_kernel(at::TensorIteratorBase& iter)
 {
-    if (!at::isIntegralType(dtype, /*includeBool=*/false)) return bound;
-    int64_t lowest = 0;
-    uint64_t highest = 0;
-    switch (dtype) {
-        case at::kByte: highest = std::numeric_limits<uint8_t>::max(); break;
-        case at::kUInt16: highest = std::numeric_limits<uint16_t>::max(); break;
-        case at::kUInt32: highest = std::numeric_limits<uint32_t>::max(); break;
-        case at::kUInt64: highest = std::numeric_limits<uint64_t>::max(); break;
-        case at::kChar: lowest = std::numeric_limits<int8_t>::lowest(); highest = std::numeric_limits<int8_t>::max(); break;
-        case at::kShort: lowest = std::numeric_limits<int16_t>::lowest(); highest = std::numeric_limits<int16_t>::max(); break;
-        case at::kInt: lowest = std::numeric_limits<int32_t>::lowest(); highest = std::numeric_limits<int32_t>::max(); break;
-        default: lowest = std::numeric_limits<int64_t>::lowest(); highest = std::numeric_limits<int64_t>::max(); break;
-    }
-    bool below = false, above = false;
-    if (bound.isFloatingPoint()) {
-        double v = bound.toDouble();
-        below = v < static_cast<double>(lowest);
-        above = v > static_cast<double>(highest);
-    } else if (bound.type() == at::ScalarType::UInt64) {
-        above = bound.toUInt64() > highest;
-    } else {
-        int64_t v = bound.toLong();
-        below = v < lowest;
-        above = v > 0 && static_cast<uint64_t>(v) > highest;
-    }
-    if (!below && !above) return bound;
-    TORCH_CHECK(lower ? below : above, "Clamp ", lower ? "min" : "max", " value ", bound.toDouble(), " is outside the representable range of ", dtype);
-    return std::nullopt;
+    binary_kernel(iter, BinaryOp::LOGADDEXP, Dtypes::FLOATING, std::nullopt, {}, at::native::logaddexp_stub);
 }
 
-at::Tensor clamp_min_scalar_vulkan(const at::Tensor& self, const at::Scalar& min) {
-    std::optional<at::Scalar> bound = clamp_bound(at::result_type(self, min), min, /*lower=*/true);
-    if (!bound.has_value()) return self.clone();
-    return binary_op_vulkan(self, *bound, (int)1, BinaryOp::MAX, [](const at::Tensor& a, const at::Scalar& b) { return at::clamp_min(a, b); });
-}
-
-at::Tensor clamp_max_scalar_vulkan(const at::Tensor& self, const at::Scalar& max) {
-    std::optional<at::Scalar> bound = clamp_bound(at::result_type(self, max), max, /*lower=*/false);
-    if (!bound.has_value()) return self.clone();
-    return binary_op_vulkan(self, *bound, (int)1, BinaryOp::MIN, [](const at::Tensor& a, const at::Scalar& b) { return at::clamp_max(a, b); });
-}
-
-at::Tensor clamp_min_tensor_vulkan(const at::Tensor& self, const at::Tensor& min) {
-    return maximum_vulkan(self, min);
-}
-
-at::Tensor clamp_max_tensor_vulkan(const at::Tensor& self, const at::Tensor& max) {
-    return minimum_vulkan(self, max);
-}
-
-at::Tensor clamp_scalar_vulkan(const at::Tensor& self, const c10::optional<at::Scalar>& min, const c10::optional<at::Scalar>& max) {
-    TORCH_CHECK(min.has_value() || max.has_value(), "torch.clamp: At least one of 'min' or 'max' must not be None");
-    at::ScalarType dtype = self.scalar_type();
-    if (min.has_value()) dtype = at::promote_types(dtype, at::result_type(self, *min));
-    if (max.has_value()) dtype = at::promote_types(dtype, at::result_type(self, *max));
-    // Both scalar bounds fit in the existing binary push constants: alpha is
-    // the lower bound and scalar_value the upper bound. One dispatch also lets
-    // out=/in-place callers keep their output target through the whole clamp.
-    if (min.has_value() && max.has_value() && dtype != at::kBool && !at::isComplexType(dtype) &&
-        (!is_low_prec(dtype) || (fits_dtype(*min, dtype) && fits_dtype(*max, dtype)))) {
-        auto lower = clamp_bound(dtype, *min, /*lower=*/true);
-        auto upper = clamp_bound(dtype, *max, /*lower=*/false);
-        if (lower.has_value() && upper.has_value()) {
-            auto out = dispatch_binary_shader(self, at::Tensor(), *upper, *lower, BinaryOp::CLAMP, dtype);
-            if (out.has_value()) return *out;
-        }
-    }
-    at::Tensor result = self.to(dtype);
-    if (min.has_value()) result = clamp_min_scalar_vulkan(result, *min);
-    if (max.has_value()) result = clamp_max_scalar_vulkan(result, *max);
-    return result;
-}
-
-at::Tensor clamp_tensor_vulkan(const at::Tensor& self, const c10::optional<at::Tensor>& min, const c10::optional<at::Tensor>& max) {
-    bool has_min = min.has_value() && min->defined();
-    bool has_max = max.has_value() && max->defined();
-    TORCH_CHECK(has_min || has_max, "torch.clamp: At least one of 'min' or 'max' must not be None");
-    // one promotion over self and both bounds, as the CPU (not max in self's dtype, then min)
-    at::native::ResultTypeState state = at::native::update_result_type_state(self, at::native::ResultTypeState{});
-    if (has_min) state = at::native::update_result_type_state(*min, state);
-    if (has_max) state = at::native::update_result_type_state(*max, state);
-    at::ScalarType dtype = at::native::result_type(state);
-    at::Tensor result = self.to(dtype);
-    if (has_min) result = maximum_vulkan(result, min->to(dtype));
-    if (has_max) result = minimum_vulkan(result, max->to(dtype));
-    return result;
-}
-
-at::Tensor& clamp_min_out_vulkan(const at::Tensor& self, const at::Scalar& min, at::Tensor& out) {
-    return fill_out(out, [&] { return clamp_min_scalar_vulkan(self, min); });
-}
-
-at::Tensor& clamp_max_out_vulkan(const at::Tensor& self, const at::Scalar& max, at::Tensor& out) {
-    return fill_out(out, [&] { return clamp_max_scalar_vulkan(self, max); });
-}
-
-at::Tensor& clamp_min_tensor_out_vulkan(const at::Tensor& self, const at::Tensor& min, at::Tensor& out) {
-    return fill_out(out, [&] { return clamp_min_tensor_vulkan(self, min); });
-}
-
-at::Tensor& clamp_max_tensor_out_vulkan(const at::Tensor& self, const at::Tensor& max, at::Tensor& out) {
-    return fill_out(out, [&] { return clamp_max_tensor_vulkan(self, max); });
-}
-
-at::Tensor& clamp_out_vulkan(const at::Tensor& self, const c10::optional<at::Scalar>& min, const c10::optional<at::Scalar>& max, at::Tensor& out) {
-    return fill_out(out, [&] { return clamp_scalar_vulkan(self, min, max); });
-}
-
-at::Tensor& clamp_tensor_out_vulkan(const at::Tensor& self, const c10::optional<at::Tensor>& min, const c10::optional<at::Tensor>& max, at::Tensor& out) {
-    return fill_out(out, [&] { return clamp_tensor_vulkan(self, min, max); });
-}
-
-at::Tensor& add_out_vulkan(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {
-    return fill_out(out, [&] { return torchvulkan::add_vulkan(self, other, alpha); });
-}
-
-at::Tensor& subtract_out_vulkan(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {
-    return fill_out(out, [&] { return subtract_vulkan(self, other, alpha); });
-}
-
-at::Tensor& multiply_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return torchvulkan::multiply_vulkan(self, other); });
-}
-
-at::Tensor& divide_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return torchvulkan::divide_vulkan(self, other); });
-}
-
-at::Tensor& atan2_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return atan2_vulkan(self, other); });
-}
-
-at::Tensor& fmax_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return fmax_vulkan(self, other); });
-}
-
-at::Tensor& fmin_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return fmin_vulkan(self, other); });
-}
-
-at::Tensor& fmod_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return fmod_vulkan(self, other); });
-}
-
-at::Tensor& hypot_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return hypot_vulkan(self, other); });
-}
-
-at::Tensor& logaddexp_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return logaddexp_vulkan(self, other); });
-}
-
-at::Tensor& logaddexp2_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return logaddexp2_vulkan(self, other); });
-}
-
-at::Tensor& maximum_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return maximum_vulkan(self, other); });
-}
-
-at::Tensor& minimum_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return minimum_vulkan(self, other); });
-}
-
-at::Tensor& remainder_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return remainder_vulkan(self, other); });
-}
-
-at::Tensor remainder_scalar_tensor_vulkan(const at::Scalar& self, const at::Tensor& other) {
-    at::Tensor wrapped = at::scalar_tensor(self, other.options().dtype(at::result_type(other, self)));
-    wrapped.unsafeGetTensorImpl()->set_wrapped_number(true);
-    return remainder_vulkan(wrapped, other);
-}
-
-at::Tensor& xlogy_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return xlogy_vulkan(self, other); });
-}
-
-at::Tensor& threshold_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Scalar& threshold, at::Tensor& grad_input) {
-    return fill_out(grad_input, [&] { return threshold_backward_vulkan(grad_output, self, threshold); });
-}
-
-at::Tensor& gelu_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, std::string_view approximate, at::Tensor& grad_input) {
-    return fill_out(grad_input, [&] { return gelu_backward_vulkan(grad_output, self, approximate); });
-}
-
-at::Tensor add_relu_vulkan(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
-    return at::relu(torchvulkan::add_vulkan(self, other, alpha));
-}
-
-at::Tensor add_relu_scalar_vulkan(const at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
-    return at::relu(add_scalar_vulkan(self, other, alpha));
-}
-
-at::Tensor& add_relu_out_vulkan(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha, at::Tensor& out) {
-    return fill_out(out, [&] { return add_relu_vulkan(self, other, alpha); });
-}
-
-at::Tensor& add_relu_vulkan_(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
-    return copy_inplace_result(self, [&] { return add_relu_vulkan(self, other, alpha); });
-}
-
-at::Tensor& add_relu_scalar_vulkan_(at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
-    return copy_inplace_result(self, [&] { return add_relu_scalar_vulkan(self, other, alpha); });
-}
-
-at::Tensor& add_vulkan_(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
-    check_inplace_device(self, other);
-    return copy_inplace_result(self, [&] { return torchvulkan::add_vulkan(self, other, alpha); });
-}
-
-at::Tensor& add_scalar_vulkan_(at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
-    return copy_inplace_result(self, [&] { return add_scalar_vulkan(self, other, alpha); });
-}
-
-at::Tensor& subtract_vulkan_(at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
-    check_inplace_device(self, other);
-    return copy_inplace_result(self, [&] { return subtract_vulkan(self, other, alpha); });
-}
-
-at::Tensor& subtract_scalar_vulkan_(at::Tensor& self, const at::Scalar& other, const at::Scalar& alpha) {
-    return copy_inplace_result(self, [&] { return subtract_scalar_vulkan(self, other, alpha); });
-}
-
-at::Tensor& multiply_scalar_vulkan_(at::Tensor& self, const at::Scalar& other) {
-    return copy_inplace_result(self, [&] { return multiply_scalar_vulkan(self, other); });
-}
-
-at::Tensor& divide_vulkan_(at::Tensor& self, const at::Tensor& other) {
-    check_inplace_device(self, other);
-    return copy_inplace_result(self, [&] { return torchvulkan::divide_vulkan(self, other); });
-}
-
-at::Tensor& divide_scalar_vulkan_(at::Tensor& self, const at::Scalar& other) {
-    return copy_inplace_result(self, [&] { return torchvulkan::divide_scalar_vulkan(self, other); });
-}
-
-std::optional<at::Tensor> dispatch_addc_shader(const at::Tensor& self, const at::Tensor& tensor1, const at::Tensor& tensor2, const at::Scalar& value,
-                                               bool divide, at::ScalarType dtype)
+void logaddexp2_kernel(at::TensorIteratorBase& iter)
 {
-    DeviceContext* device = get_device_context(self.is_privateuseone() ? self : tensor1.is_privateuseone() ? tensor1 : tensor2);
-    if (!can_dispatch(device, torchvulkan::Kernel::ADDC, dtype)) return std::nullopt;
-    at::Device where = self.is_privateuseone() ? self.device() : tensor1.is_privateuseone() ? tensor1.device() : tensor2.device();
-    at::Tensor s = self.to(where, dtype), a = tensor1.to(where, dtype), b = tensor2.to(where, dtype);
-    at::Tensor out = at::empty(at::infer_size(at::infer_size(s.sizes(), a.sizes()), b.sizes()), s.options());
-    at::TensorIterator iter = at::TensorIteratorConfig()
-        .add_output(out)
-        .add_const_input(s)
-        .add_const_input(a)
-        .add_const_input(b)
-        .build();
-    uint64_t numel = iter.numel();
-    if (numel == 0) return out;
-    int32_t out_dims = static_cast<int32_t>(iter.ndim());
-    if (out_dims > MAX_DIMS || !fits_32bit_indexing(iter)) return std::nullopt;
-
-    uint32_t contiguous = iter.is_contiguous() ? 1 : 0;
-    uint32_t workgroupSizeX = get_dtype_workgroup_size(dtype, 1, device);
-    SpecializationBuilder spd{};
-    spd.push(contiguous)
-       .push(out_dims)
-       .push(workgroupSizeX)
-       .push(divide ? 1u : 0u)
-       .push(value.toComplexDouble() != c10::complex<double>(1.0) ? 1u : 0u);
-
-    MetadataBuilder metadataBuilder = get_iter_metadata(iter, {1, 2, 3});
-    Metadata metadata = metadataBuilder.build();
-
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(s))
-       .push(get_tensor_address(a))
-       .push(get_tensor_address(b))
-       .push(get_output_address(out))
-       .push_metadata(contiguous ? nullptr : &metadata)
-       .push(numel)
-       .push_scalar(value, is_low_prec(dtype) ? at::kFloat : dtype);  // the kernel's accumulate type
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::ADDC, dtype},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {s, a, b},
-        /* write = */ {out},
-        get_group_count(numel, workgroupSizeX), 1, 1
-    );
-    return out;
+    binary_kernel(iter, BinaryOp::LOGADDEXP2, Dtypes::FLOATING, std::nullopt, {}, at::native::logaddexp2_stub);
 }
 
-// self + value * (tensor1 op tensor2); half and bfloat16 compute it all in float32 and round once, as the CPU
-at::Tensor addc_vulkan(const at::Tensor& self, const at::Tensor& tensor1, const at::Tensor& tensor2, const at::Scalar& value, bool divide)
+void threshold_kernel(at::TensorIteratorBase& iter, const at::Scalar& threshold, const at::Scalar& value)
 {
-    at::native::ResultTypeState state{};
-    for (const at::Tensor* t : {&self, &tensor1, &tensor2}) state = at::native::update_result_type_state(*t, state);
-    at::ScalarType dtype = at::native::result_type(state);
-    if (!at::isComplexType(dtype) && dtype != at::kBool) {
-        if (std::optional<at::Tensor> fused = dispatch_addc_shader(self, tensor1, tensor2, value, divide, dtype)) return *fused;
-    }
-    bool low = is_low_prec(dtype);
-    auto widen = [low](const at::Tensor& t) { return low ? t.to(at::kFloat) : t; };
-    at::Tensor combined = divide ? torchvulkan::divide_vulkan(widen(tensor1), widen(tensor2)) : torchvulkan::multiply_vulkan(widen(tensor1), widen(tensor2));
-    // a bool value (value=True) scales like 1, without add's boolean-alpha check
-    at::Scalar scale = value.isBoolean() ? at::Scalar(static_cast<int64_t>(value.toBool())) : value;
-    at::Tensor result = torchvulkan::add_vulkan(widen(self), combined, scale);
-    return low ? result.to(dtype) : result;
+    binary_kernel(iter, BinaryOp::THRESHOLD, Dtypes::NO_BOOL, std::nullopt, {threshold, value}, at::native::threshold_stub, threshold, value);
 }
 
-at::Tensor& addcmul_vulkan_(at::Tensor& self, const at::Tensor& tensor1, const at::Tensor& tensor2, const at::Scalar& value) {
-    return copy_inplace_result(self, addc_vulkan(self, tensor1, tensor2, value, /*divide=*/false));
-}
-
-at::Tensor& addcdiv_vulkan_(at::Tensor& self, const at::Tensor& tensor1, const at::Tensor& tensor2, const at::Scalar& value) {
-    TORCH_CHECK(!(at::isIntegralType(tensor1.scalar_type(), true) && at::isIntegralType(tensor2.scalar_type(), true)),
-        "Integer division with addcdiv is no longer supported, and in a future release addcdiv will perform a true division of tensor1 and tensor2."
-    );
-    return copy_inplace_result(self, addc_vulkan(self, tensor1, tensor2, value, /*divide=*/true));
-}
-
-// as torch computes it: from whichever end is nearer, so weight 1 gives exactly `end`
-// the CPU's lerp iterator puts self first, so a dense self of the result's shape sets its layout
-at::Tensor in_layout_of(const at::Tensor& self, const at::Tensor& result)
+void gelu_backward_kernel(at::TensorIteratorBase& iter, at::native::GeluType approximate)
 {
-    if (self.sizes() != result.sizes() || !self.is_non_overlapping_and_dense() || self.strides() == result.strides()) return result;
-    return at::empty_strided(self.sizes(), self.strides(), result.options()).copy_(result);
+    BinaryOp op = approximate == at::native::GeluType::Tanh ? BinaryOp::GELU_TANH_BACKWARD : BinaryOp::GELU_BACKWARD;
+    binary_kernel(iter, op, Dtypes::FLOATING, std::nullopt, {}, at::native::GeluBackwardKernel, approximate);
 }
 
-at::Tensor lerp_scalar_layout(const at::Tensor& self, const at::Tensor& end, const at::Scalar& weight);
-
-at::Tensor lerp_scalar_vulkan(const at::Tensor& self, const at::Tensor& end, const at::Scalar& weight) {
-    return in_layout_of(self, lerp_scalar_layout(self, end, weight));
+void clamp_scalar_kernel(at::TensorIteratorBase& iter, const at::Scalar& min, const at::Scalar& max)
+{
+    binary_kernel(iter, BinaryOp::CLAMP, Dtypes::NO_BOOL, at::Scalar(0), {min, max}, at::native::clamp_scalar_stub, min, max);
 }
 
-at::Tensor lerp_scalar_layout(const at::Tensor& self, const at::Tensor& end, const at::Scalar& weight) {
-    if (is_low_prec(self.scalar_type())) {
-        return lerp_scalar_vulkan(self.to(at::kFloat), end.to(at::kFloat), weight).to(self.scalar_type());  // in float32, as the CPU
-    }
-    at::Tensor diff = subtract_vulkan(end, self, (int)1);
-    
-    if (weight.isComplex()) 
-    {
-        c10::complex<double> w = weight.toComplexDouble();
-        if (std::abs(w) < 0.5) return torchvulkan::add_vulkan(self, diff, weight);
-        return subtract_vulkan(end, diff, c10::complex<double>(1.0) - w);
-    }
-
-    double w = weight.toDouble();
-    if (std::abs(w) < 0.5) return torchvulkan::add_vulkan(self, diff, weight);
-    return subtract_vulkan(end, diff, 1.0 - w);
+void clamp_min_scalar_kernel(at::TensorIteratorBase& iter, at::Scalar min)
+{
+    binary_kernel(iter, BinaryOp::MAXIMUM, Dtypes::NO_BOOL, min, {}, at::native::clamp_min_scalar_stub, min);
 }
 
-at::Tensor& lerp_scalar_vulkan_(at::Tensor& self, const at::Tensor& end, const at::Scalar& weight) {
-    return copy_inplace_result(self, lerp_scalar_vulkan(self, end, weight));
+void clamp_max_scalar_kernel(at::TensorIteratorBase& iter, at::Scalar max)
+{
+    binary_kernel(iter, BinaryOp::MINIMUM, Dtypes::NO_BOOL, max, {}, at::native::clamp_max_scalar_stub, max);
 }
 
-at::Tensor& lerp_scalar_vulkan_out(const at::Tensor& self, const at::Tensor& end, const at::Scalar& weight, at::Tensor& out) {
-    return fill_out(out, lerp_scalar_vulkan(self, end, weight));
+void add_clamp_kernel(at::TensorIterator& iter, const at::Scalar& alpha, const at::Scalar& min, const at::Scalar& max)
+{
+    binary_kernel(iter, BinaryOp::ADD_CLAMP, Dtypes::NO_BOOL, std::nullopt, {alpha, min, max}, at::native::add_clamp_stub, alpha, min, max);
 }
 
-at::Tensor floor_divide_vulkan(const at::Tensor& self, const at::Tensor& other) {
-    // an empty result never divides, so never raises
-    bool empty = self.numel() == 0 || other.numel() == 0;
-    if (!empty && at::isIntegralType(at::result_type(self, other), /*includeBool=*/true)) {
-        TORCH_CHECK(!at::eq(other, 0).any().item<bool>(), "ZeroDivisionError");
-    }
-    return binary_op_vulkan(self, other, (int)1, BinaryOp::FLOOR_DIVIDE, [](const at::Tensor& a, const at::Tensor& b) { return at::floor_divide(a, b); });
+void lerp_scalar_kernel(at::TensorIteratorBase& iter, const at::Scalar& weight)
+{
+    binary_kernel(iter, BinaryOp::LERP, Dtypes::FLOATING, std::nullopt, {weight}, at::native::lerp_kernel_scalar_weight, weight);
 }
 
-at::Tensor& floor_divide_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    check_inplace_broadcast(out, self, other);
-    return fill_out(out, [&] { return floor_divide_vulkan(self, other); });
+void round_decimals_kernel(at::TensorIteratorBase& iter, int64_t decimals)
+{
+    BinaryParams params{std::pow(10.0, static_cast<double>(std::abs(decimals))), decimals < 0 ? 1 : 0};
+    binary_kernel(iter, BinaryOp::ROUND_DECIMALS, Dtypes::FLOATING, at::Scalar(0), params, at::native::round_decimals_stub, decimals);
 }
 
-at::Tensor& floor_divide_vulkan_(at::Tensor& self, const at::Tensor& other) {
-    return copy_inplace_result(self, [&] { return floor_divide_vulkan(self, other); });
+void round_kernel(at::TensorIteratorBase& iter)
+{
+    binary_kernel(iter, BinaryOp::ROUND_DECIMALS, Dtypes::FLOATING, at::Scalar(0), {1, 0}, at::native::round_stub);
 }
 
-at::Tensor rsub_tensor_vulkan(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha) {
-    return binary_op_vulkan(self, other, alpha, BinaryOp::RSUB, [alpha](const at::Tensor& a, const at::Tensor& b) { return at::rsub(a, b, alpha); });
+void lerp_tensor_kernel(at::TensorIteratorBase& iter) { ternary_kernel(iter, TernaryOp::LERP, Dtypes::FLOATING, 0, at::native::lerp_kernel_tensor_weight); }
+
+void addcmul_kernel(at::TensorIteratorBase& iter, const at::Scalar& value)
+{
+    ternary_kernel(iter, TernaryOp::ADDCMUL, Dtypes::NO_BOOL, value, at::native::addcmul_stub, value);
 }
 
-// the CPU's two-sided formula, in float32 for half and bfloat16
-at::Tensor lerp_tensor_vulkan(const at::Tensor& self, const at::Tensor& end, const at::Tensor& weight) {
-    at::ScalarType dtype = self.scalar_type();
-    TORCH_CHECK(dtype == end.scalar_type(), "expected dtype ", dtype, " for `end` but got dtype ", end.scalar_type());
-    // a 0-dim weight is promoted like a scalar
-    TORCH_CHECK(weight.dim() == 0 || dtype == weight.scalar_type(), "expected dtype ", dtype, " for `weight` but got dtype ", weight.scalar_type());
-    bool low = is_low_prec(dtype);
-    at::Tensor s = low ? self.to(at::kFloat) : self;
-    at::Tensor e = low ? end.to(at::kFloat) : end;
-    at::Tensor w = weight.to(self.device(), s.scalar_type());
-    at::Tensor diff = subtract_vulkan(e, s, (int)1);
-    at::Tensor near_self = torchvulkan::add_vulkan(s, torchvulkan::multiply_vulkan(w, diff), (int)1);
-    at::Tensor near_end = subtract_vulkan(e, torchvulkan::multiply_vulkan(diff, rsub_scalar_vulkan(w, 1, 1)), (int)1);
-    at::Tensor r = at::where(at::lt(at::abs(w), 0.5), near_self, near_end);
-    return in_layout_of(self, low ? r.to(dtype) : r);
+void addcdiv_kernel(at::TensorIteratorBase& iter, const at::Scalar& value)
+{
+    ternary_kernel(iter, TernaryOp::ADDCDIV, Dtypes::NO_BOOL, value, at::native::addcdiv_stub, value);
 }
 
-at::Tensor& lerp_tensor_vulkan_out(const at::Tensor& self, const at::Tensor& end, const at::Tensor& weight, at::Tensor& out) {
-    return fill_out(out, lerp_tensor_vulkan(self, end, weight));
-}
+void clamp_tensor_kernel(at::TensorIteratorBase& iter) { ternary_kernel(iter, TernaryOp::CLAMP, Dtypes::NO_BOOL, 0, at::native::clamp_stub); }
 
-at::Tensor& pow_tensor_tensor_out_vulkan(const at::Tensor& self, const at::Tensor& exponent, at::Tensor& out) {
-    return fill_out(out, [&] { return pow_vulkan(self, exponent); });
-}
-
-at::Tensor& pow_tensor_scalar_out_vulkan(const at::Tensor& self, const at::Scalar& exponent, at::Tensor& out) {
-    return fill_out(out, [&] { return pow_tensor_scalar_vulkan(self, exponent); });
-}
-
-at::Tensor& pow_scalar_out_vulkan(const at::Scalar& self, const at::Tensor& exponent, at::Tensor& out) {
-    return fill_out(out, [&] { return pow_scalar_vulkan(self, exponent); });
-}
-
-at::ScalarType bits_dtype(at::ScalarType dtype) {
+at::ScalarType bits_dtype(at::ScalarType dtype)
+{
     switch (c10::elementSize(dtype)) {
+        case 1: return at::kChar;
         case 2: return at::kShort;
         case 4: return at::kInt;
         default: return at::kLong;
@@ -900,61 +420,47 @@ at::ScalarType bits_dtype(at::ScalarType dtype) {
 }
 
 // sign bits read through an integer view, so -0.0 and negative NaNs count as negative
-at::Tensor signbit_vulkan(const at::Tensor& self) {
-    if (at::isFloatingType(self.scalar_type())) return at::lt(self.contiguous().view(bits_dtype(self.scalar_type())), 0);
-    if (at::isSignedType(self.scalar_type())) return at::lt(self, 0);
-    return at::zeros(self.sizes(), self.options().dtype(at::kBool));
+at::Tensor sign_bits(const at::Tensor& self)
+{
+    if (!at::isFloatingType(self.scalar_type())) return at::lt(self, 0);
+    return at::lt(self.contiguous().view(bits_dtype(self.scalar_type())), 0);
 }
 
-at::Tensor& signbit_out_vulkan(const at::Tensor& self, at::Tensor& out) {
-    return fill_exact_out(out, signbit_vulkan(self));
-}
+void signbit_kernel(at::TensorIteratorBase& iter) { iter_output(iter).copy_(sign_bits(iter.tensor(1))); }
 
-at::Tensor& copysign_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    at::ScalarType dtype = at::result_type(self, other);
-    if (!at::isFloatingType(dtype)) dtype = c10::typeMetaToScalarType(at::get_default_dtype());
-    at::Tensor magnitude = at::abs(self.to(dtype));
-    at::Tensor sign_source = other.to(self.device(), dtype);
-    if (sign_source.dim() == 0 && magnitude.dim() > 0) sign_source = sign_source.expand(magnitude.sizes());
-    at::Tensor negative = signbit_vulkan(sign_source);
-    return fill_out(out, at::where(negative, at::neg(magnitude), magnitude));
+void copysign_kernel(at::TensorIteratorBase& iter)
+{
+    at::Tensor magnitude = at::abs(iter.tensor(1).to(iter.output().device(), iter.common_dtype()));
+    at::Tensor negative = sign_bits(iter.tensor(2).to(iter.output().device(), iter.common_dtype()));
+    iter_output(iter).copy_(at::where(negative, at::neg(magnitude), magnitude));
 }
 
 // from zero, the first step is the smallest subnormal with b's sign
-at::Tensor& nextafter_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) {
-    at::ScalarType dtype = at::result_type(self, other);
+void nextafter_kernel(at::TensorIteratorBase& iter)
+{
+    at::ScalarType dtype = iter.common_dtype();
     TORCH_CHECK_NOT_IMPLEMENTED(at::isFloatingType(dtype), "\"nextafter_cpu\" not implemented for '", dtype, "'");
-    std::vector<int64_t> shape = at::infer_size(self.sizes(), other.sizes());
-    at::Tensor a = self.to(dtype).expand(shape).contiguous();
-    at::Tensor b = other.to(self.device(), dtype).expand(shape).contiguous();
+    at::IntArrayRef shape = iter.output().sizes();
+    at::Tensor a = iter.tensor(1).to(iter.output().device(), dtype).expand(shape).contiguous();
+    at::Tensor b = iter.tensor(2).to(iter.output().device(), dtype).expand(shape).contiguous();
     at::ScalarType bits = bits_dtype(dtype);
 
     at::Tensor a_bits = a.view(bits);
     at::Tensor toward_zero = at::ne(at::lt(a, b), at::gt(a, 0));
     at::Tensor stepped = at::where(toward_zero, at::sub(a_bits, 1), at::add(a_bits, 1)).view(dtype);
     int64_t sign_bit = std::numeric_limits<int64_t>::min() >> (64 - 8 * c10::elementSize(dtype));
-    at::Tensor smallest = at::where(signbit_vulkan(b), at::full_like(a_bits, sign_bit | 1), at::full_like(a_bits, 1)).view(dtype);
+    at::Tensor smallest = at::where(sign_bits(b), at::full_like(a_bits, sign_bit | 1), at::full_like(a_bits, 1)).view(dtype);
 
     at::Tensor r = at::where(at::eq(a, 0), smallest, stepped);
     r = at::where(at::eq(a, b), b, r);
-    r = at::where(at::logical_or(at::isnan(a), at::isnan(b)), at::add(a, b), r);
-    return fill_out(out, r);
-}
-
-// as torch: round(x * 10^d) / 10^d, or round(x / 10^-d) * 10^-d for negative d
-at::Tensor& round_decimals_out_vulkan(const at::Tensor& self, int64_t decimals, at::Tensor& out) {
-    TORCH_CHECK(out.scalar_type() == self.scalar_type(), "Found dtype ", out.scalar_type(), " but expected ", self.scalar_type());
-    if (decimals == 0) return fill_out(out, at::round(self));
-    TORCH_CHECK_NOT_IMPLEMENTED(at::isFloatingType(self.scalar_type()), "\"round_cpu\" not implemented for '", self.scalar_type(), "'");
-    double ten_pow = std::pow(10.0, static_cast<double>(std::abs(decimals)));
-    if (decimals > 0) return fill_out(out, at::div(at::round(at::mul(self, ten_pow)), ten_pow));
-    return fill_out(out, at::mul(at::round(at::div(self, ten_pow)), ten_pow));
+    iter_output(iter).copy_(at::where(at::logical_or(at::isnan(a), at::isnan(b)), at::add(a, b), r));
 }
 
 // works on the bit pattern alone: Metal flushes subnormals to zero in float arithmetic and comparisons
-std::tuple<at::Tensor&, at::Tensor&> frexp_out_vulkan(const at::Tensor& self, at::Tensor& mantissa, at::Tensor& exponent) {
+void frexp_kernel(at::TensorIteratorBase& iter)
+{
+    const at::Tensor& self = iter.tensor(2);
     at::ScalarType dtype = self.scalar_type();
-    TORCH_CHECK(at::isFloatingType(dtype), "torch.frexp() only supports floating-point dtypes");
 
     int64_t mantissa_bits = 0, exponent_mask = 0, bias = 0;
     switch (dtype) {
@@ -989,46 +495,23 @@ std::tuple<at::Tensor&, at::Tensor&> frexp_out_vulkan(const at::Tensor& self, at
     at::Tensor e = at::where(is_subnormal, subnormal_exponent, normal_exponent);
     e = at::where(is_special, at::zeros_like(e), e);
 
-    fill_out(mantissa, m_bits.to(bits_dtype(dtype)).view(dtype).view(self.sizes()));
-    fill_out(exponent, e.to(at::kInt).view(self.sizes()));
-    return std::forward_as_tuple(mantissa, exponent);
+    iter_output(iter, 0).copy_(m_bits.to(bits_dtype(dtype)).view(dtype).view(self.sizes()));
+    iter_output(iter, 1).copy_(e.to(at::kInt).view(self.sizes()));
 }
 
-at::Tensor div_mode_vulkan(const at::Tensor& self, const at::Tensor& other, c10::optional<std::string_view> rounding_mode)
+void ldexp_kernel(at::TensorIteratorBase& iter)
 {
-    if (!rounding_mode.has_value()) return torchvulkan::divide_vulkan(self, other);
-    TORCH_CHECK(*rounding_mode == "trunc" || *rounding_mode == "floor",
-        "div expected rounding_mode to be one of None, 'trunc', or 'floor' but found '", *rounding_mode, "'"
-    );
-    if (*rounding_mode == "floor") return floor_divide_vulkan(self, other);
-    at::ScalarType dtype = at::result_type(self, other);
-    if (is_low_prec(dtype)) {
-        // the float32 quotient is rounded to the dtype, then truncated, as the CPU does
-        return at::trunc(torchvulkan::divide_vulkan(self.to(at::kFloat), other.to(at::kFloat)).to(dtype));
-    }
-    if (!at::isIntegralType(dtype, /*includeBool=*/true)) return at::trunc(torchvulkan::divide_vulkan(self, other));
-    at::Tensor floored = floor_divide_vulkan(self, other);
-    at::Tensor inexact = at::ne(fmod_vulkan(self, other), 0);
-    at::Tensor signs_differ = at::ne(at::lt(self, 0), at::lt(other, 0));
-    return at::where(at::logical_and(inexact, signs_differ), at::add(floored, 1), floored);
-}
-
-at::Tensor& div_out_mode_vulkan(const at::Tensor& self, const at::Tensor& other, c10::optional<std::string_view> rounding_mode, at::Tensor& out)
-{
-    return fill_out(out, div_mode_vulkan(self, other, rounding_mode));
-}
-
-at::Tensor& addcmul_out_vulkan(const at::Tensor& self, const at::Tensor& tensor1, const at::Tensor& tensor2, const at::Scalar& value, at::Tensor& out)
-{
-    return fill_out(out, addc_vulkan(self, tensor1, tensor2, value, /*divide=*/false));
-}
-
-at::Tensor& addcdiv_out_vulkan(const at::Tensor& self, const at::Tensor& tensor1, const at::Tensor& tensor2, const at::Scalar& value, at::Tensor& out)
-{
-    TORCH_CHECK(!(at::isIntegralType(tensor1.scalar_type(), true) && at::isIntegralType(tensor2.scalar_type(), true)),
-        "Integer division with addcdiv is no longer supported, and in a future release addcdiv will perform a true division of tensor1 and tensor2."
-    );
-    return fill_out(out, addc_vulkan(self, tensor1, tensor2, value, /*divide=*/true));
+    const at::Tensor& self = iter.tensor(1);
+    bool wide = self.scalar_type() == at::kDouble;
+    int64_t limit = wide ? 2200 : 300;
+    at::Tensor x = self.to(wide ? at::kDouble : at::kFloat);
+    at::Tensor e = at::clamp(iter.tensor(2).to(at::kLong), -limit, limit);
+    at::Tensor first = at::div(e, 3, "trunc");
+    at::Tensor second = at::div(at::sub(e, first), 2, "trunc");
+    at::Tensor third = at::sub(at::sub(e, first), second);
+    at::Tensor two = at::scalar_tensor(2.0, x.options());
+    at::Tensor result = at::mul(at::mul(at::mul(x, at::pow(two, first)), at::pow(two, second)), at::pow(two, third));
+    iter_output(iter).copy_(result);
 }
 
 // torch's foreach ops with a scalar tensor run its slow kernels here, so make the checks its accelerator kernels make
@@ -1067,26 +550,103 @@ void foreach_mul_tensor_vulkan_(at::TensorList tensors, const at::Tensor& scalar
     at::native::foreach_tensor_mul_tensor_kernel_slow_(tensors, scalar);
 }
 
-void ldexp_vulkan_kernel(at::TensorIteratorBase& iter)
-{
-    at::Tensor out = iter.tensor(0);
-    const at::Tensor& self = iter.tensor(1);
-    bool wide = self.scalar_type() == at::kDouble;
-    int64_t limit = wide ? 2200 : 300;
-    at::Tensor x = self.to(wide ? at::kDouble : at::kFloat);
-    at::Tensor e = at::clamp(iter.tensor(2).to(at::kLong), -limit, limit);
-    at::Tensor first = at::div(e, 3, "trunc");
-    at::Tensor second = at::div(at::sub(e, first), 2, "trunc");
-    at::Tensor third = at::sub(at::sub(e, first), second);
-    at::Tensor two = at::scalar_tensor(2.0, x.options());
-    at::Tensor result = at::mul(at::mul(at::mul(x, at::pow(two, first)), at::pow(two, second)), at::pow(two, third));
-    out.copy_(result);
-}
+// torch generates add per backend (a ufunc), so this structured class is ours
+struct AddOut : at::meta::structured_add_Tensor {
+    void impl(const at::Tensor&, const at::Tensor&, const at::Scalar& alpha, const at::Tensor&) { ::add_kernel(*this, alpha); }
+};
+
+// torch's is per backend
+struct GeluBackwardOut : at::meta::structured_gelu_backward {
+    void impl(const at::Tensor&, const at::Tensor&, std::string_view approximate, const at::Tensor&)
+    {
+        ::gelu_backward_kernel(*this, at::native::get_gelutype_enum(approximate));
+    }
+};
+
+// torch's redispatches with the base as a scalar tensor on the exponent's device; a CPU scalar saves filling one
+struct PowScalarOut : at::meta::structured_pow_Scalar {
+    void impl(const at::Scalar& base, const at::Tensor& exponent, const at::Tensor& out)
+    {
+        if (base.equal(1.0)) const_cast<at::Tensor&>(out).fill_(1);
+        else at::pow_out(const_cast<at::Tensor&>(out), at::native::wrapped_scalar_tensor(base), exponent);
+    }
+};
+
+using AddOp = Structured<AddOut>;
+using SubOp = Structured<at::native::structured_sub_out>;
+using MulOp = Structured<at::native::structured_mul_out>;
+using DivOp = Structured<at::native::structured_div_out>;
+using DivModeOp = Structured<at::native::structured_div_out_mode>;
+using MaximumOp = Structured<at::native::structured_maximum_out>;
+using MinimumOp = Structured<at::native::structured_minimum_out>;
+using FmaxOp = Structured<at::native::structured_fmax_out>;
+using FminOp = Structured<at::native::structured_fmin_out>;
+using PowOp = Structured<at::native::structured_pow_Tensor_Tensor_out>;
+using PowTensorScalarOp = Structured<at::native::structured_pow_Tensor_Scalar_out>;
+using PowScalarOp = Structured<PowScalarOut>;
+using Atan2Op = Structured<at::native::structured_atan2_out>;
+using FmodOp = Structured<at::native::structured_fmod_out>;
+using RemainderOp = Structured<at::native::structured_remainder_out>;
+using HypotOp = Structured<at::native::structured_hypot_out>;
+using XlogyOp = Structured<at::native::structured_xlogy_out>;
+using LogaddexpOp = Structured<at::native::structured_logaddexp_out>;
+using Logaddexp2Op = Structured<at::native::structured_logaddexp2_out>;
+using ThresholdBackwardOp = Structured<at::native::structured_threshold_backward_out>;
+using GeluBackwardOp = Structured<GeluBackwardOut>;
+using ClampOp = Structured<at::native::structured_clamp_out>;
+using ClampTensorOp = Structured<at::native::structured_clamp_Tensor_out>;
+using ClampMinOp = Structured<at::native::structured_clamp_min_out>;
+using ClampMinTensorOp = Structured<at::native::structured_clamp_min_Tensor_out>;
+using ClampMaxOp = Structured<at::native::structured_clamp_max_out>;
+using ClampMaxTensorOp = Structured<at::native::structured_clamp_max_Tensor_out>;
+using AddcmulOp = Structured<at::native::structured_addcmul_out>;
+using AddcdivOp = Structured<at::native::structured_addcdiv_out>;
+using LerpScalarOp = Structured<at::native::structured_lerp_Scalar>;
+using LerpTensorOp = Structured<at::native::structured_lerp_Tensor>;
+using SignbitOp = Structured<at::native::structured_signbit_out>;
+using CopysignOp = Structured<at::native::structured_copysign_out>;
+using NextafterOp = Structured<at::native::structured_nextafter_out>;
+using RoundDecimalsOp = Structured<at::native::structured_round_decimals_out>;
 
 } // namespace
 
 namespace at::native {
-REGISTER_PRIVATEUSE1_DISPATCH(ldexp_stub, &ldexp_vulkan_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(add_stub, &::add_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(add_clamp_stub, &::add_clamp_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(mul_stub, &::mul_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(div_true_stub, &::div_true_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(div_trunc_stub, &::div_trunc_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(div_floor_stub, &::div_floor_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(maximum_stub, &::maximum_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(minimum_stub, &::minimum_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(fmax_stub, &::fmax_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(fmin_stub, &::fmin_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(pow_tensor_tensor_stub, &::pow_tensor_tensor_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(pow_tensor_scalar_stub, &::pow_tensor_scalar_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(atan2_stub, &::atan2_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(fmod_stub, &::fmod_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(remainder_stub, &::remainder_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(hypot_stub, &::hypot_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(xlogy_stub, &::xlogy_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(logaddexp_stub, &::logaddexp_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(logaddexp2_stub, &::logaddexp2_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(threshold_stub, &::threshold_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(GeluBackwardKernel, &::gelu_backward_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(clamp_scalar_stub, &::clamp_scalar_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(clamp_min_scalar_stub, &::clamp_min_scalar_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(clamp_max_scalar_stub, &::clamp_max_scalar_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(clamp_stub, &::clamp_tensor_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(lerp_kernel_scalar_weight, &::lerp_scalar_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(lerp_kernel_tensor_weight, &::lerp_tensor_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(addcmul_stub, &::addcmul_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(addcdiv_stub, &::addcdiv_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(round_decimals_stub, &::round_decimals_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(round_stub, &::round_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(signbit_stub, &::signbit_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(copysign_stub, &::copysign_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(nextafter_stub, &::nextafter_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(frexp_stub, &::frexp_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(ldexp_stub, &::ldexp_kernel)
 } // namespace at::native
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
@@ -1094,96 +654,110 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("_foreach_add_.Tensor", &foreach_add_tensor_vulkan_);
     m.impl("_foreach_mul.Tensor", &foreach_mul_tensor_vulkan);
     m.impl("_foreach_mul_.Tensor", &foreach_mul_tensor_vulkan_);
-    m.impl("add.Tensor", &torchvulkan::add_vulkan);
-    m.impl("add.Scalar", &add_scalar_vulkan);
-    m.impl("add_.Tensor", &add_vulkan_);
-    m.impl("add_.Scalar", &add_scalar_vulkan_);
-    m.impl("add.out", &add_out_vulkan);
-    m.impl("sub.out", &subtract_out_vulkan);
-    m.impl("mul.out", &multiply_out_vulkan);
-    m.impl("div.out", &divide_out_vulkan);
-    m.impl("atan2.out", &atan2_out_vulkan);
-    m.impl("fmax.out", &fmax_out_vulkan);
-    m.impl("fmin.out", &fmin_out_vulkan);
-    m.impl("fmod.Tensor_out", &fmod_out_vulkan);
-    m.impl("hypot.out", &hypot_out_vulkan);
-    m.impl("logaddexp.out", &logaddexp_out_vulkan);
-    m.impl("logaddexp2.out", &logaddexp2_out_vulkan);
-    m.impl("maximum.out", &maximum_out_vulkan);
-    m.impl("minimum.out", &minimum_out_vulkan);
-    m.impl("remainder.Tensor_out", &remainder_out_vulkan);
-    m.impl("remainder.Scalar_Tensor", &remainder_scalar_tensor_vulkan);
-    m.impl("xlogy.OutTensor", &xlogy_out_vulkan);
-    m.impl("threshold_backward.grad_input", &threshold_backward_out_vulkan);
-    m.impl("_add_relu.Tensor", &add_relu_vulkan);
-    m.impl("_add_relu.Scalar", &add_relu_scalar_vulkan);
-    m.impl("_add_relu.out", &add_relu_out_vulkan);
-    m.impl("_add_relu_.Tensor", &add_relu_vulkan_);
-    m.impl("_add_relu_.Scalar", &add_relu_scalar_vulkan_);
-    m.impl("sub.Tensor", &subtract_vulkan);
-    m.impl("sub.Scalar", &subtract_scalar_vulkan);
-    m.impl("sub_.Tensor", &subtract_vulkan_);
-    m.impl("sub_.Scalar", &subtract_scalar_vulkan_);
-    m.impl("rsub.Scalar", &rsub_scalar_vulkan);
-    m.impl("mul.Tensor", &torchvulkan::multiply_vulkan);
-    m.impl("mul.Scalar", &multiply_scalar_vulkan);
-    m.impl("mul_.Scalar", &multiply_scalar_vulkan_);
-    m.impl("div.Tensor", &torchvulkan::divide_vulkan);
-    m.impl("div.Scalar", &torchvulkan::divide_scalar_vulkan);
-    m.impl("div_.Tensor", &divide_vulkan_);
-    m.impl("div_.Scalar", &divide_scalar_vulkan_);
-    m.impl("maximum", &maximum_vulkan);
-    m.impl("minimum", &minimum_vulkan);
-    m.impl("pow.Tensor_Tensor", &pow_vulkan);
-    m.impl("pow.Tensor_Scalar", &pow_tensor_scalar_vulkan);
-    m.impl("pow.Scalar", &pow_scalar_vulkan);
-    m.impl("atan2", &atan2_vulkan);
-    m.impl("fmax", &fmax_vulkan);
-    m.impl("fmin", &fmin_vulkan);
-    m.impl("fmod.Tensor", &fmod_vulkan);
-    m.impl("fmod.Scalar", &fmod_scalar_vulkan);
-    m.impl("remainder.Tensor", &remainder_vulkan);
-    m.impl("remainder.Scalar", &remainder_scalar_vulkan);
-    m.impl("hypot", &hypot_vulkan);
-    m.impl("xlogy.Tensor", &xlogy_vulkan);
-    m.impl("logaddexp", &logaddexp_vulkan);
-    m.impl("logaddexp2", &logaddexp2_vulkan);
-    m.impl("clamp", &clamp_scalar_vulkan);
-    m.impl("clamp.Tensor", &clamp_tensor_vulkan);
-    m.impl("clamp_min", &clamp_min_scalar_vulkan);
-    m.impl("clamp_min.Tensor", &clamp_min_tensor_vulkan);
-    m.impl("clamp_max", &clamp_max_scalar_vulkan);
-    m.impl("clamp_max.Tensor", &clamp_max_tensor_vulkan);
-    m.impl("clamp_min.out", &clamp_min_out_vulkan);
-    m.impl("clamp_max.out", &clamp_max_out_vulkan);
-    m.impl("clamp_min.Tensor_out", &clamp_min_tensor_out_vulkan);
-    m.impl("clamp_max.Tensor_out", &clamp_max_tensor_out_vulkan);
-    m.impl("clamp.out", &clamp_out_vulkan);
-    m.impl("clamp.Tensor_out", &clamp_tensor_out_vulkan);
-    m.impl("addcmul_", &addcmul_vulkan_);
-    m.impl("addcdiv_", &addcdiv_vulkan_);
-    m.impl("lerp.Scalar", &lerp_scalar_vulkan);
-    m.impl("lerp_.Scalar", &lerp_scalar_vulkan_);
-    m.impl("lerp.Scalar_out", &lerp_scalar_vulkan_out);
-    m.impl("threshold_backward", &threshold_backward_vulkan);
-    m.impl("gelu_backward", &gelu_backward_vulkan);
-    m.impl("gelu_backward.grad_input", &gelu_backward_out_vulkan);
-    m.impl("floor_divide", &floor_divide_vulkan);
-    m.impl("div.Tensor_mode", &div_mode_vulkan);
-    m.impl("div.out_mode", &div_out_mode_vulkan);
-    m.impl("addcmul.out", &addcmul_out_vulkan);
-    m.impl("addcdiv.out", &addcdiv_out_vulkan);
-    m.impl("floor_divide.out", &floor_divide_out_vulkan);
-    m.impl("floor_divide_.Tensor", &floor_divide_vulkan_);
-    m.impl("rsub.Tensor", &rsub_tensor_vulkan);
-    m.impl("lerp.Tensor", &lerp_tensor_vulkan);
-    m.impl("lerp.Tensor_out", &lerp_tensor_vulkan_out);
-    m.impl("pow.Tensor_Tensor_out", &pow_tensor_tensor_out_vulkan);
-    m.impl("pow.Tensor_Scalar_out", &pow_tensor_scalar_out_vulkan);
-    m.impl("pow.Scalar_out", &pow_scalar_out_vulkan);
-    m.impl("signbit.out", &signbit_out_vulkan);
-    m.impl("copysign.out", &copysign_out_vulkan);
-    m.impl("nextafter.out", &nextafter_out_vulkan);
-    m.impl("round.decimals_out", &round_decimals_out_vulkan);
-    m.impl("frexp.Tensor_out", &frexp_out_vulkan);
+    m.impl("add.Tensor", &AddOp::functional);
+    m.impl("add.out", &AddOp::out);
+    m.impl("add_.Tensor", &AddOp::inplace);
+    m.impl("sub.Tensor", &SubOp::functional);
+    m.impl("sub.out", &SubOp::out);
+    m.impl("sub_.Tensor", &SubOp::inplace);
+    m.impl("rsub.Tensor", static_cast<at::Tensor (*)(const at::Tensor&, const at::Tensor&, const at::Scalar&)>(&at::native::rsub));
+    m.impl("mul.Tensor", &MulOp::functional);
+    m.impl("mul.out", &MulOp::out);
+    m.impl("mul_.Tensor", &MulOp::inplace);
+    m.impl("div.Tensor", &DivOp::functional);
+    m.impl("div.out", &DivOp::out);
+    m.impl("div_.Tensor", &DivOp::inplace);
+    m.impl("div.Tensor_mode", &DivModeOp::functional);
+    m.impl("div.out_mode", &DivModeOp::out);
+    m.impl("div_.Tensor_mode", &DivModeOp::inplace);
+    m.impl("floor_divide", static_cast<at::Tensor (*)(const at::Tensor&, const at::Tensor&)>(&at::native::floor_divide));
+    m.impl("floor_divide.out", &at::native::floor_divide_out);
+    m.impl("floor_divide_.Tensor", static_cast<at::Tensor& (*)(at::Tensor&, const at::Tensor&)>(&at::native::floor_divide_));
+    m.impl("maximum", &MaximumOp::functional);
+    m.impl("maximum.out", &MaximumOp::out);
+    m.impl("minimum", &MinimumOp::functional);
+    m.impl("minimum.out", &MinimumOp::out);
+    m.impl("fmax", &FmaxOp::functional);
+    m.impl("fmax.out", &FmaxOp::out);
+    m.impl("fmin", &FminOp::functional);
+    m.impl("fmin.out", &FminOp::out);
+    m.impl("pow.Tensor_Tensor", &PowOp::functional);
+    m.impl("pow.Tensor_Tensor_out", &PowOp::out);
+    m.impl("pow_.Tensor", &PowOp::inplace);
+    m.impl("pow.Tensor_Scalar", &PowTensorScalarOp::functional);
+    m.impl("pow.Tensor_Scalar_out", &PowTensorScalarOp::out);
+    m.impl("pow_.Scalar", &PowTensorScalarOp::inplace);
+    m.impl("pow.Scalar", &PowScalarOp::functional);
+    m.impl("pow.Scalar_out", &PowScalarOp::out);
+    m.impl("atan2", &Atan2Op::functional);
+    m.impl("atan2.out", &Atan2Op::out);
+    m.impl("atan2_", &Atan2Op::inplace);
+    m.impl("fmod.Tensor", &FmodOp::functional);
+    m.impl("fmod.Tensor_out", &FmodOp::out);
+    m.impl("fmod_.Tensor", &FmodOp::inplace);
+    m.impl("remainder.Tensor", &RemainderOp::functional);
+    m.impl("remainder.Tensor_out", &RemainderOp::out);
+    m.impl("remainder_.Tensor", &RemainderOp::inplace);
+    m.impl("remainder.Scalar_Tensor", static_cast<at::Tensor (*)(const at::Scalar&, const at::Tensor&)>(&at::native::remainder));
+    m.impl("hypot", &HypotOp::functional);
+    m.impl("hypot.out", &HypotOp::out);
+    m.impl("hypot_", &HypotOp::inplace);
+    m.impl("xlogy.Tensor", &XlogyOp::functional);
+    m.impl("xlogy.OutTensor", &XlogyOp::out);
+    m.impl("xlogy_.Tensor", &XlogyOp::inplace);
+    m.impl("logaddexp", &LogaddexpOp::functional);
+    m.impl("logaddexp.out", &LogaddexpOp::out);
+    m.impl("logaddexp2", &Logaddexp2Op::functional);
+    m.impl("logaddexp2.out", &Logaddexp2Op::out);
+    m.impl("threshold_backward", &ThresholdBackwardOp::functional);
+    m.impl("threshold_backward.grad_input", &ThresholdBackwardOp::out);
+    m.impl("gelu_backward", &GeluBackwardOp::functional);
+    m.impl("gelu_backward.grad_input", &GeluBackwardOp::out);
+    m.impl("_add_relu.Tensor", static_cast<at::Tensor (*)(const at::Tensor&, const at::Tensor&, const at::Scalar&)>(&at::native::add_relu));
+    m.impl("_add_relu.Scalar", static_cast<at::Tensor (*)(const at::Tensor&, const at::Scalar&, const at::Scalar&)>(&at::native::add_relu));
+    m.impl("_add_relu.out", &at::native::add_relu_out);
+    m.impl("_add_relu_.Tensor", static_cast<at::Tensor& (*)(at::Tensor&, const at::Tensor&, const at::Scalar&)>(&at::native::add_relu_));
+    m.impl("_add_relu_.Scalar", static_cast<at::Tensor& (*)(at::Tensor&, const at::Scalar&, const at::Scalar&)>(&at::native::add_relu_));
+    m.impl("clamp", &ClampOp::functional);
+    m.impl("clamp.out", &ClampOp::out);
+    m.impl("clamp_", &ClampOp::inplace);
+    m.impl("clamp.Tensor", &ClampTensorOp::functional);
+    m.impl("clamp.Tensor_out", &ClampTensorOp::out);
+    m.impl("clamp_.Tensor", &ClampTensorOp::inplace);
+    m.impl("clamp_min", &ClampMinOp::functional);
+    m.impl("clamp_min.out", &ClampMinOp::out);
+    m.impl("clamp_min_", &ClampMinOp::inplace);
+    m.impl("clamp_min.Tensor", &ClampMinTensorOp::functional);
+    m.impl("clamp_min.Tensor_out", &ClampMinTensorOp::out);
+    m.impl("clamp_min_.Tensor", &ClampMinTensorOp::inplace);
+    m.impl("clamp_max", &ClampMaxOp::functional);
+    m.impl("clamp_max.out", &ClampMaxOp::out);
+    m.impl("clamp_max_", &ClampMaxOp::inplace);
+    m.impl("clamp_max.Tensor", &ClampMaxTensorOp::functional);
+    m.impl("clamp_max.Tensor_out", &ClampMaxTensorOp::out);
+    m.impl("clamp_max_.Tensor", &ClampMaxTensorOp::inplace);
+    m.impl("addcmul", &AddcmulOp::functional);
+    m.impl("addcmul.out", &AddcmulOp::out);
+    m.impl("addcmul_", &AddcmulOp::inplace);
+    m.impl("addcdiv", &AddcdivOp::functional);
+    m.impl("addcdiv.out", &AddcdivOp::out);
+    m.impl("addcdiv_", &AddcdivOp::inplace);
+    m.impl("lerp.Scalar", &LerpScalarOp::functional);
+    m.impl("lerp.Scalar_out", &LerpScalarOp::out);
+    m.impl("lerp_.Scalar", &LerpScalarOp::inplace);
+    m.impl("lerp.Tensor", &LerpTensorOp::functional);
+    m.impl("lerp.Tensor_out", &LerpTensorOp::out);
+    m.impl("lerp_.Tensor", &LerpTensorOp::inplace);
+    m.impl("signbit", &SignbitOp::functional);
+    m.impl("signbit.out", &SignbitOp::out);
+    m.impl("copysign.Tensor", &CopysignOp::functional);
+    m.impl("copysign.out", &CopysignOp::out);
+    m.impl("copysign_.Tensor", &CopysignOp::inplace);
+    m.impl("nextafter", &NextafterOp::functional);
+    m.impl("nextafter.out", &NextafterOp::out);
+    m.impl("nextafter_", &NextafterOp::inplace);
+    m.impl("round.decimals", &RoundDecimalsOp::functional);
+    m.impl("round.decimals_out", &RoundDecimalsOp::out);
+    m.impl("round_.decimals", &RoundDecimalsOp::inplace);
+    m.impl("frexp.Tensor_out", &at::native::frexp_out);
 }
