@@ -4,16 +4,19 @@ module jacobi;
 [[vk::constant_id(1)]] public const uint WG_x = 0;
 [[vk::constant_id(2)]] public const uint COMPLEX = 0;
 
-static const int MAX_SWEEPS = 60;
+static const int CONVERGED = 2;
 
 public struct JacobiPushConstants
 {
     public uint64_t a;
     public uint64_t v;
     public uint64_t rotations;
+    public uint64_t state;
     public uint m;
     public uint n;
     public uint pairs;
+    public uint first;
+    public uint last;
 }
 
 T epsilon<T : __BuiltinFloatingPointType>() { return (sizeof(T) == 8) ? T(2.220446049250313e-16) : T(1.1920928955078125e-07); }
@@ -167,48 +170,60 @@ void jacobiKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, JacobiPushC
     T* v = (T*)pcs.v + int64_t(b) * n * n * width;
     T* rotations = (T*)pcs.rotations + int64_t(b) * pairs * 4;
 
-    for (int idx = int(lane); idx < n * n * width; idx += int(WG_x)) v[idx] = (idx / width / n == idx / width % n && idx % width == 0) ? T(1) : T(0);
-    AllMemoryBarrierWithGroupSync();
+    int* state = (int*)pcs.state + b;
 
-    for (int sweep = 0; sweep < MAX_SWEEPS && players > 1; sweep++)
+    if (pcs.first == 0)
     {
-        if (lane == 0) rotated = 0;
-        AllMemoryBarrierWithGroupSync();
+        for (int idx = int(lane); idx < n * n * width; idx += int(WG_x)) v[idx] = (idx / width / n == idx / width % n && idx % width == 0) ? T(1) : T(0);
+        if (lane == 0) state[0] = 0;
+    }
+    AllMemoryBarrierWithGroupSync();
+    if (lane == 0) rotated = state[0];
+    AllMemoryBarrierWithGroupSync();
+    bool converged = rotated == CONVERGED;
 
-        for (int round = 0; round < players - 1; round++)
+    int rounds = players - 1;
+    for (int step = int(pcs.first); step < int(pcs.last) && !converged; step++)
+    {
+        int round = step % rounds;
+        if (round == 0)
         {
-            for (int pair = int(lane); pair < pairs; pair += int(WG_x))
-            {
-                int p;
-                int q;
-                roundPair(round, pair, players, p, q);
-                T c = T(1);
-                T s = T(0);
-                T phase_re = T(1);
-                T phase_im = T(0);
-                if (q < n && computeRotation<T>(a, m, n, p, q, c, s, phase_re, phase_im)) rotated = 1;
-                rotations[pair * 4] = c;
-                rotations[pair * 4 + 1] = s;
-                rotations[pair * 4 + 2] = phase_re;
-                rotations[pair * 4 + 3] = phase_im;
-            }
             AllMemoryBarrierWithGroupSync();
-
-            if (MODE == 0)
-            {
-                applyRotations<T>(a, rotations, lane, pairs, round, players, m, 1, n, n);
-            }
-            else
-            {
-                applyRotations<T>(a, rotations, lane, pairs, round, players, n, n, 1, n);
-                applyRotations<T>(a, rotations, lane, pairs, round, players, n, 1, n, n);
-            }
-            applyRotations<T>(v, rotations, lane, pairs, round, players, n, 1, n, n);
+            if (lane == 0) rotated = 0;
+            AllMemoryBarrierWithGroupSync();
+        }
+        for (int pair = int(lane); pair < pairs; pair += int(WG_x))
+        {
+            int p;
+            int q;
+            roundPair(round, pair, players, p, q);
+            T c = T(1);
+            T s = T(0);
+            T phase_re = T(1);
+            T phase_im = T(0);
+            if (q < n && computeRotation<T>(a, m, n, p, q, c, s, phase_re, phase_im)) rotated = 1;
+            rotations[pair * 4] = c;
+            rotations[pair * 4 + 1] = s;
+            rotations[pair * 4 + 2] = phase_re;
+            rotations[pair * 4 + 3] = phase_im;
         }
         AllMemoryBarrierWithGroupSync();
-        if (rotated == 0) break;
+
+        if (MODE == 0)
+        {
+            applyRotations<T>(a, rotations, lane, pairs, round, players, m, 1, n, n);
+        }
+        else
+        {
+            applyRotations<T>(a, rotations, lane, pairs, round, players, n, n, 1, n);
+            applyRotations<T>(a, rotations, lane, pairs, round, players, n, 1, n, n);
+        }
+        applyRotations<T>(v, rotations, lane, pairs, round, players, n, 1, n, n);
+        AllMemoryBarrierWithGroupSync();
+        converged = round == rounds - 1 && rotated == 0;
         AllMemoryBarrierWithGroupSync();
     }
+    if (lane == 0) state[0] = converged ? CONVERGED : rotated;
 }
 
 [shader("compute")]

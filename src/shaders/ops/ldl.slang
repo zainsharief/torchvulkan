@@ -17,6 +17,8 @@ public struct LdlPushConstants
     public uint64_t count;
     public uint n;
     public uint k;
+    public uint first;
+    public uint last;
 }
 
 // one element; real matrices keep im = 0 and every operation reduces to the real one
@@ -135,9 +137,19 @@ void factor<T : __BuiltinFloatingPointType>(int64_t batch, LdlPushConstants pcs)
     T alpha = (T(1) + sqrt(T(17))) / T(8);
     bool hermitian = COMPLEX != 0 && HERMITIAN != 0;
     int info = 0;
+    if (pcs.first == 0)
+    {
+        for (int i = 0; i < n; i++) ipiv[i] = 0;
+    }
+    else
+    {
+        info = ((int*)pcs.info)[batch];
+    }
 
-    int k = 1;
-    while (k <= n)
+    // a column with its pivot set was the second of the previous dispatch's last 2x2 block
+    int k = int(pcs.first) + 1;
+    if (pcs.first > 0 && ipiv[pcs.first] != 0) k++;
+    while (k <= int(pcs.last))
     {
         int kstep = 1;
         int kp = k;
@@ -310,8 +322,11 @@ void solve<T : __BuiltinFloatingPointType>(int64_t batch, int column, LdlPushCon
     bool hermitian = COMPLEX != 0 && HERMITIAN != 0;
     Cx<T> one = cx<T>(T(1), T(0));
 
+    int down = min(int(pcs.last), n);
+    int up = 2 * n - int(pcs.last);
     int k = 1;
-    while (k <= n)
+    while (k <= int(pcs.first) && k <= n) k += (ipiv[min(k, n) - 1] > 0) ? 1 : 2;
+    while (k <= down)
     {
         if (ipiv[k - 1] > 0)
         {
@@ -345,7 +360,8 @@ void solve<T : __BuiltinFloatingPointType>(int64_t batch, int column, LdlPushCon
     }
 
     k = n;
-    while (k >= 1)
+    while (k > 2 * n - int(pcs.first) && k >= 1) k -= (ipiv[max(k, 1) - 1] > 0) ? 1 : 2;
+    while (k > up)
     {
         int last = ipiv[k - 1] > 0 ? k : k - 1;
         if (k < n)
