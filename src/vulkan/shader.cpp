@@ -21,6 +21,22 @@ uint64_t keySlot(torchvulkan::Kernel kernel, c10::ScalarType dtype, torchvulkan:
     return slot * NUM_MODES + static_cast<uint64_t>(mode2);
 }
 
+void slice_grid(const GroupGrid& grid, double ns, std::vector<GroupGrid>& slices, int depth = 0)
+{
+    constexpr int MAX_DEPTH = 8;
+    size_t side = std::max_element(grid.size.begin(), grid.size.end()) - grid.size.begin();
+    if (ns <= MAX_DISPATCH_NS || grid.size[side] <= 1 || depth == MAX_DEPTH) {
+        slices.push_back(grid);
+        return;
+    }
+    GroupGrid low = grid, high = grid;
+    low.size[side] = grid.size[side] / 2;
+    high.size[side] = grid.size[side] - low.size[side];
+    high.base[side] += low.size[side];
+    slice_grid(low, ns * low.size[side] / grid.size[side], slices, depth + 1);
+    slice_grid(high, ns * high.size[side] / grid.size[side], slices, depth + 1);
+}
+
 } // namespace
 
 VulkanShaderManager::VulkanShaderManager(DeviceContext* device)
@@ -108,37 +124,33 @@ void VulkanShaderManager::submit()
     pending_bytes = 0;
 
     // if this throws the GPU may still be using the staging buffers, so they are leaked rather than reused
-    dispatcher.dispatch(batch);
+    pacer.submitted(dispatcher.dispatch(batch));
 
     for (VulkanBuffer* buffer : release) device->cache.deleteBuffer(buffer);
     device->trimToBudget();
 }
 
-OpInfo* VulkanShaderManager::buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
-    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX)
+std::unique_ptr<OpInfo> VulkanShaderManager::buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
+    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ)
 {
     const VkPhysicalDeviceLimits& limits = device->properties.limits;
-    if (baseX == 0 && groupX > limits.maxComputeWorkGroupCount[0] && groupY == 1 && groupZ == 1) {
+    if (groupX > limits.maxComputeWorkGroupCount[0] && groupY == 1 && groupZ == 1) {
         groupY = (groupX + GROUP_ROW - 1) / GROUP_ROW;
         groupX = GROUP_ROW;
     }
-    TORCH_CHECK(baseX + uint64_t(groupX) <= limits.maxComputeWorkGroupCount[0] && groupY <= limits.maxComputeWorkGroupCount[1] && groupZ <= limits.maxComputeWorkGroupCount[2],
+    TORCH_CHECK(groupX <= limits.maxComputeWorkGroupCount[0] && groupY <= limits.maxComputeWorkGroupCount[1] && groupZ <= limits.maxComputeWorkGroupCount[2],
         "torchvulkan [ERROR]: ", torchvulkan::KERNEL_NAMES[static_cast<size_t>(key.kernel)], " needs ", groupX, " x ", groupY, " x ", groupZ,
         " workgroups, but the device allows at most ", limits.maxComputeWorkGroupCount[0], " x ", limits.maxComputeWorkGroupCount[1], " x ",
-        limits.maxComputeWorkGroupCount[2], "."
-    );
+        limits.maxComputeWorkGroupCount[2], ".");
     uint32_t binary = resolveBinary(key);
     checkLayout(binary, specConstants, &pushConstants);
-    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants.build(), baseX > 0);
+    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants.build());
 
-    OpInfo* info = new OpInfo();
+    auto info = std::make_unique<OpInfo>();
     info->type = OpType::COMPUTE;
     info->pipeline = submit.pipeline;
     info->pipelineLayout = submit.pipelineLayout;
-    info->groupX = groupX;
-    info->groupY = groupY;
-    info->groupZ = groupZ;
-    info->baseX = baseX;
+    info->grid.size = {groupX, groupY, groupZ};
     info->pushConstantSize = pushConstants.size();
     if (pushConstants.size() > 0) std::memcpy(info->pushConstantData.data(), pushConstants.data(), pushConstants.size());
 
@@ -161,20 +173,48 @@ OpInfo* VulkanShaderManager::buildComputeOp(ShaderKey key, uint32_t subgroupSize
 }
 
 void VulkanShaderManager::dispatchShader(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
-    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX)
+    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, const DispatchCost& cost)
 {
-    OpInfo* info = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ, baseX);
+    std::unique_ptr<OpInfo> op = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ);
+    uint64_t bytes = 0;
+    for (const MemoryRange& range : op->inputs) bytes += range.byte_size;
+    for (const MemoryRange& range : op->outputs) bytes += range.byte_size;
 
-    std::lock_guard<std::mutex> lock(record_mutex_);
-    if (pushConstants.metadata() != nullptr) {
-        uint64_t address = registerMetadata(*pushConstants.metadata());
-        std::memcpy(info->pushConstantData.data() + pushConstants.metadata_offset(), &address, sizeof(address));
+    std::unique_lock<std::mutex> lock(record_mutex_);
+    SubmitPacer::Estimate whole = pacer.dispatch(key.kernel, cost, bytes);
+    if (whole.ns <= MAX_DISPATCH_NS || op->grid.groups() <= 1) {
+        record(std::move(op), whole, &pushConstants);
+        flushIfPending();
+        return;
     }
 
-    for (const MemoryRange& range : info->inputs) trackPending(range);
-    for (const MemoryRange& range : info->outputs) trackPending(range);
-    operations.emplace_back(info);
-    flushIfPending();
+    // the flagged pipeline is slower on MoltenVK, so only slices with a base use it
+    lock.unlock();
+    VkPipeline sliced = allocateShader(resolveBinary(key), subgroupSize, specConstants.build(), /*dispatchBase=*/true).pipeline;
+    lock.lock();
+    std::vector<GroupGrid> slices;
+    slice_grid(op->grid, whole.ns, slices);
+    for (const GroupGrid& grid : slices) {
+        auto slice = std::make_unique<OpInfo>(*op);
+        slice->grid = grid;
+        if (!grid.first()) slice->pipeline = sliced;
+        record(std::move(slice), {whole.ns * grid.groups() / op->grid.groups(), whole.slot}, &pushConstants);
+        flushIfPending();
+    }
+}
+
+void VulkanShaderManager::record(std::unique_ptr<OpInfo> op, const SubmitPacer::Estimate& estimate, const PushConstantBuilder* pushConstants)
+{
+    // assume active mutex
+    if (pacer.full(estimate)) submit();
+    if (pushConstants != nullptr && pushConstants->metadata() != nullptr) {
+        uint64_t address = registerMetadata(*pushConstants->metadata());
+        std::memcpy(op->pushConstantData.data() + pushConstants->metadata_offset(), &address, sizeof(address));
+    }
+    for (const MemoryRange& range : op->inputs) trackPending(range);
+    for (const MemoryRange& range : op->outputs) trackPending(range);
+    operations.push_back(std::move(op));
+    pacer.add(estimate);
 }
 
 double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
@@ -182,16 +222,14 @@ double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, c
 {
     TORCH_CHECK(timestampValidBits > 0, "torchvulkan [ERROR]: the compute queue of '", device->properties.deviceName, "' does not support timestamps.");
 
-    OpInfo* built = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ);
-    OpInfo op = *built;
-    delete built;
+    std::unique_ptr<OpInfo> op = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ);
 
     std::lock_guard<std::mutex> lock(record_mutex_);
     submit();
 
     if (pushConstants.metadata() != nullptr) {
         uint64_t address = registerMetadata(*pushConstants.metadata());
-        std::memcpy(op.pushConstantData.data() + pushConstants.metadata_offset(), &address, sizeof(address));
+        std::memcpy(op->pushConstantData.data() + pushConstants.metadata_offset(), &address, sizeof(address));
         metadata_buffer->flush();
     }
 
@@ -216,9 +254,9 @@ double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, c
     beforeDep.pMemoryBarriers = &before;
     device->device_table.vkCmdPipelineBarrier2(cmd, &beforeDep);
 
-    device->device_table.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op.pipeline);
-    if (op.pushConstantSize > 0) {
-        device->device_table.vkCmdPushConstants(cmd, op.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, op.pushConstantSize, op.pushConstantData.data());
+    device->device_table.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, op->pipeline);
+    if (op->pushConstantSize > 0) {
+        device->device_table.vkCmdPushConstants(cmd, op->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, op->pushConstantSize, op->pushConstantData.data());
     }
 
     VkMemoryBarrier2 between{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -234,7 +272,7 @@ double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, c
     for (uint32_t run = 0; run < runs; run++)
     {
         if (run > 0) device->device_table.vkCmdPipelineBarrier2(cmd, &betweenDep);
-        device->device_table.vkCmdDispatch(cmd, op.groupX, op.groupY, op.groupZ);
+        device->device_table.vkCmdDispatch(cmd, op->grid.size[0], op->grid.size[1], op->grid.size[2]);
     }
     device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, 1);
 
@@ -313,9 +351,7 @@ void VulkanShaderManager::dispatchCopy(
     info->outputs.push_back(MemoryRange{reinterpret_cast<uint64_t>(dst), dstOffset, count});
 
     std::lock_guard<std::mutex> lock(record_mutex_);
-    for (const MemoryRange& range : info->inputs) trackPending(range);
-    for (const MemoryRange& range : info->outputs) trackPending(range);
-    operations.push_back(std::move(info));
+    record(std::move(info), pacer.copy(count));
     if (release_after != nullptr) release_after_flush.push_back(release_after);
     flushIfPending();
 }

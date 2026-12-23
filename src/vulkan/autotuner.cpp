@@ -196,6 +196,7 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
         try {
             TuneDispatch d = build(cached);
             cached.ns = first_look(d) + d.extra_ns;
+            cached.flops = d.flops;
         } catch (const c10::Error&) {
             // left unknown
         }
@@ -220,7 +221,7 @@ void Autotuner::load()
     path_ = device->cache.cachePath("tuning", "txt");
     if (path_.empty()) return;
 
-    // one line per result: binary hash, tuned id, the config's values, then ns=<its time>; a later line wins
+    // one line per result: binary hash, tuned id, the config's values, ns=, flops=; a later line wins
     std::ifstream file(path_);
     std::string line;
     while (std::getline(file, line))
@@ -231,8 +232,10 @@ void Autotuner::load()
         TuneConfig config;
         for (uint32_t value; fields >> std::dec >> value;) config.values.push_back(value);
         fields.clear();
-        std::string ns;
-        if (fields >> ns && ns.rfind("ns=", 0) == 0) config.ns = std::strtod(ns.c_str() + 3, nullptr);
+        for (std::string field; fields >> field;) {
+            if (field.rfind("ns=", 0) == 0) config.ns = std::strtod(field.c_str() + 3, nullptr);
+            else if (field.rfind("flops=", 0) == 0) config.flops = std::strtod(field.c_str() + 6, nullptr);
+        }
         stored_[{hash, tuned_id}] = std::move(config);
     }
 }
@@ -246,6 +249,7 @@ void Autotuner::save(uint64_t hash, uint64_t tuned_id, const TuneConfig& config)
     line << std::hex << hash << ' ' << tuned_id << std::dec;
     for (uint32_t value : config.values) line << ' ' << value;
     if (config.ns > 0 && std::isfinite(config.ns)) line << " ns=" << static_cast<uint64_t>(config.ns);
+    if (config.flops > 0) line << " flops=" << config.flops;
     line << '\n';
 
     // appended in one write, so processes tuning at the same time interleave whole lines
@@ -310,6 +314,7 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, BuildDispatch build)
     struct Timing { double time; bool full; };
     std::map<std::vector<uint32_t>, Timing> timed;
     double best_time = std::numeric_limits<double>::infinity();
+    std::map<std::vector<uint32_t>, double> flops;
     auto over_budget = [&]() { return budget_seconds_ > 0 && !std::isinf(best_time) && elapsed() > budget_seconds_; };
 
     std::exception_ptr first_error;
@@ -324,6 +329,7 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, BuildDispatch build)
         if (known != timed.end() && (known->second.full || known->second.time > FULL_TIMING_FACTOR * best_time)) return known->second.time;
         try {
             TuneDispatch d = build(c);
+            flops[c.values] = d.flops;
             if (known != timed.end()) {
                 time = known->second.time;
             } else {
@@ -473,5 +479,6 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, BuildDispatch build)
                               << timed.size() << " configs\n";
     if (best.empty() && first_error) std::rethrow_exception(first_error);
     best.ns = best_overall;
+    best.flops = flops[best.values];
     return best;
 }

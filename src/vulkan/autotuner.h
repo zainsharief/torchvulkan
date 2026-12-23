@@ -11,14 +11,11 @@
 
 struct DeviceContext;
 
-// a dispatch tuned slower than this is split, so no submission runs long enough to trip a GPU watchdog
-constexpr double MAX_DISPATCH_NS = 250e6;
-
-// one value per param of the space it came from, read by name
 struct TuneConfig
 {
     std::vector<uint32_t> values;
     double ns = 0; // one dispatch at the tuned size; 0 when unknown (an entry cached before it was recorded)
+    double flops = 0;
     std::shared_ptr<const std::vector<std::string>> names;
     uint32_t operator[](std::string_view name) const;
     uint32_t operator[](size_t) const = delete;
@@ -61,7 +58,7 @@ struct TuneDispatch
     SpecializationBuilder spd;
     PushConstantBuilder pcs;
     uint32_t groupX = 1, groupY = 1, groupZ = 1;
-    uint32_t baseX = 0; // first workgroup along x, for a slice of a larger grid
+    double flops = 0;
     double extra_ns = 0; // work the config adds outside this dispatch, added to its time
 };
 

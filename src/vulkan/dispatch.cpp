@@ -2,6 +2,7 @@
 #include "device_context.h"
 #include "shader.h"
 #include <algorithm>
+#include <chrono>
 #include <unordered_map>
 
 void DAGDispatcher::recordOp(VkCommandBuffer cmd, const OpInfo* op)
@@ -23,8 +24,9 @@ void DAGDispatcher::recordCompute(VkCommandBuffer cmd, const OpInfo* op)
             0, op->pushConstantSize, op->pushConstantData.data()
         );
     }
-    if (op->baseX > 0) device->device_table.vkCmdDispatchBase(cmd, op->baseX, 0, 0, op->groupX, op->groupY, op->groupZ);
-    else device->device_table.vkCmdDispatch(cmd, op->groupX, op->groupY, op->groupZ);
+    const auto& [base, size] = op->grid;
+    if (op->grid.first()) device->device_table.vkCmdDispatch(cmd, size[0], size[1], size[2]);
+    else device->device_table.vkCmdDispatchBase(cmd, base[0], base[1], base[2], size[0], size[1], size[2]);
 }
 
 void DAGDispatcher::recordCopy(VkCommandBuffer cmd, const OpInfo* op)
@@ -63,7 +65,7 @@ void DAGDispatcher::recordHostBarrier(VkCommandBuffer cmd)
     device->device_table.vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations)
+double DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations)
 {
     // all elements in the vector depend on the key
     std::unordered_map<const OpInfo*, std::vector<const OpInfo*>> dependents;
@@ -155,6 +157,7 @@ void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operati
     submitInfo.pCommandBuffers = &cmd;
 
     VkFence fence = device->cache.allocateFence();
+    auto start = std::chrono::steady_clock::now();
     VkResult submit_result = device->device_table.vkQueueSubmit(device->computeQueue, 1, &submitInfo, fence);
     if (submit_result != VK_SUCCESS) {
         device->cache.deleteCommandBuffer(cmd);
@@ -164,9 +167,11 @@ void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operati
     }
 
     VkResult wait_result = device->device_table.vkWaitForFences(device->device, 1, &fence, VK_TRUE, UINT64_MAX);
+    double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
     TORCH_CHECK(wait_result != VK_ERROR_DEVICE_LOST, "torchvulkan [ERROR]: '", device->properties.deviceName, "' was lost (VK_ERROR_DEVICE_LOST). It may have run out of memory, or a shader ran past the GPU watchdog timeout.");
     TORCH_CHECK(wait_result == VK_SUCCESS, "torchvulkan [ERROR]: Wait for fence failed with VkResult ", wait_result, ".");
 
     device->cache.deleteCommandBuffer(cmd);
     device->cache.deleteFence(fence);
+    return ns;
 }

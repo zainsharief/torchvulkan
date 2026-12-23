@@ -5,6 +5,7 @@
 #include "generated/shader_kernels.h"
 #include "builders.h"
 #include "dispatch.h"
+#include "pacer.h"
 
 #include <array>
 #include <atomic>
@@ -50,6 +51,13 @@ enum OpType {
     COPY
 };
 
+struct GroupGrid {
+    std::array<uint32_t, 3> base{};
+    std::array<uint32_t, 3> size{1, 1, 1};
+    bool first() const { return base == std::array<uint32_t, 3>{}; }
+    double groups() const { return double(size[0]) * size[1] * size[2]; }
+};
+
 struct OpInfo {
     OpType type = OpType::COMPUTE;
 
@@ -58,8 +66,7 @@ struct OpInfo {
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     std::array<uint8_t, MAX_PUSH_CONSTANT_BYTES> pushConstantData{};
     size_t pushConstantSize = 0;
-    uint32_t groupX = 1, groupY = 1, groupZ = 1;
-    uint32_t baseX = 0;
+    GroupGrid grid;
 
     // copy
     VkBuffer srcBuffer = VK_NULL_HANDLE;
@@ -76,9 +83,9 @@ public:
     explicit VulkanShaderManager(DeviceContext* device);
     ~VulkanShaderManager();
 
-    // the tensors the kernel reads and writes are the ones `pushConstants` bound with read() and write()
+    // slices a dispatch that `cost` puts over MAX_DISPATCH_NS; a single workgroup can't be sliced
     void dispatchShader(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX = 0);
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ, const DispatchCost& cost = {});
 
     void dispatchCopy(
         VulkanBuffer* src, uint64_t srcOffset,
@@ -116,19 +123,20 @@ private:
     static constexpr size_t MAX_PENDING_OPS = 512;
     std::unordered_set<uint64_t> pending_buffers;
     size_t pending_bytes = 0;
+    SubmitPacer pacer;
 
     VkQueryPool timestampPool = VK_NULL_HANDLE;
     uint32_t timestampValidBits = 0;
 
-    OpInfo* buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX = 0);
-    // that the builders match the variant's reflected layout; each layout a call site builds is checked once
+    std::unique_ptr<OpInfo> buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
+        const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ);
     void checkLayout(uint32_t binary, const SpecializationBuilder& specConstants, const PushConstantBuilder* pushConstants);
     std::mutex layout_mutex_;
     std::vector<std::vector<uint64_t>> checkedLayouts;
     void submit();
     uint64_t registerMetadata(const Metadata& metadata);
     void trackPending(const MemoryRange& range);
+    void record(std::unique_ptr<OpInfo> op, const SubmitPacer::Estimate& estimate, const PushConstantBuilder* pushConstants = nullptr);
     void flushIfPending();
 
     std::mutex cache_mutex_;

@@ -10,7 +10,8 @@ class DAGDispatcher
 {
 public:
     explicit DAGDispatcher(DeviceContext* device) : device(device) {}
-    void dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations);
+    // returns how long the GPU took, in ns
+    double dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations);
 
 private:
     DeviceContext* device = nullptr;
