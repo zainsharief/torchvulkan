@@ -52,6 +52,20 @@ pip install matplotlib
 python benchmark/benchmark.py all
 ```
 
+### Emulated float64
+
+GPUs without native `float64`, such as Apple's, run it emulated in integer arithmetic. Matmul and convolution work in block fixed point, and the linalg factorizations run in blocks on top of that matmul. Times are in ms, before and after these optimizations; the RX 9070 XT has native `float64` to compare with, the M3 Pro only its CPU.
+
+| Operation | RX 9070 XT emulated | RX 9070 XT native | M3 Pro emulated | M3 Pro CPU |
+| --- | ---: | ---: | ---: | ---: |
+| matmul 1024 | 21.0 → **1.9** | 8.0 | 168 → **18.0** | 5.4 |
+| matmul 2048 | 184 → **14.9** | 55.5 | 1241 → **139** | 45.9 |
+| conv2d (8x32x56x56, 64 3x3 filters) | 12.7 → **1.2** | 4.9 | 77 → **8.8** | 4.6 |
+| Cholesky 256 | 24.3 → **7.0** | 4.4 | 26.2 → **6.8** | |
+| LU 256 | 20.7 → **12.6** | 9.0 | 21.8 → **10.8** | |
+| triangular solve 256 | 85.7 → **3.0** | 4.4 | 15.2 → **3.2** | |
+| QR 256 | 82.9 → **63.4** | 23.3 | **70.7** | |
+
 ## Examples
 
 
