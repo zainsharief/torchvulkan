@@ -35,6 +35,7 @@ VulkanShaderManager::VulkanShaderManager(DeviceContext* device)
     shaderCache.resize(torchvulkan::NUM_SHADER_BINARIES);
     dispatchBaseCache.resize(torchvulkan::NUM_SHADER_BINARIES);
     shaderModuleCache.assign(torchvulkan::NUM_SHADER_BINARIES, VK_NULL_HANDLE);
+    checkedLayouts.resize(torchvulkan::NUM_SHADER_BINARIES);
 
     metadata_buffer = std::make_unique<VulkanBuffer>(device);
     VkResult result = metadata_buffer->createBuffer(METADATA_BUFFER_SIZE, MemoryUsage::HOST_TO_DEVICE);
@@ -113,15 +114,8 @@ void VulkanShaderManager::submit()
     device->trimToBudget();
 }
 
-OpInfo* VulkanShaderManager::buildComputeOp(
-    ShaderKey key,
-    uint32_t subgroupSize,
-    const SpecializationArgs& specConstants,
-    const PushConstants& pushConstants,
-    at::TensorList readTensors,
-    at::TensorList writeTensors,
-    uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-    uint32_t baseX)
+OpInfo* VulkanShaderManager::buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
+    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX)
 {
     const VkPhysicalDeviceLimits& limits = device->properties.limits;
     if (baseX == 0 && groupX > limits.maxComputeWorkGroupCount[0] && groupY == 1 && groupZ == 1) {
@@ -133,10 +127,9 @@ OpInfo* VulkanShaderManager::buildComputeOp(
         " workgroups, but the device allows at most ", limits.maxComputeWorkGroupCount[0], " x ", limits.maxComputeWorkGroupCount[1], " x ",
         limits.maxComputeWorkGroupCount[2], "."
     );
-    TORCH_CHECK(pushConstants.size <= MAX_PUSH_CONSTANT_BYTES, "torchvulkan [ERROR]: Push constants exceeded ", MAX_PUSH_CONSTANT_BYTES, " bytes!");
-
     uint32_t binary = resolveBinary(key);
-    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants, baseX > 0);
+    checkLayout(binary, specConstants, &pushConstants);
+    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants.build(), baseX > 0);
 
     OpInfo* info = new OpInfo();
     info->type = OpType::COMPUTE;
@@ -146,8 +139,8 @@ OpInfo* VulkanShaderManager::buildComputeOp(
     info->groupY = groupY;
     info->groupZ = groupZ;
     info->baseX = baseX;
-    info->pushConstantSize = pushConstants.size;
-    if (pushConstants.size > 0) std::memcpy(info->pushConstantData.data(), pushConstants.data, pushConstants.size);
+    info->pushConstantSize = pushConstants.size();
+    if (pushConstants.size() > 0) std::memcpy(info->pushConstantData.data(), pushConstants.data(), pushConstants.size());
 
     auto range_of = [](const at::Tensor& t) 
     {
@@ -158,35 +151,24 @@ OpInfo* VulkanShaderManager::buildComputeOp(
         };
     };
 
+    at::TensorList readTensors = pushConstants.read_tensors();
+    at::TensorList writeTensors = pushConstants.write_tensors();
     info->inputs.reserve(readTensors.size());
     for (const at::Tensor& in : readTensors) info->inputs.push_back(range_of(in));
     info->outputs.reserve(writeTensors.size());
-    for (const at::Tensor& out : writeTensors) 
-    {
-        TORCH_INTERNAL_ASSERT(!c10::impl::cow::is_cow_data_ptr(out.storage().data_ptr()),
-            "torchvulkan [ERROR]: ", torchvulkan::KERNEL_NAMES[static_cast<size_t>(key.kernel)], " writes a copy-on-write tensor without materializing it"
-        );
-    }
     for (const at::Tensor& out : writeTensors) info->outputs.push_back(range_of(out));
     return info;
 }
 
-void VulkanShaderManager::dispatchShader(
-    ShaderKey key,
-    uint32_t subgroupSize,
-    const SpecializationArgs& specConstants,
-    const PushConstants& pushConstants,
-    at::TensorList readTensors,
-    at::TensorList writeTensors,
-    uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-    uint32_t baseX)
+void VulkanShaderManager::dispatchShader(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
+    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX)
 {
-    OpInfo* info = buildComputeOp(key, subgroupSize, specConstants, pushConstants, readTensors, writeTensors, groupX, groupY, groupZ, baseX);
+    OpInfo* info = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ, baseX);
 
     std::lock_guard<std::mutex> lock(record_mutex_);
-    if (pushConstants.metadata != nullptr) {
-        uint64_t address = registerMetadata(*pushConstants.metadata);
-        std::memcpy(info->pushConstantData.data() + pushConstants.metadata_offset, &address, sizeof(address));
+    if (pushConstants.metadata() != nullptr) {
+        uint64_t address = registerMetadata(*pushConstants.metadata());
+        std::memcpy(info->pushConstantData.data() + pushConstants.metadata_offset(), &address, sizeof(address));
     }
 
     for (const MemoryRange& range : info->inputs) trackPending(range);
@@ -195,28 +177,21 @@ void VulkanShaderManager::dispatchShader(
     flushIfPending();
 }
 
-double VulkanShaderManager::getTimestamp(
-    ShaderKey key,
-    uint32_t subgroupSize,
-    const SpecializationArgs& specConstants,
-    const PushConstants& pushConstants,
-    at::TensorList readTensors,
-    at::TensorList writeTensors,
-    uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-    uint32_t runs)
+double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
+    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t runs)
 {
     TORCH_CHECK(timestampValidBits > 0, "torchvulkan [ERROR]: the compute queue of '", device->properties.deviceName, "' does not support timestamps.");
 
-    OpInfo* built = buildComputeOp(key, subgroupSize, specConstants, pushConstants, readTensors, writeTensors, groupX, groupY, groupZ);
+    OpInfo* built = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ);
     OpInfo op = *built;
     delete built;
 
     std::lock_guard<std::mutex> lock(record_mutex_);
     submit();
 
-    if (pushConstants.metadata != nullptr) {
-        uint64_t address = registerMetadata(*pushConstants.metadata);
-        std::memcpy(op.pushConstantData.data() + pushConstants.metadata_offset, &address, sizeof(address));
+    if (pushConstants.metadata() != nullptr) {
+        uint64_t address = registerMetadata(*pushConstants.metadata());
+        std::memcpy(op.pushConstantData.data() + pushConstants.metadata_offset(), &address, sizeof(address));
         metadata_buffer->flush();
     }
 
@@ -388,9 +363,66 @@ ShaderSubmitInfo VulkanShaderManager::allocateShader(uint32_t binary, uint32_t s
     return it->second;
 }
 
-void VulkanShaderManager::prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationArgs& specConstants)
+void VulkanShaderManager::prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants)
 {
-    allocateShader(resolveBinary(key), subgroupSize, specConstants);
+    uint32_t binary = resolveBinary(key);
+    checkLayout(binary, specConstants, nullptr);
+    allocateShader(binary, subgroupSize, specConstants.build());
+}
+
+void VulkanShaderManager::checkLayout(uint32_t binary, const SpecializationBuilder& spec, const PushConstantBuilder* pcs)
+{
+    // the layout a call site builds: its names are string literals, so their addresses stand for them
+    uint64_t signature = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { signature = (signature ^ v) * 1099511628211ull; };
+    for (uint32_t i = 0; i < spec.numConstants(); i++) {
+        mix(reinterpret_cast<uintptr_t>(spec.names()[i]));
+        mix(spec.ids()[i]);
+        mix(spec.sizes()[i]);
+    }
+    mix(pcs == nullptr ? 0 : 1);
+    if (pcs != nullptr) {
+        for (uint32_t i = 0; i < pcs->num_fields(); i++) {
+            mix(reinterpret_cast<uintptr_t>(pcs->fields()[i].name));
+            mix(pcs->fields()[i].offset);
+            mix(pcs->fields()[i].size);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(layout_mutex_);
+        const std::vector<uint64_t>& checked = checkedLayouts[binary];
+        if (std::find(checked.begin(), checked.end(), signature) != checked.end()) return;
+    }
+
+    const torchvulkan::ShaderLayout& layout = torchvulkan::SHADER_LAYOUTS[binary];
+    const char* shader = torchvulkan::SHADER_BINARIES[binary].name;
+    for (uint32_t i = 0; i < spec.numConstants(); i++) {
+        const char* name = spec.names()[i];
+        uint32_t id = spec.ids()[i];
+        const torchvulkan::ShaderLayoutField* declared =
+            std::find_if(layout.spec, layout.spec + layout.num_spec, [&](const auto& f) { return f.offset == id; });
+        TORCH_CHECK(declared != layout.spec + layout.num_spec, "torchvulkan [ERROR]: ", shader, " has no specialization constant ", id,
+            ", which the host sets as ", name, ".");
+        TORCH_CHECK(std::strcmp(declared->name, name) == 0, "torchvulkan [ERROR]: ", shader, "'s specialization constant ", id, " is ", declared->name,
+            ", but the host sets it as ", name, ".");
+        TORCH_CHECK(declared->size == spec.sizes()[i], "torchvulkan [ERROR]: ", shader, "'s specialization constant ", name, " is ", declared->size,
+            " bytes, but the host sets ", spec.sizes()[i], ".");
+    }
+    if (pcs != nullptr) {
+        uint32_t fields = std::max(pcs->num_fields(), layout.num_push);
+        for (uint32_t i = 0; i < fields; i++) {
+            TORCH_CHECK(i < pcs->num_fields(), "torchvulkan [ERROR]: ", shader, " takes push constant ", layout.push[i].name, ", which the host doesn't push.");
+            const PushConstantField& pushed = pcs->fields()[i];
+            TORCH_CHECK(i < layout.num_push, "torchvulkan [ERROR]: the host pushes ", pushed.name, ", but ", shader, " takes no more push constants.");
+            const torchvulkan::ShaderLayoutField& declared = layout.push[i];
+            TORCH_CHECK(std::strcmp(declared.name, pushed.name) == 0 && declared.offset == pushed.offset && declared.size == pushed.size,
+                "torchvulkan [ERROR]: ", shader, "'s push constant ", i, " is ", declared.name, " (", declared.size, " bytes at ", declared.offset,
+                "), but the host pushes ", pushed.name, " (", pushed.size, " bytes at ", pushed.offset, ").");
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(layout_mutex_);
+    checkedLayouts[binary].push_back(signature);
 }
 
 VkShaderModule VulkanShaderManager::allocateShaderModule(uint32_t binary)
