@@ -110,51 +110,83 @@ void for_each_chunk(int64_t batches, const DeviceContext* device, const std::fun
     for (int64_t start = 0; start < batches; start += limit) fn(start, std::min(limit, batches - start));
 }
 
+// measured on an Apple M3: 40 to 110 ns
+constexpr double THREAD_NS_PER_FLOP = 100;
+constexpr int64_t PARALLEL_WORKGROUPS = 8;
+
+struct Piece {
+    int64_t start;
+    int64_t count;
+    int64_t first;
+    int64_t last;
+    DispatchCost cost;
+
+    at::Tensor of(const at::Tensor& t) const { return t.defined() && t.numel() > 0 ? t.narrow(0, start, count) : at::Tensor(); }
+};
+
+DispatchCost workgroups_cost(int64_t workgroups, double ns) { return DispatchCost{.ns = ns * ceil_div(workgroups, PARALLEL_WORKGROUPS)}; }
+
+// runs once even without steps: the kernels also initialise and finish
+template <typename Flops, typename Fn>
+void for_each_step_range(int64_t steps, Flops&& flops, Fn&& fn)
+{
+    int64_t first = 0;
+    do {
+        int64_t last = first;
+        double ns = 0;
+        while (last < steps && (last == first || ns + flops(last) * THREAD_NS_PER_FLOP <= MAX_SUBMIT_NS)) ns += flops(last++) * THREAD_NS_PER_FLOP;
+        fn(first, last, ns);
+        first = last;
+    } while (first < steps);
+}
+
+template <typename Flops, typename Fn>
+void for_each_piece(const DeviceContext* device, int64_t batches, int64_t steps, Flops&& flops, Fn&& fn)
+{
+    for_each_range(batches, device->properties.limits.maxComputeWorkGroupCount[0], [&](int64_t start, int64_t count) {
+        for_each_step_range(steps, flops, [&](int64_t first, int64_t last, double ns) { fn(Piece{start, count, first, last, workgroups_cost(count, ns)}); });
+    });
+}
+
 void dispatch_cholesky_shader(const at::Tensor& a, const at::Tensor& info)
 {
     DeviceContext* device = get_device_context(a);
-    uint32_t workgroupSizeX = matrix_workgroup(device);
-    for_each_chunk(a.size(0), device, [&](int64_t start, int64_t count) {
-        at::Tensor a_part = a.narrow(0, start, count);
-        at::Tensor info_part = info.narrow(0, start, count);
-
-        kernels::Cholesky::Spec spec{
-            .WG_x = workgroupSizeX,
-        };
-
+    uint32_t threads = matrix_workgroup(device);
+    int64_t n = a.size(1);
+    auto flops = [&](int64_t j) { return 2.0 * j * (1 + ceil_div(n - 1 - j, threads)); };
+    for_each_piece(device, a.size(0), n, flops, [&](const Piece& piece) {
         Bindings io;
         kernels::Cholesky::Push push{
-            .a = io.write(a_part),
-            .info = io.write(info_part),
-            .n = static_cast<uint32_t>(a.size(1)),
+            .a = io.write(piece.of(a)),
+            .info = io.write(piece.of(info)),
+            .n = static_cast<uint32_t>(n),
+            .first = static_cast<uint32_t>(piece.first),
+            .last = static_cast<uint32_t>(piece.last),
         };
-
-        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::CHOLESKY, a.scalar_type()}, device->default_subgroup_size, spec, push, io,
-            static_cast<uint32_t>(count), 1, 1);
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::CHOLESKY, a.scalar_type()}, device->default_subgroup_size,
+            kernels::Cholesky::Spec{.WG_x = threads}, push, io, static_cast<uint32_t>(piece.count), 1, 1, piece.cost);
     });
 }
 
 void dispatch_lu_shader(const at::Tensor& a, const at::Tensor& pivots)
 {
     DeviceContext* device = get_device_context(a);
-    uint32_t workgroupSizeX = matrix_workgroup(device);
-    for_each_chunk(a.size(0), device, [&](int64_t start, int64_t count) {
-        at::Tensor a_part = a.narrow(0, start, count);
-        at::Tensor pivots_part = pivots.narrow(0, start, count);
-
-        kernels::Lu::Spec spec{
-            .WG_x = workgroupSizeX,
-        };
-
+    uint32_t threads = matrix_workgroup(device);
+    int64_t m = a.size(1);
+    int64_t n = a.size(2);
+    auto flops = [&](int64_t j) { return 1.0 * (m - j) + 2.0 * ceil_div((m - 1 - j) * (n - 1 - j), threads); };
+    for_each_piece(device, a.size(0), std::min(m, n), flops, [&](const Piece& piece) {
         Bindings io;
         kernels::Lu::Push push{
-            .a = io.write(a_part),
-            .pivots = io.write(pivots.numel() > 0 ? pivots_part : at::Tensor()),
-            .m = static_cast<uint32_t>(a.size(1)),
-            .n = static_cast<uint32_t>(a.size(2)),
+            .a = io.write(piece.of(a)),
+            .pivots = io.write(piece.of(pivots)),
+            .m = static_cast<uint32_t>(m),
+            .n = static_cast<uint32_t>(n),
+            .first = static_cast<uint32_t>(piece.first),
+            .last = static_cast<uint32_t>(piece.last),
         };
-        dispatch_kernel(
-            device, ShaderKey{torchvulkan::Kernel::LU, a.scalar_type()}, device->default_subgroup_size, spec, push, io, static_cast<uint32_t>(count), 1, 1);
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::LU, a.scalar_type()}, device->default_subgroup_size, kernels::Lu::Spec{.WG_x = threads}, push,
+            io, static_cast<uint32_t>(piece.count), 1, 1, piece.cost);
     });
 }
 
@@ -164,58 +196,71 @@ void dispatch_triangular_solve_shader(const at::Tensor& a, const at::Tensor& x, 
     if (count == 0 || x.size(1) == 0) return;
     DeviceContext* device = get_device_context(x);
     uint32_t workgroupSizeX = get_dtype_workgroup_size(x.scalar_type(), 1, device);
+    uint32_t groups = get_group_count(count, workgroupSizeX);
 
     kernels::TriangularSolve::Spec spec{
         .UPPER = upper,
         .UNIT_DIAGONAL = unit,
         .WG_x = workgroupSizeX,
     };
-
-    Bindings io;
-    kernels::TriangularSolve::Push push{
-        .a = io.read(a),
-        .x = io.write(x),
-        .count = count,
-        .n = static_cast<uint32_t>(x.size(1)),
-        .k = static_cast<uint32_t>(x.size(2)),
-    };
-
-    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::TRIANGULAR_SOLVE, x.scalar_type()}, device->default_subgroup_size, spec, push, io,
-        get_group_count(count, workgroupSizeX), 1, 1);
+    auto flops = [](int64_t row) { return 2.0 * row; };
+    for_each_step_range(x.size(1), flops, [&](int64_t first, int64_t last, double ns) {
+        Bindings io;
+        kernels::TriangularSolve::Push push{
+            .a = io.read(a),
+            .x = io.write(x),
+            .count = count,
+            .n = static_cast<uint32_t>(x.size(1)),
+            .k = static_cast<uint32_t>(x.size(2)),
+            .first = static_cast<uint32_t>(first),
+            .last = static_cast<uint32_t>(last),
+        };
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::TRIANGULAR_SOLVE, x.scalar_type()}, device->default_subgroup_size, spec, push, io, groups, 1, 1,
+            workgroups_cost(groups, ns));
+    });
 }
 
 void dispatch_householder_shader(HouseholderMode mode, const at::Tensor& a, const at::Tensor& tau, const at::Tensor& c, bool left, bool transpose)
 {
     DeviceContext* device = get_device_context(a);
-    uint32_t workgroupSizeX = matrix_workgroup(device);
-    for_each_chunk(a.size(0), device, [&](int64_t start, int64_t count) {
-        at::Tensor a_part = a.narrow(0, start, count);
-        at::Tensor tau_part = tau.narrow(0, start, count);
-        at::Tensor c_part = c.defined() ? c.narrow(0, start, count) : at::Tensor();
+    uint32_t threads = matrix_workgroup(device);
+    int64_t m = a.size(1);
+    int64_t n = a.size(2);
+    int64_t k = tau.size(1);
+    bool ormqr = mode == HouseholderMode::ORMQR;
+    bool geqrf = mode == HouseholderMode::GEQRF;
+    kernels::Householder::Spec spec{
+        .MODE = mode,
+        .LEFT = left,
+        .TRANSPOSE = transpose,
+        .WG_x = threads,
+    };
 
-        kernels::Householder::Spec spec{
-            .MODE = mode,
-            .LEFT = left,
-            .TRANSPOSE = transpose,
-            .WG_x = workgroupSizeX,
-        };
-        // geqrf writes a and tau, ormqr applies them to c, and the rest rewrite a from them
-        bool ormqr = mode == HouseholderMode::ORMQR;
-        bool geqrf = mode == HouseholderMode::GEQRF;
-        at::Tensor tau_used = tau.numel() > 0 ? tau_part : at::Tensor();
+    auto flops = [&](int64_t step) {
+        if (ormqr) {
+            bool ascending = left == transpose;
+            int64_t j = ascending ? step : k - 1 - step;
+            return 4.0 * (c.size(left ? 1 : 2) - j) * ceil_div(c.size(left ? 2 : 1), threads);
+        }
+        int64_t j = geqrf ? step : k - 1 - step;
+        return (m - j) * ((geqrf ? 3.0 : 1.0) + 4.0 * ceil_div(n - 1 - j, threads));
+    };
+    for_each_piece(device, a.size(0), k, flops, [&](const Piece& piece) {
         Bindings io;
         kernels::Householder::Push push{
-            .a = ormqr ? io.read(a_part) : io.write(a_part),
-            .tau = geqrf ? io.write(tau_used) : io.read(tau_used),
-            .c = ormqr ? io.write(c_part) : io.read(c_part),
-            .m = static_cast<uint32_t>(a.size(1)),
-            .n = static_cast<uint32_t>(a.size(2)),
-            .k = static_cast<uint32_t>(tau.size(1)),
+            .a = ormqr ? io.read(piece.of(a)) : io.write(piece.of(a)),
+            .tau = geqrf ? io.write(piece.of(tau)) : io.read(piece.of(tau)),
+            .c = ormqr ? io.write(piece.of(c)) : io.read(piece.of(c)),
+            .m = static_cast<uint32_t>(m),
+            .n = static_cast<uint32_t>(n),
+            .k = static_cast<uint32_t>(k),
             .cm = static_cast<uint32_t>(c.defined() ? c.size(1) : 0),
             .cn = static_cast<uint32_t>(c.defined() ? c.size(2) : 0),
+            .first = static_cast<uint32_t>(piece.first),
+            .last = static_cast<uint32_t>(piece.last),
         };
-        dispatch_kernel(
-            device, ShaderKey{torchvulkan::Kernel::HOUSEHOLDER, a.scalar_type()}, device->default_subgroup_size, spec, push, io, static_cast<uint32_t>(count));
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::HOUSEHOLDER, a.scalar_type()}, device->default_subgroup_size, spec, push, io,
+            static_cast<uint32_t>(piece.count), 1, 1, piece.cost);
     });
 }
 
