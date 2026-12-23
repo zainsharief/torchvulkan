@@ -124,6 +124,9 @@ Match the code around your change. In particular:
 - Put 8-byte push-constant members before 4-byte ones.
 - Op-specific specialization constants start at ID 24. Check that the IDs don't collide with those of the helpers
   your kernel imports.
+- Use `dispatch_thread` or `flat_thread` from `core/indexing.slang` instead of `SV_DispatchThreadID`, which MoltenVK
+  gets wrong in a sliced dispatch.
+- Never let one workgroup depend on another in the same dispatch: they may run in different submissions.
 - Every subgroup in a workgroup must reach the same barriers. Don't size `groupshared` arrays with a
   specialization constant.
 - Avoid names reserved in Metal Shading Language (for example `thread`): they break pipeline creation on macOS.

@@ -77,6 +77,9 @@ def read_layout(path: Path) -> tuple[tuple, tuple]:
         spec.append((parameter['name'], binding['index'], SCALAR_BYTES[scalar]))
 
     (entry,) = reflection['entryPoints']
+    if any(p.get('semanticName') == 'SV_DISPATCHTHREADID' for p in entry.get('parameters', [])):
+        raise ValueError(f'{path}: {entry["name"]} takes SV_DispatchThreadID, which is wrong in a sliced dispatch on MoltenVK; '
+                         'use dispatch_thread() from core/indexing.slang')
     blocks = [p for p in entry.get('parameters', []) if p.get('binding', {}).get('kind') == 'uniform']
     if len(blocks) > 1:
         raise ValueError(f'{path}: {entry["name"]} takes {len(blocks)} uniform parameters; put them in one push constant struct')
