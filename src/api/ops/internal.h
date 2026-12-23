@@ -7,12 +7,6 @@
 
 namespace torchvulkan {
 
-// ops/binary.cpp
-at::Tensor add_vulkan(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha);
-at::Tensor multiply_vulkan(const at::Tensor& self, const at::Tensor& other);
-at::Tensor divide_vulkan(const at::Tensor& self, const at::Tensor& other);
-at::Tensor divide_scalar_vulkan(const at::Tensor& self, const at::Scalar& other);
-
 struct ComplexParts {
     at::Tensor re;
     at::Tensor im;
