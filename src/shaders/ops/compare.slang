@@ -136,8 +136,10 @@ public void dispatchCompare<T : ITorchVulkan, B : ITorchVulkan, let VEC_SIZE : i
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void compare_main<T : ITorchVulkan, B : ITorchVulkan, let VEC_SIZE : int>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform ComparePushConstants<T> pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     dispatchCompare<T, B, VEC_SIZE>(gi, pcs);
 }

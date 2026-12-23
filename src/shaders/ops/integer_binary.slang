@@ -124,8 +124,10 @@ public void integerBinaryKernel<T : ITorchVulkan>(uint3 gi, IntegerBinaryPushCon
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void integer_binary_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform IntegerBinaryPushConstants<T> pcs) where T.Accum : __BuiltinIntegerType
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     integerBinaryKernel<T>(gi, pcs);
 }

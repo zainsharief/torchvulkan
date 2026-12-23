@@ -74,8 +74,10 @@ public void whereKernel<T : ITorchVulkan, B : ITorchVulkan>(
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void where_main<T : ITorchVulkan, B : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform WherePushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     whereKernel<T, B>(gi, pcs.tensor_cond, pcs.tensor_a, pcs.tensor_b, pcs.tensor_out, pcs.metadata, pcs.numel);
 }

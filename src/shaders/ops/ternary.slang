@@ -115,9 +115,11 @@ public void ternaryKernel<T : ITorchVulkan, Op : ITernaryOp<T>>(uint3 gi, Ternar
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void ternary_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform TernaryPushConstants<T> pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     switch (OP)
     {
     case 0: ternaryKernel<T, AddcmulOp<T>>(gi, pcs); break;

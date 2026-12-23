@@ -91,8 +91,10 @@ public void sortKernel<T : ITorchVulkan>(uint3 gi, SortPushConstants pcs)
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void sort_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform SortPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     sortKernel<T>(gi, pcs);
 }

@@ -90,8 +90,10 @@ public void scatterKernel<T : ITorchVulkan>(uint3 gi, ScatterPushConstants pcs)
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void scatter_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform ScatterPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     scatterKernel<T>(gi, pcs);
 }

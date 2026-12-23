@@ -554,8 +554,10 @@ void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushCo
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void grid_sample_main<T : __BuiltinFloatingPointType>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform GridSamplePushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     gridSampleKernel<T>(gi, pcs);
 }

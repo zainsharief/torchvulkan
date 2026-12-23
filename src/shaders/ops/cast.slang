@@ -81,8 +81,10 @@ public void castKernel<Src : ITorchVulkan, Dst : ITorchVulkan, let VEC_SIZE : in
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void cast_main<Src : ITorchVulkan, Dst : ITorchVulkan, let VEC_SIZE : int>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform CastPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     castKernel<Src, Dst, VEC_SIZE>(gi, pcs.tensor_in, pcs.tensor_out, pcs.metadata, pcs.numel);
 }

@@ -19,9 +19,11 @@ public struct MultinomialPushConstants
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void multinomial_main<R : __BuiltinFloatingPointType & IRandomReal>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform MultinomialPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     uint index = flat_thread(gi, WG_x);
     if (index >= pcs.numel) return;
 

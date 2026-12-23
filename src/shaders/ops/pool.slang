@@ -327,8 +327,10 @@ void poolKernel<T : ITorchVulkan>(uint3 gi, PoolPushConstants pcs)
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void pool_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform PoolPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     poolKernel<T>(gi, pcs);
 }

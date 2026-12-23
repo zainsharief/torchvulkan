@@ -73,9 +73,11 @@ public void indexGatherKernel<M : IElementMover>(uint3 gi, IndexGatherPushConsta
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void index_gather_main<T>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform IndexGatherPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     indexGatherKernel<PointerMover<T>>(gi, pcs);
 }
 
@@ -83,8 +85,10 @@ void index_gather_main<T>(
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void index_gather_emulated_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform IndexGatherPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     indexGatherKernel<ElementMover<T>>(gi, pcs);
 }

@@ -47,8 +47,10 @@ void resampleU8Kernel<T : ITorchVulkan, W : ITorchVulkan>(uint64_t idx, Resample
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void resample_u8_main<T : ITorchVulkan, W : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform ResampleU8PushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     resampleU8Kernel<T, W>(uint64_t(flat_thread(gi, WG_x)), pcs);
 }

@@ -49,8 +49,10 @@ void triangularSolveKernel<T : __BuiltinFloatingPointType>(uint64_t idx, Triangu
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void triangular_solve_main<T : __BuiltinFloatingPointType>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform TriangularSolvePushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     triangularSolveKernel<T>(uint64_t(flat_thread(gi, WG_x)), pcs);
 }

@@ -1,3 +1,5 @@
+import core.indexing;
+
 module eig;
 
 [[vk::constant_id(0)]] public const uint WG_x = 0;
@@ -908,8 +910,10 @@ void eigKernel<T : __BuiltinFloatingPointType>(uint64_t idx, EigPushConstants pc
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void eig_main<T : __BuiltinFloatingPointType>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform EigPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     eigKernel<T>(uint64_t(gi.x), pcs);
 }

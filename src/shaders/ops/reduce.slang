@@ -83,8 +83,10 @@ public void dispatchReduce<T : ITorchVulkan>(uint3 gi, ReducePushConstants pcs)
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void reduce_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform ReducePushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     dispatchReduce<T>(gi, pcs);
 }

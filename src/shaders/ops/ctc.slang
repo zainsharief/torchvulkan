@@ -196,9 +196,9 @@ void gradKernel<T : __BuiltinFloatingPointType>(uint64_t idx, CtcPushConstants p
 void ctc_main<T : __BuiltinFloatingPointType>(
     uint3 group : SV_GroupID,
     uint3 thread : SV_GroupThreadID,
-    uint3 gi : SV_DispatchThreadID,
     uniform CtcPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     uint b = flat_group(group);
     if (MODE != 2 && b >= pcs.batch) return;
     if (MODE == 0) alphaKernel<T>(b, thread.x, pcs);

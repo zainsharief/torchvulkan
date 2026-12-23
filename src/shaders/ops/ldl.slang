@@ -371,9 +371,11 @@ void solve<T : __BuiltinFloatingPointType>(int64_t batch, int column, LdlPushCon
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void ldl_main<T : __BuiltinFloatingPointType>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform LdlPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     uint64_t idx = uint64_t(flat_thread(gi, WG_x));
     if (idx >= pcs.count) return;
     if (MODE == 0) factor<T>(int64_t(idx), pcs);

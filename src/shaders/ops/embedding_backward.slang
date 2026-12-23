@@ -57,8 +57,10 @@ public void embeddingBackwardKernel<T : ITorchVulkan>(uint3 gi, EmbeddingBackwar
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void embedding_backward_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform EmbeddingBackwardPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     embeddingBackwardKernel<T>(gi, pcs);
 }

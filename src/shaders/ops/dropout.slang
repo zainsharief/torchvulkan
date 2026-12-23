@@ -21,9 +21,11 @@ public struct DropoutPushConstants<A : ITorchVulkan>
 [numthreads(WG_x, 1, 1)]
 // the mask is a bool tensor, stored as B
 void dropout_main<T : IRandomDtype, B : ITorchVulkan, let VEC_SIZE : int>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform DropoutPushConstants<T.Accum> pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     typealias R = T.Real;
     typealias A = T.Accum;
 

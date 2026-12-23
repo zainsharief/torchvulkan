@@ -8,6 +8,12 @@ public uint flat_group(uint3 group)
     return group.y * GROUP_ROW + group.x;
 }
 
+// not SV_DispatchThreadID: MoltenVK drops a sliced dispatch's base from it
+public uint3 dispatch_thread(uint3 group, uint3 thread, uint workgroupSize)
+{
+    return uint3(group.x * workgroupSize + thread.x, group.y, group.z);
+}
+
 public uint flat_thread(uint3 gi, uint workgroupSize)
 {
     return gi.y * GROUP_ROW * workgroupSize + gi.x;

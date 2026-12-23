@@ -52,9 +52,11 @@ public void copyKernel<M : IElementMover>(
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void copy_main<T>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform CopyPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     copyKernel<PointerMover<T>>(gi, pcs.tensor_in, pcs.tensor_out, pcs.metadata, pcs.numel);
 }
 
@@ -62,8 +64,10 @@ void copy_main<T>(
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void copy_emulated_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform CopyPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     copyKernel<ElementMover<T>>(gi, pcs.tensor_in, pcs.tensor_out, pcs.metadata, pcs.numel);
 }

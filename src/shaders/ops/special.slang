@@ -105,8 +105,10 @@ public void specialKernel<T : ITorchVulkan>(uint3 gi, SpecialPushConstants pcs)
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void special_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform SpecialPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     specialKernel<T>(gi, pcs);
 }

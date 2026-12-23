@@ -67,8 +67,10 @@ public void argReduceKernel<T : ITorchVulkan>(
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void arg_reduce_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform ArgReducePushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     argReduceKernel<T>(gi, pcs.tensor_in, pcs.tensor_out, pcs.metadata, pcs.num_lines, pcs.reduce_stride, pcs.reduce_size);
 }

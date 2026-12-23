@@ -262,9 +262,11 @@ T evaluate<T : ITorchVulkan>(T.Accum a, T.Accum b, Params<T.Accum> p)
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void binary_main<T : ITorchVulkan, let VEC_SIZE : int>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform BinaryPushConstants<T> pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     uint idx = flat_thread(gi, WG_x);
     T.Accum scalar_a = T.Accum.fromPushScalar(pcs.scalar_a);
     T.Accum scalar_b = T.Accum.fromPushScalar(pcs.scalar_b);

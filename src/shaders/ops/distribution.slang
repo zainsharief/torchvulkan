@@ -238,8 +238,10 @@ public void dispatchDistribution<T : IRandomDtype>(uint3 gi, DistributionPushCon
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void distribution_main<T : IRandomDtype>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform DistributionPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     dispatchDistribution<T>(gi, pcs);
 }

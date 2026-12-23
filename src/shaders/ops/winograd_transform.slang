@@ -1,5 +1,6 @@
 module winograd_transform;
 
+import core.indexing;
 import helpers.winograd;
 
 [[vk::constant_id(0)]] const uint MODE = 0;
@@ -105,9 +106,11 @@ void transformFilterGrad<T : ITorchVulkan>(uint col, uint row, WinogradPushConst
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void winograd_transform_main<T : ITorchVulkan>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform WinogradPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     if (MODE == 0) transformFilter<T>(gi.x, gi.y, pcs);
     else if (MODE == 1) transformInput<T>(gi.x, gi.y, pcs);
     else if (MODE == 2) transformOutput<T>(gi.x, gi.y, pcs);

@@ -132,8 +132,10 @@ public void dispatchUnary<T : ITorchVulkan, let VEC_SIZE : int>(uint3 gi, UnaryP
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
 void unary_main<T : ITorchVulkan, let VEC_SIZE : int>(
-    uint3 gi : SV_DispatchThreadID,
+    uint3 group : SV_GroupID,
+    uint3 thread : SV_GroupThreadID,
     uniform UnaryPushConstants pcs)
 {
+    uint3 gi = dispatch_thread(group, thread, WG_x);
     dispatchUnary<T, VEC_SIZE>(gi, pcs);
 }
