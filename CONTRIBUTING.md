@@ -113,6 +113,8 @@ Match the code around your change. In particular:
 - If PyTorch's composite for an op already works on the device, don't register the op.
 - Don't chunk an op for time or call `flush()` to break it up: the dispatcher slices long dispatches and submits by
   estimated time. Pass a `DispatchCost` when a kernel does far more work than its tensors' sizes suggest.
+- A single workgroup can't be sliced. A kernel that runs a whole algorithm in one takes a range of steps and keeps its
+  state in buffers (see `for_each_piece` in `linalg.cpp`).
 - Split work for the device's limits with `for_each_range`, and temporaries for its memory with `rows_in_budget`.
 - Name tuning params and read them by name (`config["bk"]`). List the kernels that read a param if not all do.
 - Don't register a `CompositeImplicitAutograd` op at `PrivateUse1`: it breaks autograd.
