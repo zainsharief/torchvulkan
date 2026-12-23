@@ -264,36 +264,54 @@ void dispatch_householder_shader(HouseholderMode mode, const at::Tensor& a, cons
     });
 }
 
+constexpr int64_t JACOBI_MAX_SWEEPS = 60;
+constexpr int64_t JACOBI_USUAL_SWEEPS = 10;
+constexpr int32_t JACOBI_CONVERGED = 2; // must match CONVERGED in jacobi.slang
+
 // a complex a and v (SVD only) go to the shader as (re, im) pairs
 void dispatch_jacobi_shader(JacobiMode mode, const at::Tensor& a, const at::Tensor& v)
 {
+    int64_t m = a.size(1);
     int64_t n = a.size(2);
     int64_t pairs = (n + 1) / 2;
+    int64_t rounds = std::max<int64_t>(2 * pairs - 1, 1);
     at::ScalarType real = c10::toRealValueType(a.scalar_type());
     // per pair: the rotation's cos and sin, and the phase it divides out
     at::Tensor rotations = at::empty({a.size(0), std::max<int64_t>(pairs, 1), 4}, a.options().dtype(real));
+    at::Tensor state = at::empty({a.size(0)}, a.options().dtype(at::kInt));
     DeviceContext* device = get_device_context(a);
-    uint32_t workgroupSizeX = matrix_workgroup(device);
-    for_each_chunk(a.size(0), device, [&](int64_t start, int64_t count) {
-        at::Tensor a_part = a.narrow(0, start, count);
-        at::Tensor v_part = v.narrow(0, start, count);
-        at::Tensor r_part = rotations.narrow(0, start, count);
+    uint32_t threads = matrix_workgroup(device);
 
-        kernels::Jacobi::Spec spec{
-            .MODE = mode,
-            .WG_x = workgroupSizeX,
-            .COMPLEX = a.is_complex(),
-        };
+    kernels::Jacobi::Spec spec{
+        .MODE = mode,
+        .WG_x = threads,
+        .COMPLEX = a.is_complex(),
+    };
+
+    double rotated = mode == JacobiMode::SVD ? 6.0 * ceil_div(pairs * m, threads) : 12.0 * ceil_div(pairs * n, threads);
+    double measured = mode == JacobiMode::SVD ? 6.0 * m * ceil_div(pairs, threads) : 0.0;
+    double round_flops = (a.is_complex() ? 4 : 1) * (measured + rotated + 6.0 * ceil_div(pairs * n, threads));
+    auto flops = [&](int64_t) { return round_flops; };
+    bool converged = false;
+    for_each_piece(device, a.size(0), rounds * JACOBI_MAX_SWEEPS, flops, [&](const Piece& piece) {
+        if (piece.first == 0) converged = false;
+        if (converged) return;
         Bindings io;
         kernels::Jacobi::Push push{
-            .a = io.write(a_part),
-            .v = io.write(v_part),
-            .rotations = io.write(r_part),
-            .m = static_cast<uint32_t>(a.size(1)),
+            .a = io.write(piece.of(a)),
+            .v = io.write(piece.of(v)),
+            .rotations = io.write(piece.of(rotations)),
+            .state = io.write(piece.of(state)),
+            .m = static_cast<uint32_t>(m),
             .n = static_cast<uint32_t>(n),
             .pairs = static_cast<uint32_t>(pairs),
+            .first = static_cast<uint32_t>(piece.first),
+            .last = static_cast<uint32_t>(piece.last),
         };
-        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::JACOBI, real}, device->default_subgroup_size, spec, push, io, static_cast<uint32_t>(count));
+        double usual_share = std::min(1.0, double(JACOBI_USUAL_SWEEPS * rounds) / (piece.last - piece.first));
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::JACOBI, real}, device->default_subgroup_size, spec, push, io, static_cast<uint32_t>(piece.count),
+            1, 1, DispatchCost{.ns = piece.cost.ns * usual_share});
+        if (piece.last < rounds * JACOBI_MAX_SWEEPS) converged = at::eq(piece.of(state), JACOBI_CONVERGED).all().item<bool>();
     });
 }
 
