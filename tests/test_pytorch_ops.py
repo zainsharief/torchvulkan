@@ -100,9 +100,10 @@ def allow_float32_overflow(actual, expected):
         return expected
     if actual.layout != torch.strided or expected.layout != torch.strided or actual.shape != expected.shape:
         return expected
-    actual = actual.detach().to(expected.device, expected.dtype)
-    overflowed = actual.isinf() & (expected.abs() > torch.finfo(torch.float32).max) & (actual.sign() == expected.sign())
-    return torch.where(overflowed, actual, expected) if overflowed.any() else expected
+    # on the CPU: the factory ops' expected values are on the device too, which may not compare float64
+    actual, reference = actual.detach().to("cpu", expected.dtype), expected.detach().cpu()
+    overflowed = actual.isinf() & (reference.abs() > torch.finfo(torch.float32).max) & (actual.sign() == reference.sign())
+    return torch.where(overflowed, actual, reference).to(expected.device) if overflowed.any() else expected
 
 MATMUL_OPS = ("bmm", "baddbmm", "mm", "addmm", "addbmm", "matmul", "__rmatmul__")
 
