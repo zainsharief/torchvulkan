@@ -216,10 +216,12 @@ void VulkanAllocator::copy_device_to_device(void* dest, uint64_t dest_offset, co
     dstDevice->shader_manager->dispatchCopy(upload, /* srcOffset = */ 0, dstBuffer, dest_offset, count, /* release_after = */ upload);
 }
 
-VulkanBuffer* VulkanAllocator::createBuffer(DeviceContext* device, size_t size, MemoryUsage usage)
+VulkanBuffer* VulkanAllocator::createBuffer(DeviceContext* device, size_t size, MemoryUsage usage, VkResult* result)
 {
     auto buffer = std::make_unique<VulkanBuffer>(device);
-    if (buffer->createBuffer(size, usage) != VK_SUCCESS) return nullptr;
+    VkResult status = buffer->createBuffer(size, usage);
+    if (result != nullptr) *result = status;
+    if (status != VK_SUCCESS) return nullptr;
     buffer->setTuning(usage == MemoryUsage::DEVICE_ONLY && TuningScratch::active());
     return buffer.release();
 }
@@ -230,12 +232,10 @@ VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size
     if (usage == MemoryUsage::DEVICE_ONLY && device->overBudget()) device->releaseCachedBuffers(0, usage);
     if (VulkanBuffer* buffer = device->cache.allocateBuffer(size, usage)) return buffer;
 
-    size_t budget = device->memoryBudget();
-    size_t used = device->memoryUsage();
-
-    if (usage != MemoryUsage::DEVICE_ONLY || used + size <= budget)
+    VkResult result = VK_SUCCESS;
+    if (device->hasRoom(size, usage))
     {
-        if (VulkanBuffer* buffer = createBuffer(device, size, usage)) return buffer;
+        if (VulkanBuffer* buffer = createBuffer(device, size, usage, &result)) return buffer;
     }
 
     bool retried = false;
@@ -244,25 +244,45 @@ VulkanBuffer* VulkanAllocator::allocateBuffer(DeviceContext* device, size_t size
         retried = true;
     };
 
-    if (device->releaseCachedBuffers(size, usage))
+    // free what we can and try again
+    device->releaseCachedBuffers(size, usage);
+    if (device->hasRoom(size, usage))
     {
         countRetry();
-        if (VulkanBuffer* buffer = createBuffer(device, size, usage)) return buffer;
+        if (VulkanBuffer* buffer = createBuffer(device, size, usage, &result)) return buffer;
     }
 
     // on unified memory staging buffers share the heap, so freeing the other pools can make room too
     // this is bad for discrete GPUs, but should only happen on an OOM so acceptable
     for (const MemoryUsage& m : {MemoryUsage::DEVICE_ONLY, MemoryUsage::DEVICE_TO_HOST, MemoryUsage::HOST_TO_DEVICE})
-    {        
-        if (m != usage && device->releaseCachedBuffers(size, m))
+    {
+        if (m == usage) continue;
+        device->releaseCachedBuffers(size, m);
+        if (device->hasRoom(size, usage))
         {
             countRetry();
-            if (VulkanBuffer* buffer = createBuffer(device, size, usage)) return buffer;
+            if (VulkanBuffer* buffer = createBuffer(device, size, usage, &result)) return buffer;
+        }
+    }
+
+    // the machine may be out of memory: the OS may hand some back when the program that took it
+    // exits, so wait for it and try once more
+    bool outOfMemory = result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
+    bool canUseSystemMemory = usage != MemoryUsage::DEVICE_ONLY || device->allow_host_memory;
+    if (outOfMemory && canUseSystemMemory && device->waitForSystemMemory(size))
+    {
+        countRetry();
+        // the ceiling still holds: memory coming back does not raise the cap the user set
+        if (device->hasRoom(size, usage))
+        {
+            if (VulkanBuffer* buffer = createBuffer(device, size, usage, &result)) return buffer;
         }
     }
 
     if (usage == MemoryUsage::DEVICE_ONLY) device->ooms.fetch_add(1);
     TORCH_CHECK_WITH(OutOfMemoryError, false, "torchvulkan [ERROR]: Out of memory on ", device->properties.deviceName, ". Tried to allocate ",
-        size, " bytes with ", device->memoryUsage(), " of ", device->memoryBudget(), " bytes in use."
+        size, " bytes with ", device->memoryUsage(), " of ", device->memoryBudget(), " bytes in use.",
+        " [VRAM ", device->localUsage(), " of ", device->localBudget(), " B, system memory ",
+        device->sharedUsage(), " of ", device->sharedBudget(), " B, Vulkan result ", static_cast<int>(result), "]"
     );
 }

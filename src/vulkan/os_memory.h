@@ -5,6 +5,17 @@
 #include <string>
 #include <vector>
 
+// The machine's physical memory, as the OS reports it: how much it has, and how much is free right now.
+// The free figure moves as other programs allocate and release, so it says what a new allocation can
+// still take without the machine having to page.
+struct SystemMemory {
+    uint64_t total = 0;
+    uint64_t available = 0;
+};
+
+// The OS's own numbers. Empty where the OS does not report them.
+SystemMemory querySystemMemory();
+
 // The Vulkan budget is a share of VRAM, not a reservation: when another process holds memory the OS can't move (CUDA's),
 // Windows moves ours to system memory even under our budget, where shaders run slowly enough to trip the GPU watchdog.
 // Linux drivers can evict our memory to system memory too. The OS's own statistics say how much VRAM is really left.
