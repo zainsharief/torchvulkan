@@ -80,10 +80,7 @@ void dispatch_scatter_shader(
     );
 }
 
-bool can_scatter(const at::Tensor& self, int64_t count)
-{
-    return count < std::numeric_limits<int32_t>::max();
-}
+bool can_scatter(int64_t count) { return count < std::numeric_limits<int32_t>::max(); }
 
 bool is_copy(ScatterMode mode)
 {
@@ -235,7 +232,7 @@ at::Tensor scatter_along_dim(const at::Tensor& self, int64_t dim, const at::Tens
         values = src_nd.as_strided(idx.sizes(), src_nd.strides(), src_nd.storage_offset());
     }
 
-    if (!can_scatter(s, idx.numel())) {
+    if (!can_scatter(idx.numel())) {
         TORCHVULKAN_FALLBACK("This scatter can't run on the Vulkan device. Falling back to CPU.");
         at::Tensor cpu = s.cpu().clone();
         if (mode == ScatterMode::LAST) cpu.scatter_(dim, idx.cpu(), values.cpu());

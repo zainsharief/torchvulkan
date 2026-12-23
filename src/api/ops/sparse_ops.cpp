@@ -398,14 +398,6 @@ at::Tensor sparse_log_softmax_backward_vulkan(const at::Tensor& grad_output, con
 
 // compressed layouts (CSR and friends) compute through COO, which every compressed layout converts to and from
 
-// out (a compressed tensor) takes result's members
-at::Tensor& set_compressed(at::Tensor& out, const at::Tensor& result)
-{
-    auto [compressed, plain] = at::sparse_csr::getCompressedPlainIndices(result);
-    at::sparse_csr::get_sparse_csr_impl(out)->set_member_tensors(compressed, plain, result.values().to(out.scalar_type()), result.sizes());
-    return out;
-}
-
 at::Tensor to_layout(const at::Tensor& coo, at::Layout layout)
 {
     switch (layout) {

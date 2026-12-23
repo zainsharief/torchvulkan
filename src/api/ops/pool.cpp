@@ -122,13 +122,6 @@ void set_axes(std::array<int64_t, 3>& target, const std::vector<int64_t>& values
     for (size_t i = 0; i < values.size(); i++) target[offset + i] = values[i];
 }
 
-std::vector<int64_t> concat(const std::vector<int64_t>& a, const std::vector<int64_t>& b)
-{
-    std::vector<int64_t> r = a;
-    r.insert(r.end(), b.begin(), b.end());
-    return r;
-}
-
 PoolGeometry window_geometry(
     const at::Tensor& self,
     int64_t dims,
