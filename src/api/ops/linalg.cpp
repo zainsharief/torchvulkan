@@ -303,10 +303,12 @@ void dispatch_ldl_shader(LdlMode mode, const at::Tensor& a, const at::Tensor& pi
     at::ScalarType real = c10::toRealValueType(a.scalar_type());
     int64_t n = a.size(1);
     int64_t k = b.defined() ? b.size(2) : 1;
-    uint64_t count = static_cast<uint64_t>(mode == LdlMode::FACTOR ? a.size(0) : b.size(0) * k);
+    bool factor = mode == LdlMode::FACTOR;
+    uint64_t count = static_cast<uint64_t>(factor ? a.size(0) : b.size(0) * k);
     if (count == 0 || n == 0) return;
     DeviceContext* device = get_device_context(a);
     uint32_t workgroupSizeX = get_dtype_workgroup_size(real, 1, device);
+    uint32_t groups = get_group_count(count, workgroupSizeX);
 
     kernels::Ldl::Spec spec{
         .MODE = mode,
@@ -316,20 +318,27 @@ void dispatch_ldl_shader(LdlMode mode, const at::Tensor& a, const at::Tensor& pi
     };
     at::Tensor scratch = at::empty({static_cast<int64_t>(count), 4}, a.options().dtype(real));
 
-    // the factorization writes a, pivots and info; the solve reads them and writes b
-    bool factor = mode == LdlMode::FACTOR;
-    Bindings io;
-    kernels::Ldl::Push push{
-        .a = factor ? io.write(a) : io.read(a),
-        .pivots = factor ? io.write(pivots) : io.read(pivots),
-        .info = factor ? io.write(info) : io.read(info),
-        .b = io.write(b),
-        .scratch = io.write(scratch),
-        .count = count,
-        .n = static_cast<uint32_t>(n),
-        .k = static_cast<uint32_t>(k),
+    auto flops = [&](int64_t step) {
+        double below = step < n ? n - step : step - n + 1;
+        return (a.is_complex() ? 4 : 1) * (factor ? (below + 6) * below : 2 * below);
     };
-    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::LDL, real}, device->default_subgroup_size, spec, push, io, get_group_count(count, workgroupSizeX));
+    for_each_step_range(factor ? n : 2 * n, flops, [&](int64_t first, int64_t last, double ns) {
+        Bindings io;
+        kernels::Ldl::Push push{
+            .a = factor ? io.write(a) : io.read(a),
+            .pivots = factor ? io.write(pivots) : io.read(pivots),
+            .info = factor ? io.write(info) : io.read(info),
+            .b = io.write(b),
+            .scratch = io.write(scratch),
+            .count = count,
+            .n = static_cast<uint32_t>(n),
+            .k = static_cast<uint32_t>(k),
+            .first = static_cast<uint32_t>(first),
+            .last = static_cast<uint32_t>(last),
+        };
+        dispatch_kernel(
+            device, ShaderKey{torchvulkan::Kernel::LDL, real}, device->default_subgroup_size, spec, push, io, groups, 1, 1, workgroups_cost(groups, ns));
+    });
 }
 
 // one thread per workgroup, as eig.slang's barriers require
