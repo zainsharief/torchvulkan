@@ -1,4 +1,17 @@
 #include <torch/extension.h>
+#include <ATen/ops/max_pool2d_with_indices_meta.h>
+#include <ATen/ops/fractional_max_pool3d_meta.h>
+#include <ATen/ops/fractional_max_pool2d_meta.h>
+#include <ATen/ops/adaptive_max_pool3d_meta.h>
+#include <ATen/ops/adaptive_max_pool2d_meta.h>
+#include <ATen/ops/adaptive_max_pool2d_backward_meta.h>
+#include <ATen/ops/adaptive_max_pool3d_backward_meta.h>
+#include <ATen/ops/avg_pool2d_meta.h>
+#include <ATen/ops/avg_pool2d_backward_meta.h>
+#include <ATen/ops/avg_pool3d_meta.h>
+#include <ATen/ops/avg_pool3d_backward_meta.h>
+#include <ATen/ops/max_pool2d_with_indices_backward_meta.h>
+#include <ATen/ops/fractional_max_pool2d_backward_meta.h>
 #include <ATen/native/Pool.h>
 #include <ATen/native/FractionalMaxPooling.h>
 #include <array>
@@ -69,35 +82,18 @@ void dispatch_pool_shader(
     metadataBuilder.push_array(params, 21);
     Metadata metadata = metadataBuilder.build();
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(mode))
-       .push(workgroupSizeX);
-
+    kernels::Pool::Spec spec{.MODE = mode, .WG_x = workgroupSizeX};
     bool reads_indices = mode == PoolMode::MAX_BACKWARD || mode == PoolMode::ADAPTIVE_MAX_BACKWARD;
-    PushConstantBuilder pcs{};
-    materialize_cow(output);
-    if (!reads_indices) materialize_cow(indices);
-    pcs.push(get_tensor_address(input))
-       .push(get_tensor_address(output))
-       .push(indices.defined() ? get_tensor_address(indices) : uint64_t(0))
-       .push(samples.defined() ? get_tensor_address(samples) : uint64_t(0))
-       .push_metadata(&metadata)
-       .push(count);
-
-    std::vector<at::Tensor> reads = {input};
-    if (samples.defined()) reads.push_back(samples);
-    std::vector<at::Tensor> writes = {output};
-    if (indices.defined()) (reads_indices ? reads : writes).push_back(indices);
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::POOL, dtype},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ writes,
-        get_group_count(count, workgroupSizeX), 1, 1
-    );
+    Bindings io;
+    kernels::Pool::Push push{
+        .input = io.read(input),
+        .output = io.write(output),
+        .indices = reads_indices ? io.read(indices) : io.write(indices),
+        .samples = io.read(samples),
+        .metadata = &metadata,
+        .count = count,
+    };
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::POOL, dtype}, device->default_subgroup_size, spec, push, io, get_group_count(count, workgroupSizeX));
 }
 
 std::vector<int64_t> expand_param(at::IntArrayRef values, int64_t dims, const char* name, const char* param)
@@ -248,8 +244,8 @@ std::tuple<at::Tensor&, at::Tensor&> max_pool2d_with_indices_out_vulkan(
 {
     PoolGeometry g = window_geometry(self, 2, kernel_size, stride, padding, dilation, ceil_mode, "max_pool2d");
     auto [o, i] = run_max_pool(self, 2, g, PoolMode::MAX, at::Tensor());
-    fill_out(out, o);
-    fill_out(indices, i);
+    out.copy_(o);
+    indices.copy_(i);
     return std::forward_as_tuple(out, indices);
 }
 
@@ -275,25 +271,14 @@ std::tuple<at::Tensor&, at::Tensor&> max_pool3d_with_indices_out_vulkan(
     at::Tensor& out,
     at::Tensor& indices)
 {
-    auto [o, i] = max_pool3d_with_indices_vulkan(self, kernel_size, stride, padding, dilation, ceil_mode);
-    fill_out(out, o);
-    fill_out(indices, i);
-    return std::forward_as_tuple(out, indices);
+    return fill_outs(max_pool3d_with_indices_vulkan(self, kernel_size, stride, padding, dilation, ceil_mode), out, indices);
 }
 
-at::Tensor& max_pool2d_with_indices_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    const at::Tensor& self,
-    at::IntArrayRef kernel_size,
-    at::IntArrayRef stride,
-    at::IntArrayRef padding,
-    at::IntArrayRef dilation,
-    bool ceil_mode,
-    const at::Tensor& indices,
-    at::Tensor& grad_input)
+at::Tensor max_pool2d_with_indices_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef kernel_size, at::IntArrayRef stride,
+    at::IntArrayRef padding, at::IntArrayRef dilation, bool ceil_mode, const at::Tensor& indices)
 {
     PoolGeometry g = window_geometry(self, 2, kernel_size, stride, padding, dilation, ceil_mode, "max_pool2d_with_indices_backward");
-    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 2, g, PoolMode::MAX_BACKWARD));
+    return max_pool_backward(grad_output, self, indices, 2, g, PoolMode::MAX_BACKWARD);
 }
 
 at::Tensor max_pool3d_with_indices_backward_vulkan(
@@ -359,62 +344,32 @@ at::Tensor avg_pool_backward(const at::Tensor& grad_output, const at::Tensor& se
     return in_layout_of(grad_input.to(grad_output.scalar_type()), self);
 }
 
-at::Tensor& avg_pool2d_out_vulkan(
-    const at::Tensor& self,
-    at::IntArrayRef kernel_size,
-    at::IntArrayRef stride,
-    at::IntArrayRef padding,
-    bool ceil_mode,
-    bool count_include_pad,
-    c10::optional<int64_t> divisor_override,
-    at::Tensor& out)
+at::Tensor avg_pool2d_vulkan(const at::Tensor& self, at::IntArrayRef kernel_size, at::IntArrayRef stride, at::IntArrayRef padding, bool ceil_mode,
+    bool count_include_pad, c10::optional<int64_t> divisor_override)
 {
     PoolGeometry g = avg_geometry(self, 2, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override, "avg_pool2d");
-    return fill_out(out, avg_pool_forward(self, 2, g));
+    return avg_pool_forward(self, 2, g);
 }
 
-at::Tensor& avg_pool3d_out_vulkan(
-    const at::Tensor& self,
-    at::IntArrayRef kernel_size,
-    at::IntArrayRef stride,
-    at::IntArrayRef padding,
-    bool ceil_mode,
-    bool count_include_pad,
-    c10::optional<int64_t> divisor_override,
-    at::Tensor& out)
+at::Tensor avg_pool3d_vulkan(const at::Tensor& self, at::IntArrayRef kernel_size, at::IntArrayRef stride, at::IntArrayRef padding, bool ceil_mode,
+    bool count_include_pad, c10::optional<int64_t> divisor_override)
 {
     PoolGeometry g = avg_geometry(self, 3, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override, "avg_pool3d");
-    return fill_out(out, avg_pool_forward(self, 3, g));
+    return avg_pool_forward(self, 3, g);
 }
 
-at::Tensor& avg_pool2d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    const at::Tensor& self,
-    at::IntArrayRef kernel_size,
-    at::IntArrayRef stride,
-    at::IntArrayRef padding,
-    bool ceil_mode,
-    bool count_include_pad,
-    c10::optional<int64_t> divisor_override,
-    at::Tensor& grad_input)
+at::Tensor avg_pool2d_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef kernel_size, at::IntArrayRef stride,
+    at::IntArrayRef padding, bool ceil_mode, bool count_include_pad, c10::optional<int64_t> divisor_override)
 {
     PoolGeometry g = avg_geometry(self, 2, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override, "avg_pool2d_backward");
-    return fill_out(grad_input, avg_pool_backward(grad_output, self, 2, g));
+    return avg_pool_backward(grad_output, self, 2, g);
 }
 
-at::Tensor& avg_pool3d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    const at::Tensor& self,
-    at::IntArrayRef kernel_size,
-    at::IntArrayRef stride,
-    at::IntArrayRef padding,
-    bool ceil_mode,
-    bool count_include_pad,
-    c10::optional<int64_t> divisor_override,
-    at::Tensor& grad_input)
+at::Tensor avg_pool3d_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef kernel_size, at::IntArrayRef stride,
+    at::IntArrayRef padding, bool ceil_mode, bool count_include_pad, c10::optional<int64_t> divisor_override)
 {
     PoolGeometry g = avg_geometry(self, 3, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override, "avg_pool3d_backward");
-    return fill_out(grad_input, avg_pool_backward(grad_output, self, 3, g));
+    return avg_pool_backward(grad_output, self, 3, g);
 }
 
 PoolGeometry adaptive_geometry(const at::Tensor& self, int64_t dims, at::IntArrayRef output_size, const char* name)
@@ -504,8 +459,8 @@ std::tuple<at::Tensor&, at::Tensor&> adaptive_max_pool2d_out_vulkan(const at::Te
 {
     PoolGeometry g = adaptive_geometry(self, 2, output_size, "adaptive_max_pool2d");
     auto [o, i] = run_max_pool(self, 2, g, PoolMode::ADAPTIVE_MAX, at::Tensor());
-    fill_out(out, o);
-    fill_out(indices, i);
+    out.copy_(o);
+    indices.copy_(i);
     return std::forward_as_tuple(out, indices);
 }
 
@@ -513,25 +468,25 @@ std::tuple<at::Tensor&, at::Tensor&> adaptive_max_pool3d_out_vulkan(const at::Te
 {
     PoolGeometry g = adaptive_geometry(self, 3, output_size, "adaptive_max_pool3d");
     auto [o, i] = run_max_pool(self, 3, g, PoolMode::ADAPTIVE_MAX, at::Tensor());
-    fill_out(out, o);
-    fill_out(indices, i);
+    out.copy_(o);
+    indices.copy_(i);
     return std::forward_as_tuple(out, indices);
 }
 
-at::Tensor& adaptive_max_pool2d_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& indices, at::Tensor& grad_input)
+at::Tensor adaptive_max_pool2d_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& indices)
 {
     check_adaptive_grad_output(grad_output, self, "adaptive_max_pool2d_backward");
     std::vector<int64_t> output_size(grad_output.sizes().end() - 2, grad_output.sizes().end());
     PoolGeometry g = adaptive_geometry(self, 2, output_size, "adaptive_max_pool2d_backward");
-    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 2, g, PoolMode::ADAPTIVE_MAX_BACKWARD));
+    return max_pool_backward(grad_output, self, indices, 2, g, PoolMode::ADAPTIVE_MAX_BACKWARD);
 }
 
-at::Tensor& adaptive_max_pool3d_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& indices, at::Tensor& grad_input)
+at::Tensor adaptive_max_pool3d_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, const at::Tensor& indices)
 {
     check_adaptive_grad_output(grad_output, self, "adaptive_max_pool3d_backward");
     std::vector<int64_t> output_size(grad_output.sizes().end() - 3, grad_output.sizes().end());
     PoolGeometry g = adaptive_geometry(self, 3, output_size, "adaptive_max_pool3d_backward");
-    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 3, g, PoolMode::ADAPTIVE_MAX_BACKWARD));
+    return max_pool_backward(grad_output, self, indices, 3, g, PoolMode::ADAPTIVE_MAX_BACKWARD);
 }
 
 std::tuple<at::Tensor, at::Tensor> fractional_max_pool(
@@ -546,13 +501,6 @@ std::tuple<at::Tensor, at::Tensor> fractional_max_pool(
     else at::native::fractional_max_pool_check_shape<3>(self, random_samples);
     auto [leading, spatial] = split_spatial(self, dims, name);
     std::vector<int64_t> k = expand_param(kernel_size, dims, name, "kernel_size");
-    TORCH_CHECK(static_cast<int64_t>(output_size.size()) == dims, name, ": output_size must be ", dims);
-    for (int64_t a = 0; a < dims; a++) {
-        TORCH_CHECK(output_size[a] + k[a] - 1 < spatial[a] + 1, name, "(): pool size ", k[a], " too large relative to input size ", spatial[a]);
-    }
-    for (int64_t i = 1; i < self.dim(); i++) {
-        TORCH_CHECK(self.size(i) > 0, name, "(): Expected input to have non-zero size for non-batch dimensions, but got ", self.sizes());
-    }
 
     PoolGeometry g;
     set_axes(g.in, spatial);
@@ -573,8 +521,8 @@ std::tuple<at::Tensor&, at::Tensor&> fractional_max_pool2d_out_vulkan(
     at::Tensor& indices)
 {
     auto [o, i] = fractional_max_pool(self, 2, kernel_size, output_size, random_samples, "fractional_max_pool2d");
-    fill_out(output, o);
-    fill_out(indices, i);
+    output.copy_(o);
+    indices.copy_(i);
     return std::forward_as_tuple(output, indices);
 }
 
@@ -587,20 +535,15 @@ std::tuple<at::Tensor&, at::Tensor&> fractional_max_pool3d_out_vulkan(
     at::Tensor& indices)
 {
     auto [o, i] = fractional_max_pool(self, 3, kernel_size, output_size, random_samples, "fractional_max_pool3d");
-    fill_out(output, o);
-    fill_out(indices, i);
+    output.copy_(o);
+    indices.copy_(i);
     return std::forward_as_tuple(output, indices);
 }
 
-at::Tensor& fractional_max_pool2d_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    const at::Tensor& self,
-    at::IntArrayRef /* kernel_size */,
-    at::IntArrayRef /* output_size */,
-    const at::Tensor& indices,
-    at::Tensor& grad_input)
+at::Tensor fractional_max_pool2d_backward_vulkan(
+    const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef /* kernel_size */, at::IntArrayRef /* output_size */, const at::Tensor& indices)
 {
-    return fill_out(grad_input, max_pool_backward(grad_output, self, indices, 2));
+    return max_pool_backward(grad_output, self, indices, 2);
 }
 
 at::Tensor fractional_max_pool3d_backward_vulkan(
@@ -682,16 +625,17 @@ at::Tensor& max_unpool3d_out_vulkan(
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("max_pool2d_with_indices.out", &max_pool2d_with_indices_out_vulkan);
+    m.impl("max_pool2d_with_indices.out", &StructuredKernel<&max_pool2d_with_indices_out_vulkan, at::meta::structured_max_pool2d_with_indices>::out);
     m.impl("max_pool3d_with_indices", &max_pool3d_with_indices_vulkan);
     m.impl("max_pool3d_with_indices.out", &max_pool3d_with_indices_out_vulkan);
-    m.impl("max_pool2d_with_indices_backward.grad_input", &max_pool2d_with_indices_backward_out_vulkan);
+    m.impl("max_pool2d_with_indices_backward.grad_input",
+        &StructuredKernel<&max_pool2d_with_indices_backward_vulkan, at::meta::structured_max_pool2d_with_indices_backward>::out);
     m.impl("max_pool3d_with_indices_backward", &max_pool3d_with_indices_backward_vulkan);
     m.impl("max_pool3d_with_indices_backward.grad_input", &max_pool3d_with_indices_backward_out_vulkan);
-    m.impl("avg_pool2d.out", &avg_pool2d_out_vulkan);
-    m.impl("avg_pool3d.out", &avg_pool3d_out_vulkan);
-    m.impl("avg_pool2d_backward.grad_input", &avg_pool2d_backward_out_vulkan);
-    m.impl("avg_pool3d_backward.grad_input", &avg_pool3d_backward_out_vulkan);
+    m.impl("avg_pool2d.out", &StructuredKernel<&avg_pool2d_vulkan, at::meta::structured_avg_pool2d>::out);
+    m.impl("avg_pool3d.out", &StructuredKernel<&avg_pool3d_vulkan, at::meta::structured_avg_pool3d>::out);
+    m.impl("avg_pool2d_backward.grad_input", &StructuredKernel<&avg_pool2d_backward_vulkan, at::meta::structured_avg_pool2d_backward>::out);
+    m.impl("avg_pool3d_backward.grad_input", &StructuredKernel<&avg_pool3d_backward_vulkan, at::meta::structured_avg_pool3d_backward>::out);
     m.impl("_adaptive_avg_pool2d", &adaptive_avg_pool2d_vulkan);
     m.impl("_adaptive_avg_pool3d", &adaptive_avg_pool3d_vulkan);
     m.impl("_adaptive_avg_pool2d_backward", &adaptive_avg_pool2d_backward_vulkan);
@@ -699,13 +643,16 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("adaptive_avg_pool2d.out", &adaptive_avg_pool2d_out_vulkan);
     m.impl("adaptive_avg_pool3d.out", &adaptive_avg_pool3d_out_vulkan);
     m.impl("adaptive_avg_pool3d_backward.grad_input", &adaptive_avg_pool3d_backward_out_vulkan);
-    m.impl("adaptive_max_pool2d.out", &adaptive_max_pool2d_out_vulkan);
-    m.impl("adaptive_max_pool3d.out", &adaptive_max_pool3d_out_vulkan);
-    m.impl("adaptive_max_pool2d_backward.grad_input", &adaptive_max_pool2d_backward_out_vulkan);
-    m.impl("adaptive_max_pool3d_backward.grad_input", &adaptive_max_pool3d_backward_out_vulkan);
-    m.impl("fractional_max_pool2d.output", &fractional_max_pool2d_out_vulkan);
-    m.impl("fractional_max_pool3d.output", &fractional_max_pool3d_out_vulkan);
-    m.impl("fractional_max_pool2d_backward.grad_input", &fractional_max_pool2d_backward_out_vulkan);
+    m.impl("adaptive_max_pool2d.out", &StructuredKernel<&adaptive_max_pool2d_out_vulkan, at::meta::structured_adaptive_max_pool2d>::out);
+    m.impl("adaptive_max_pool3d.out", &StructuredKernel<&adaptive_max_pool3d_out_vulkan, at::meta::structured_adaptive_max_pool3d>::out);
+    m.impl("adaptive_max_pool2d_backward.grad_input",
+        &StructuredKernel<&adaptive_max_pool2d_backward_vulkan, at::meta::structured_adaptive_max_pool2d_backward>::out);
+    m.impl("adaptive_max_pool3d_backward.grad_input",
+        &StructuredKernel<&adaptive_max_pool3d_backward_vulkan, at::meta::structured_adaptive_max_pool3d_backward>::out);
+    m.impl("fractional_max_pool2d.output", &StructuredKernel<&fractional_max_pool2d_out_vulkan, at::meta::structured_fractional_max_pool2d>::out);
+    m.impl("fractional_max_pool3d.output", &StructuredKernel<&fractional_max_pool3d_out_vulkan, at::meta::structured_fractional_max_pool3d>::out);
+    m.impl("fractional_max_pool2d_backward.grad_input",
+        &StructuredKernel<&fractional_max_pool2d_backward_vulkan, at::meta::structured_fractional_max_pool2d_backward>::out);
     m.impl("fractional_max_pool3d_backward", &fractional_max_pool3d_backward_vulkan);
     m.impl("fractional_max_pool3d_backward.grad_input", &fractional_max_pool3d_backward_out_vulkan);
     m.impl("max_unpool2d", &max_unpool2d_vulkan);

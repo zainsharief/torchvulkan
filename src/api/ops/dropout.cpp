@@ -37,35 +37,28 @@ std::tuple<at::Tensor, at::Tensor> native_dropout_vulkan(const at::Tensor& input
     uint32_t vecSize = get_dtype_vec_size(src.scalar_type());
     uint32_t workgroupSizeX = get_dtype_workgroup_size(src.scalar_type(), vecSize, device);
 
-    SpecializationBuilder spd{};
-    spd.push(workgroupSizeX);
-    SpecializationArgs specialization = spd.build();
+    kernels::Dropout::Spec spec{
+        .WG_x = workgroupSizeX,
+    };
 
     auto [seed, offset] = VulkanGeneratorImpl::reserve(std::nullopt, src.device().index());
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(src))
-        .push(get_output_address(output))
-        .push(get_output_address(mask))
-        .push(numel)
-        .push(seed)
-        .push(offset)
-        .push(random_real_bits(keep_prob, real))
-        .push_scalar(scale, reduce_accumulate_dtype(src.scalar_type()));
-    PushConstants pushConstants = pcs.build();
+    Bindings io;
+    kernels::Dropout::Push push{
+        .input = io.read(src),
+        .output = io.write(output),
+        .mask = io.write(mask),
+        .numel = numel,
+        .seed = seed,
+        .offset = offset,
+        .keep_prob = random_real_bits(keep_prob, real),
+        .scale = PushScalar{scale, reduce_accumulate_dtype(src.scalar_type())},
+    };
 
     uint64_t threads = (numel + vecSize - 1) / vecSize;
     uint32_t groupX = static_cast<uint32_t>((threads + workgroupSizeX - 1) / workgroupSizeX);
 
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::DROPOUT, src.scalar_type(), at::kBool},
-        device->default_subgroup_size,
-        specialization,
-        pushConstants,
-        /* read = */ {src},
-        /* write = */ {output, mask},
-        groupX, 1, 1
-    );
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::DROPOUT, src.scalar_type(), at::kBool}, device->default_subgroup_size, spec, push, io, groupX, 1, 1);
 
     return std::make_tuple(output, mask);
 }
