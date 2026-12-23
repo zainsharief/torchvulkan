@@ -36,6 +36,29 @@ jobs:
           fi
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
+  # the C++ lines a change touches follow .clang-format; untouched code keeps its layout
+  format:
+    name: clang-format
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Check the changed lines
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          pip install clang-format==23.1.8
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || exit 0
+          git clang-format --binary clang-format --diff --extensions cpp,h "$BASE" -- src/ || {
+            echo "::error::Run 'git clang-format $BASE' to format the changed lines."
+            exit 1
+          }
+
   # SPIR-V is the same on every platform: compile it once, and only when the shaders change
   shaders:
     name: compile shaders
@@ -271,7 +294,7 @@ jobs:
 
   testing-success:
     name: testing success
-    needs: [changes, shaders, build-and-test, emulated, validation, sanitizers]
+    needs: [changes, format, shaders, build-and-test, emulated, validation, sanitizers]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -280,6 +303,7 @@ jobs:
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           RESULTS: >-
+            format=${{ needs.format.result }}
             shaders=${{ needs.shaders.result }}
             build-and-test=${{ needs.build-and-test.result }}
             emulated=${{ needs.emulated.result }}
