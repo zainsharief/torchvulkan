@@ -23,7 +23,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <functional>
 #include <limits>
 #include <tuple>
 #include <vector>
@@ -102,12 +101,6 @@ at::Tensor batched_copy(const at::Tensor& A, at::ScalarType dtype)
 uint32_t matrix_workgroup(const DeviceContext* device)
 {
     return std::min<uint32_t>(256u, device->properties.limits.maxComputeWorkGroupInvocations);
-}
-
-void for_each_chunk(int64_t batches, const DeviceContext* device, const std::function<void(int64_t, int64_t)>& fn)
-{
-    int64_t limit = device->properties.limits.maxComputeWorkGroupCount[0];
-    for (int64_t start = 0; start < batches; start += limit) fn(start, std::min(limit, batches - start));
 }
 
 // measured on an Apple M3: 40 to 110 ns
@@ -359,29 +352,44 @@ void dispatch_ldl_shader(LdlMode mode, const at::Tensor& a, const at::Tensor& pi
     });
 }
 
+// must match eig.slang
+constexpr int64_t EIG_STATE_SIZE = 8;
+constexpr int32_t EIG_DONE = 9;
+
 // one thread per workgroup, as eig.slang's barriers require
 void dispatch_eig_shader(const at::Tensor& h, const at::Tensor& v, const at::Tensor& d, const at::Tensor& e)
 {
-    if (h.size(0) == 0 || h.size(1) == 0) return;
-    // per matrix: Householder scalars, gebal's scaling, and two elements of swap scratch
-    at::Tensor ort = at::empty({h.size(0), 2 * h.size(1) + 2}, h.options());
+    int64_t n = h.size(1);
+    if (h.size(0) == 0 || n == 0) return;
+    // per matrix: Householder scalars, gebal's scaling, two elements of swap scratch and the norm
+    at::Tensor ort = at::empty({h.size(0), 2 * n + 3}, h.options());
+    at::Tensor state = at::empty({h.size(0), EIG_STATE_SIZE}, h.options().dtype(at::kInt));
     DeviceContext* device = get_device_context(h);
-    for_each_chunk(h.size(0), device, [&](int64_t start, int64_t count) {
-        auto part = [&](const at::Tensor& t) { return t.narrow(0, start, count); };
 
-        kernels::Eig::Spec spec{.WG_x = 1};
+    // lahqrStep's iteration limit per eigenvalue, plus the columns of the other phases
+    int64_t max_steps = 4 * n + 8 + n * (30 * std::max<int64_t>(10, n) + 2);
+    int64_t usual_steps = 7 * n;
+    auto flops = [&](int64_t) { return 4.0 * n * n; };
+    bool done = false;
+    for_each_piece(device, h.size(0), max_steps, flops, [&](const Piece& piece) {
+        if (piece.first == 0) done = false;
+        if (done) return;
         Bindings io;
         kernels::Eig::Push push{
-            .h = io.write(part(h)),
-            .v = io.write(part(v)),
-            .d = io.write(part(d)),
-            .e = io.write(part(e)),
-            .ort = io.write(part(ort)),
-            .count = static_cast<uint64_t>(count),
-            .n = static_cast<uint32_t>(h.size(1)),
+            .h = io.write(piece.of(h)),
+            .v = io.write(piece.of(v)),
+            .d = io.write(piece.of(d)),
+            .e = io.write(piece.of(e)),
+            .ort = io.write(piece.of(ort)),
+            .state = io.write(piece.of(state)),
+            .n = static_cast<uint32_t>(n),
+            .first = static_cast<uint32_t>(piece.first),
+            .last = static_cast<uint32_t>(piece.last),
         };
-        dispatch_kernel(
-            device, ShaderKey{torchvulkan::Kernel::EIG, h.scalar_type()}, device->default_subgroup_size, spec, push, io, static_cast<uint32_t>(count));
+        double usual_share = std::min(1.0, double(usual_steps) / (piece.last - piece.first));
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::EIG, h.scalar_type()}, device->default_subgroup_size, kernels::Eig::Spec{.WG_x = 1}, push, io,
+            static_cast<uint32_t>(piece.count), 1, 1, DispatchCost{.ns = piece.cost.ns * usual_share});
+        if (piece.last < max_steps) done = at::eq(piece.of(state).select(1, 0), EIG_DONE).all().item<bool>();
     });
 }
 
