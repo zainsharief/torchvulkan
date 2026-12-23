@@ -2,6 +2,7 @@
 #include <volk.h>
 #include <c10/core/Storage.h>
 #include <c10/core/impl/COW.h>
+#include <ATen/core/TensorBase.h>
 
 #include "vk_mem_alloc.h"
 
@@ -87,4 +88,23 @@ inline uint64_t extract_buffer_offset(const c10::Storage& storage)
     c10::Storage parent_storage(c10::intrusive_ptr<c10::StorageImpl>::reclaim_copy(parent));
     uint64_t start = static_cast<uint64_t>(static_cast<const char*>(ptr.get()) - static_cast<const char*>(parent->data_ptr().get()));
     return extract_buffer_offset(parent_storage) + start;
+}
+
+inline uint64_t get_tensor_address(const at::TensorBase& t)
+{
+    VulkanBuffer* buffer = extract_buffer(t.storage());
+    return buffer->bufferAddress() + extract_buffer_offset(t.storage()) + t.storage_offset() * t.element_size();
+}
+
+inline void materialize_cow(const at::TensorBase& t)
+{
+    if (t.defined() && c10::impl::cow::is_cow_data_ptr(t.storage().data_ptr())) {
+        c10::impl::cow::materialize_cow(t.storage().unsafeGetStorageImpl());
+    }
+}
+
+inline uint64_t get_output_address(const at::TensorBase& t)
+{
+    materialize_cow(t);
+    return get_tensor_address(t);
 }

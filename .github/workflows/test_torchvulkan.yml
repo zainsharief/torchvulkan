@@ -93,8 +93,8 @@ jobs:
           cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')"
           cmake --build build --target compile_shaders
           mkdir spv
-          cp build/shaders/*.spv spv/
-          rm -f spv/*.raw.spv
+          cp build/shaders/*.spv build/shaders/*.json spv/
+          rm -f spv/*.raw.spv spv/variants.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
