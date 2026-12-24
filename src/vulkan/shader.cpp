@@ -332,14 +332,7 @@ std::optional<uint32_t> VulkanShaderManager::tryResolveBinary(ShaderKey key) con
 
 uint32_t VulkanShaderManager::resolveBinary(ShaderKey key) const
 {
-    if (std::optional<uint32_t> binary = tryResolveBinary(key)) {
-        if (!device->support_float64 && (key.dtype == c10::ScalarType::Double || key.dtype2 == c10::ScalarType::Double)) {
-            TORCH_WARN_ONCE("torchvulkan [WARNING]: '", device->properties.deviceName,
-                "' has no native float64, so float64 is emulated "
-                "in integer arithmetic: float64 precision, but usually slower than float32 or the CPU.");
-        }
-        return *binary;
-    }
+    if (std::optional<uint32_t> binary = tryResolveBinary(key)) return *binary;
 
     const char* kernel = torchvulkan::KERNEL_NAMES[static_cast<size_t>(key.kernel)];
     if (key.dtype2 == c10::ScalarType::Undefined) {
