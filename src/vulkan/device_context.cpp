@@ -86,18 +86,23 @@ void DeviceContext::trimToBudget()
 
 bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
 {
-    // no cached buffer is in use once pending work has run
-    shader_manager->flush();
-    refreshBudget();
-    size_t budget = memoryBudget();
-    size_t block_bytes = allocatedBlockBytes();
-    bool exhausted = budgetExhausted();
-
+    size_t budget = 0;
+    size_t block_bytes = 0;
+    bool exhausted = false;
     bool freed = false;
-    while (exhausted || size > budget || memoryUsage() > budget - size) {
-        if (!cache.releaseOldestBuffer(usage)) break; // pool empty
-        freed = true;
-    }
+
+    // recording stays locked until the buffers are gone: a cached buffer can still be in use by work another thread has
+    // just recorded, since a tensor's buffer returns to the cache before the work on it is submitted
+    shader_manager->flushAndRun([&]() {
+        refreshBudget();
+        budget = memoryBudget();
+        block_bytes = allocatedBlockBytes();
+        exhausted = budgetExhausted();
+        while (exhausted || size > budget || memoryUsage() > budget - size) {
+            if (!cache.releaseOldestBuffer(usage)) break; // pool empty
+            freed = true;
+        }
+    });
     if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
 
     budget = memoryBudget();
@@ -106,13 +111,18 @@ bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
 
 void DeviceContext::releaseTuningBuffers()
 {
-    // no cached buffer is in use once pending work has run
-    shader_manager->flush();
-    refreshBudget();
-    size_t budget = memoryBudget();
-    size_t block_bytes = allocatedBlockBytes();
-    bool exhausted = budgetExhausted();
-    if (cache.releaseTuningBuffers()) waitForFreedMemory(budget, block_bytes, exhausted);
+    size_t budget = 0;
+    size_t block_bytes = 0;
+    bool exhausted = false;
+    bool freed = false;
+    shader_manager->flushAndRun([&]() {
+        refreshBudget();
+        budget = memoryBudget();
+        block_bytes = allocatedBlockBytes();
+        exhausted = budgetExhausted();
+        freed = cache.releaseTuningBuffers();
+    });
+    if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
 }
 
 namespace {
