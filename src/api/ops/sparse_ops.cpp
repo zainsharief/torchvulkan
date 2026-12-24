@@ -330,7 +330,7 @@ SoftmaxGroups softmax_groups(const at::Tensor& coalesced, int64_t dim)
     return {inverse.view(view).expand(values.sizes()), unique.size(0)};
 }
 
-at::Tensor group_reduce(const at::Tensor& values, const SoftmaxGroups& g, c10::string_view reduce, double init)
+at::Tensor group_reduce(const at::Tensor& values, const SoftmaxGroups& g, std::string_view reduce, double init)
 {
     std::vector<int64_t> shape = values.sizes().vec();
     shape[0] = g.count;
@@ -397,14 +397,6 @@ at::Tensor sparse_log_softmax_backward_vulkan(const at::Tensor& grad_output, con
 }
 
 // compressed layouts (CSR and friends) compute through COO, which every compressed layout converts to and from
-
-// out (a compressed tensor) takes result's members
-at::Tensor& set_compressed(at::Tensor& out, const at::Tensor& result)
-{
-    auto [compressed, plain] = at::sparse_csr::getCompressedPlainIndices(result);
-    at::sparse_csr::get_sparse_csr_impl(out)->set_member_tensors(compressed, plain, result.values().to(out.scalar_type()), result.sizes());
-    return out;
-}
 
 at::Tensor to_layout(const at::Tensor& coo, at::Layout layout)
 {

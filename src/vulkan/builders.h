@@ -1,5 +1,8 @@
 #pragma once
 #include <ATen/core/Scalar.h>
+#include <ATen/core/Tensor.h>
+#include <c10/util/SmallVector.h>
+#include "memory.h"
 #include <c10/core/ScalarType.h>
 #include <c10/util/Exception.h>
 #include <array>
@@ -8,6 +11,7 @@
 #include <type_traits>
 
 #define MAX_PUSH_CONSTANT_BYTES 128
+#define MAX_PUSH_CONSTANT_FIELDS 40
 #define MAX_SPEC_CONSTANTS 48
 #define MAX_SPEC_DATA_BYTES 256
 #define MAX_DIMS 64
@@ -18,15 +22,16 @@ struct SpecializationArgs {
     const size_t* offsets = nullptr;
     const size_t* sizes = nullptr;
     const uint32_t* ids = nullptr;
+    const char* const* names = nullptr;
     const uint32_t numConstants = 0;
     const std::string_view key{};
 };
 
 class SpecializationBuilder {
 public:
-    // pushes any value and automatically tracks its size and byte offset
     template <typename T>
-    SpecializationBuilder& push(const T& value) {
+    SpecializationBuilder& push(const char* name, const T& value)
+    {
         // arithmetic types only: struct padding would leak into the key, and bool is 1 byte where VkBool32 is 4
         static_assert(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, "specialization constants must be non-bool arithmetic types");
         TORCH_CHECK(numConstants_ < MAX_SPEC_CONSTANTS, "torchvulkan [ERROR]: Too many specialization constants!");
@@ -36,6 +41,7 @@ public:
         offsets_array[numConstants_] = data_size_;
         sizes_array[numConstants_] = sizeof(T);
         ids_array[numConstants_] = next_id_++;
+        names_array[numConstants_] = name;
         numConstants_++;
 
         std::memcpy(data_buffer.data() + data_size_, &value, sizeof(T));
@@ -46,6 +52,13 @@ public:
         key_size_ += 1 + sizeof(T);
 
         return *this;
+    }
+
+    template <typename T>
+    SpecializationBuilder& set(const char* name, uint32_t id, const T& value)
+    {
+        if (id != next_id_) at(id);
+        return push(name, value);
     }
 
     // the next push goes to constant_id `id`: a module's constants can start past an imported library's
@@ -63,16 +76,18 @@ public:
     const size_t* offsets() const { return offsets_array.data(); }
     const size_t* sizes() const { return sizes_array.data(); }
     const uint32_t* ids() const { return ids_array.data(); }
+    const char* const* names() const { return names_array.data(); }
     uint32_t numConstants() const { return numConstants_; }
 
     std::string_view key() const { return std::string_view(reinterpret_cast<const char*>(key_buffer.data()), key_size_); }
-    SpecializationArgs build() const { return {data(), offsets(), sizes(), ids(), numConstants(), key()}; }
+    SpecializationArgs build() const { return {data(), offsets(), sizes(), ids(), names(), numConstants(), key()}; }
 
 private:
     std::array<uint8_t, MAX_SPEC_DATA_BYTES> data_buffer{};
     std::array<size_t, MAX_SPEC_CONSTANTS> offsets_array{};
     std::array<size_t, MAX_SPEC_CONSTANTS> sizes_array{};
     std::array<uint32_t, MAX_SPEC_CONSTANTS> ids_array{};
+    std::array<const char*, MAX_SPEC_CONSTANTS> names_array{};
     std::array<uint8_t, MAX_SPEC_CONSTANTS + MAX_SPEC_DATA_BYTES> key_buffer{};
     uint32_t numConstants_ = 0;
     uint32_t next_id_ = 0;
@@ -82,36 +97,77 @@ private:
 
 struct Metadata;
 
-struct PushConstants {
-    const void* data;
-    size_t size;
-    const Metadata* metadata = nullptr;
-    size_t metadata_offset = 0;
+struct PushConstantField {
+    const char* name;
+    uint32_t offset;
+    uint32_t size;
+};
+
+// read() and write() also order the dispatch against other work
+class Bindings {
+public:
+    uint64_t read(const at::Tensor& t, uint64_t byte_offset = 0)
+    {
+        if (!t.defined()) return 0;
+        reads(t);
+        return get_tensor_address(t) + byte_offset;
+    }
+
+    uint64_t write(const at::Tensor& t, uint64_t byte_offset = 0)
+    {
+        if (!t.defined()) return 0;
+        writes(t);
+        return get_tensor_address(t) + byte_offset;
+    }
+
+    template <size_t N>
+    std::array<uint64_t, N> read_array(at::TensorList tensors)
+    {
+        TORCH_CHECK(tensors.size() <= N, "torchvulkan [ERROR]: a kernel takes at most ", N, " of these tensors.");
+        std::array<uint64_t, N> addresses{};
+        for (size_t i = 0; i < tensors.size(); i++) addresses[i] = read(tensors[i]);
+        return addresses;
+    }
+
+    // for a tensor reached through a metadata block
+    void reads(const at::Tensor& t)
+    {
+        if (t.defined()) reads_.push_back(t);
+    }
+
+    void writes(const at::Tensor& t)
+    {
+        if (!t.defined()) return;
+        materialize_cow(t);
+        writes_.push_back(t);
+    }
+
+    at::TensorList read_tensors() const { return reads_; }
+    at::TensorList write_tensors() const { return writes_; }
+
+private:
+    c10::SmallVector<at::Tensor, 4> reads_;
+    c10::SmallVector<at::Tensor, 2> writes_;
 };
 
 class PushConstantBuilder {
 public:
-    // push a single value
     template <typename T>
-    PushConstantBuilder& push(const T& value) 
+    PushConstantBuilder& push(const char* name, const T& value)
     {
-        size_t size = sizeof(T);
-        TORCH_CHECK(current_size + size <= MAX_PUSH_CONSTANT_BYTES, "torchvulkan [ERROR]: Push constants exceeded ", MAX_PUSH_CONSTANT_BYTES, " bytes!");
-        
-        std::memcpy(buffer.data() + current_size, &value, size);
-        current_size += size;
-        return *this;
+        static_assert(std::is_arithmetic_v<T> && !std::is_same_v<T, bool>, "push constants must be non-bool arithmetic types");
+        return append(name, &value, sizeof(T));
     }
 
-    // push an array
     template <typename T, size_t N>
-    PushConstantBuilder& push_array(const T (&arr)[N]) 
+    PushConstantBuilder& push_array(const char* name, const std::array<T, N>& arr)
     {
-        size_t size = sizeof(T) * N;
-        TORCH_CHECK(current_size + size <= MAX_PUSH_CONSTANT_BYTES, "torchvulkan [ERROR]: Push constants exceeded ", MAX_PUSH_CONSTANT_BYTES, " bytes!");
-        
-        std::memcpy(buffer.data() + current_size, arr, size);
-        current_size += size;
+        return append(name, arr.data(), sizeof(T) * N);
+    }
+
+    PushConstantBuilder& bind(const Bindings& bindings)
+    {
+        bindings_ = bindings;
         return *this;
     }
 
@@ -120,70 +176,93 @@ public:
     // storagePushConstant8/16 are optional and AMD's Windows driver for RDNA2 supports neither.
     // Half, bfloat16 and float8 are rounded to their own type first, so the shader sees the same value.
     // floating dtypes cast as the CPU's TensorIterator casts a wrapped double: out of range is inf, not an error
-    PushConstantBuilder& push_scalar(const at::Scalar& value, at::ScalarType dtype)
+    PushConstantBuilder& push_scalar(const char* name, const at::Scalar& value, at::ScalarType dtype)
     {
         bool real_float = value.isFloatingPoint() || value.isIntegral(/*includeBool=*/false);
         switch (dtype) {
-            case at::kByte: push(static_cast<uint32_t>(value.to<uint8_t>())); break;
-            case at::kChar: push(static_cast<int32_t>(value.to<int8_t>())); break;
-            case at::kShort: push(static_cast<int32_t>(value.to<int16_t>())); break;
-            case at::kInt: push(value.to<int32_t>()); break;
-            case at::kLong: push(value.to<int64_t>()); break;
-            case at::kBool: push(static_cast<uint32_t>(value.to<bool>())); break;
-            case at::kHalf: push(static_cast<float>(real_float ? c10::Half(static_cast<float>(value.toDouble())) : value.to<c10::Half>())); break;
-            case at::kBFloat16: push(static_cast<float>(real_float ? c10::BFloat16(static_cast<float>(value.toDouble())) : value.to<c10::BFloat16>())); break;
-            case at::ScalarType::UInt16: push(static_cast<uint32_t>(value.to<uint16_t>())); break;
-            case at::ScalarType::UInt32: push(value.to<uint32_t>()); break;
-            case at::ScalarType::UInt64: push(value.to<uint64_t>()); break;
-            case at::kDouble: push(value.to<double>()); break;
-            case at::kFloat: push(real_float ? static_cast<float>(value.toDouble()) : value.to<float>()); break;
-            case at::ScalarType::Float8_e4m3fn: push(static_cast<float>(real_float ? c10::Float8_e4m3fn(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e4m3fn>())); break;
-            case at::ScalarType::Float8_e5m2: push(static_cast<float>(real_float ? c10::Float8_e5m2(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e5m2>())); break;
-            case at::ScalarType::Float8_e4m3fnuz: push(static_cast<float>(real_float ? c10::Float8_e4m3fnuz(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e4m3fnuz>())); break;
-            case at::ScalarType::Float8_e5m2fnuz: push(static_cast<float>(real_float ? c10::Float8_e5m2fnuz(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e5m2fnuz>())); break;
-            case at::ScalarType::Float8_e8m0fnu: push(static_cast<float>(real_float ? c10::Float8_e8m0fnu(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e8m0fnu>())); break;
-            default: TORCH_CHECK(false, "torchvulkan [ERROR]: Unsupported dtype for scalar value."); break;
+            case at::kByte: return push(name, static_cast<uint32_t>(value.to<uint8_t>()));
+            case at::kChar: return push(name, static_cast<int32_t>(value.to<int8_t>()));
+            case at::kShort: return push(name, static_cast<int32_t>(value.to<int16_t>()));
+            case at::kInt: return push(name, value.to<int32_t>());
+            case at::kLong: return push(name, value.to<int64_t>());
+            case at::kBool: return push(name, static_cast<uint32_t>(value.to<bool>()));
+            case at::kHalf: return push(name, static_cast<float>(real_float ? c10::Half(static_cast<float>(value.toDouble())) : value.to<c10::Half>()));
+            case at::kBFloat16:
+                return push(name, static_cast<float>(real_float ? c10::BFloat16(static_cast<float>(value.toDouble())) : value.to<c10::BFloat16>()));
+            case at::ScalarType::UInt16: return push(name, static_cast<uint32_t>(value.to<uint16_t>()));
+            case at::ScalarType::UInt32: return push(name, value.to<uint32_t>());
+            case at::ScalarType::UInt64: return push(name, value.to<uint64_t>());
+            case at::kDouble: return push(name, value.to<double>());
+            case at::kFloat: return push(name, real_float ? static_cast<float>(value.toDouble()) : value.to<float>());
+            case at::ScalarType::Float8_e4m3fn:
+                return push(name, static_cast<float>(real_float ? c10::Float8_e4m3fn(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e4m3fn>()));
+            case at::ScalarType::Float8_e5m2:
+                return push(name, static_cast<float>(real_float ? c10::Float8_e5m2(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e5m2>()));
+            case at::ScalarType::Float8_e4m3fnuz:
+                return push(
+                    name, static_cast<float>(real_float ? c10::Float8_e4m3fnuz(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e4m3fnuz>()));
+            case at::ScalarType::Float8_e5m2fnuz:
+                return push(
+                    name, static_cast<float>(real_float ? c10::Float8_e5m2fnuz(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e5m2fnuz>()));
+            case at::ScalarType::Float8_e8m0fnu:
+                return push(name, static_cast<float>(real_float ? c10::Float8_e8m0fnu(static_cast<float>(value.toDouble())) : value.to<c10::Float8_e8m0fnu>()));
+            default: TORCH_CHECK(false, "torchvulkan [ERROR]: Unsupported dtype for scalar value.");
         }
-
-        return *this;
     }
 
     // a scalar operand (a wrapped Python number) converts as a tensor element does: an integer wraps, as static_cast does
     // (8- and 16-bit results widened to 32 bits, as in push_scalar)
-    PushConstantBuilder& push_operand_scalar(const at::Scalar& value, at::ScalarType dtype)
+    PushConstantBuilder& push_operand_scalar(const char* name, const at::Scalar& value, at::ScalarType dtype)
     {
-        if (!at::isIntegralType(dtype, /*includeBool=*/false) || !value.isIntegral(/*includeBool=*/false)) return push_scalar(value, dtype);
+        if (!at::isIntegralType(dtype, /*includeBool=*/false) || !value.isIntegral(/*includeBool=*/false)) return push_scalar(name, value, dtype);
         int64_t v = value.type() == at::ScalarType::UInt64 ? static_cast<int64_t>(value.to<uint64_t>()) : value.toLong();
         switch (dtype) {
-            case at::kByte: push(static_cast<uint32_t>(static_cast<uint8_t>(v))); break;
-            case at::kChar: push(static_cast<int32_t>(static_cast<int8_t>(v))); break;
-            case at::kShort: push(static_cast<int32_t>(static_cast<int16_t>(v))); break;
-            case at::kInt: push(static_cast<int32_t>(v)); break;
-            case at::ScalarType::UInt16: push(static_cast<uint32_t>(static_cast<uint16_t>(v))); break;
-            case at::ScalarType::UInt32: push(static_cast<uint32_t>(v)); break;
-            case at::ScalarType::UInt64: push(static_cast<uint64_t>(v)); break;
-            default: push(v); break;
+            case at::kByte: return push(name, static_cast<uint32_t>(static_cast<uint8_t>(v)));
+            case at::kChar: return push(name, static_cast<int32_t>(static_cast<int8_t>(v)));
+            case at::kShort: return push(name, static_cast<int32_t>(static_cast<int16_t>(v)));
+            case at::kInt: return push(name, static_cast<int32_t>(v));
+            case at::ScalarType::UInt16: return push(name, static_cast<uint32_t>(static_cast<uint16_t>(v)));
+            case at::ScalarType::UInt32: return push(name, static_cast<uint32_t>(v));
+            case at::ScalarType::UInt64: return push(name, static_cast<uint64_t>(v));
+            default: return push(name, v);
         }
-        return *this;
     }
 
-    PushConstantBuilder& push_metadata(const Metadata* metadata)
+    PushConstantBuilder& push_metadata(const char* name, const Metadata* metadata)
     {
         if (metadata != nullptr) {
             TORCH_CHECK(metadata_ == nullptr, "torchvulkan [ERROR]: A kernel can only take one metadata block.");
             metadata_ = metadata;
             metadata_offset_ = current_size;
         }
-        return push(uint64_t(0));
+        return push(name, uint64_t(0));
     }
 
     const void* data() const { return buffer.data(); }
     size_t size() const { return (current_size + 3) & ~size_t(3); }
-    PushConstants build() const { return {buffer.data(), size(), metadata_, metadata_offset_}; }
+    const Metadata* metadata() const { return metadata_; }
+    size_t metadata_offset() const { return metadata_offset_; }
+    const PushConstantField* fields() const { return fields_.data(); }
+    uint32_t num_fields() const { return num_fields_; }
+    at::TensorList read_tensors() const { return bindings_.read_tensors(); }
+    at::TensorList write_tensors() const { return bindings_.write_tensors(); }
 
 private:
+    PushConstantBuilder& append(const char* name, const void* data, size_t size)
+    {
+        TORCH_CHECK(current_size + size <= MAX_PUSH_CONSTANT_BYTES, "torchvulkan [ERROR]: Push constants exceeded ", MAX_PUSH_CONSTANT_BYTES, " bytes!");
+        TORCH_CHECK(num_fields_ < MAX_PUSH_CONSTANT_FIELDS, "torchvulkan [ERROR]: Too many push constants!");
+        fields_[num_fields_++] = {name, static_cast<uint32_t>(current_size), static_cast<uint32_t>(size)};
+        std::memcpy(buffer.data() + current_size, data, size);
+        current_size += size;
+        return *this;
+    }
+
     std::array<uint8_t, MAX_PUSH_CONSTANT_BYTES> buffer{}; // vulkan guarantees at least 128 bytes of push constant space on all devices
     size_t current_size = 0;
+    std::array<PushConstantField, MAX_PUSH_CONSTANT_FIELDS> fields_{};
+    uint32_t num_fields_ = 0;
+    Bindings bindings_;
     const Metadata* metadata_ = nullptr;
     size_t metadata_offset_ = 0;
 };

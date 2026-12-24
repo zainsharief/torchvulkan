@@ -26,33 +26,26 @@ void dispatch_multinomial_shader(
     DeviceContext* device = get_device_context(self);
     uint32_t workgroupSizeX = get_dtype_workgroup_size(real, 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(workgroupSizeX);
-    SpecializationArgs specialization = spd.build();
+    kernels::Multinomial::Spec spec{
+        .WG_x = workgroupSizeX,
+    };
 
     auto [seed, offset] = VulkanGeneratorImpl::reserve(generator, self.device().index());
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(cdf))
-        .push(get_output_address(out))
-        .push(numel)
-        .push(static_cast<uint64_t>(n_sample))
-        .push(static_cast<uint64_t>(n_categories))
-        .push(seed)
-        .push(offset);
-    PushConstants pushConstants = pcs.build();
+    Bindings io;
+    kernels::Multinomial::Push push{
+        .cdf = io.read(cdf),
+        .output = io.write(out),
+        .numel = numel,
+        .samples = static_cast<uint64_t>(n_sample),
+        .categories = static_cast<uint64_t>(n_categories),
+        .seed = seed,
+        .offset = offset,
+    };
 
     uint32_t groupX = static_cast<uint32_t>((numel + workgroupSizeX - 1) / workgroupSizeX);
 
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::MULTINOMIAL, real},
-        device->default_subgroup_size,
-        specialization,
-        pushConstants,
-        /* read = */ {cdf},
-        /* write = */ {out},
-        groupX, 1, 1
-    );
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::MULTINOMIAL, real}, device->default_subgroup_size, spec, push, io, groupX, 1, 1);
 
     if (!out.is_same(result)) result.copy_(out);
 }

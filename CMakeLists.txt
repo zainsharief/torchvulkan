@@ -25,7 +25,8 @@ target_precompile_headers(torchvulkan_lib PRIVATE <torch/extension.h>)
 set_target_properties(torchvulkan_lib PROPERTIES OUTPUT_NAME "_C")
 find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" REQUIRED)
 target_link_libraries(torchvulkan_lib PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} Python3::Module ${CMAKE_DL_LIBS})
-target_include_directories(torchvulkan_lib PRIVATE src/ ${CMAKE_BINARY_DIR} extern/vma extern/volk ${Vulkan_INCLUDE_DIRS})
+target_include_directories(torchvulkan_lib PRIVATE src/ ${CMAKE_BINARY_DIR})
+target_include_directories(torchvulkan_lib SYSTEM PRIVATE extern/vma extern/volk ${Vulkan_INCLUDE_DIRS})
 
 target_compile_definitions(torchvulkan_lib PRIVATE VK_NO_PROTOTYPES TORCH_EXTENSION_NAME=_C)
 
@@ -35,6 +36,15 @@ if(WIN32)
 endif()
 
 target_compile_features(torchvulkan_lib PRIVATE cxx_std_20)
+
+# CI turns warnings into errors; designated initializers leave defaulted fields out on purpose
+option(TORCHVULKAN_WERROR "Treat compiler warnings in torchvulkan's sources as errors" OFF)
+if(NOT MSVC)
+    target_compile_options(torchvulkan_lib PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+    if(TORCHVULKAN_WERROR)
+        target_compile_options(torchvulkan_lib PRIVATE -Werror)
+    endif()
+endif()
 
 install(TARGETS torchvulkan_lib DESTINATION torchvulkan)
 

@@ -1,7 +1,13 @@
 #include <torch/extension.h>
+#include <ATen/ops/bmm_meta.h>
+#include <ATen/ops/mm_meta.h>
+#include <ATen/ops/_addmm_activation_meta.h>
+#include <ATen/ops/addmm_meta.h>
+#include <ATen/ops/baddbmm_meta.h>
 #include <c10/core/MemoryFormat.h>
 #include <ATen/native/Resize.h>
 #include <functional>
+#include <numeric>
 #include "vulkan/memory.h"
 #include "vulkan/vulkan_context.h"
 #include "vulkan/allocator.h"
@@ -90,11 +96,6 @@ at::Tensor apply_matmul_activation(
     }
 }
 
-c10::ScalarType matmul_accumulate_dtype(c10::ScalarType dtype)
-{
-    return is_low_prec(dtype) ? at::kFloat : dtype;
-}
-
 struct MatmulShape {
     at::Tensor self;
     at::Tensor other;
@@ -163,17 +164,21 @@ const uint32_t MATMUL_FIXED_TILE_M = 64; // FIXED_TILE_M in helpers/gemm_fixed.s
 const uint32_t MATMUL_DOT2_WG_X = 8;
 const uint32_t MATMUL_DOT2_WG_Y = 16;
 
-void strides_of(const at::Tensor& t, uint32_t (&strides)[4])
+std::array<uint32_t, 4> strides_of(const at::Tensor& t)
 {
-    for (int i = 0; i < 3; i++) strides[i] = static_cast<uint32_t>(t.stride(i));
-    strides[3] = 0;
+    if (!t.defined()) return {0, 0, 0, 0};
+    return {static_cast<uint32_t>(t.stride(0)), static_cast<uint32_t>(t.stride(1)), static_cast<uint32_t>(t.stride(2)), 0};
 }
 
-uint64_t matmul_tune_key(const MatmulOperands& ops, uint32_t M, uint32_t N, uint32_t K, int64_t B)
+TuneKey matmul_tune_key(const MatmulOperands& ops, uint32_t M, uint32_t N, uint32_t K, int64_t B)
 {
-    uint64_t self_transposed = ops.self_b.stride(-1) != 1;
-    uint64_t other_transposed = ops.other_b.stride(-1) != 1;
-    return self_transposed | (other_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) | (log2_ceil(B) << 32);
+    return TuneKey()
+        .add("self_transposed", ops.self_b.stride(-1) != 1)
+        .add("other_transposed", ops.other_b.stride(-1) != 1)
+        .add_log2("M", M)
+        .add_log2("N", N)
+        .add_log2("K", K)
+        .add_log2("B", B);
 }
 
 // emulated float64 runs matmul_fixed_main: 4 x 4 outputs per thread, so its tile's columns set WG_x
@@ -240,11 +245,9 @@ std::vector<uint32_t> matmul_dot2_options(DeviceContext* device, c10::ScalarType
 // every row start is aligned for it; otherwise it loads element by element
 bool matmul_dot2_vec_loads(const MatmulOperands& ops, int64_t b0)
 {
-    uint32_t strides_a[4], strides_b[4];
-    strides_of(ops.self_b, strides_a);
-    strides_of(ops.other_b, strides_b);
-    uint64_t address_a = get_batch_address(ops.self_b, b0);
-    uint64_t address_b = get_batch_address(ops.other_b, b0);
+    std::array<uint32_t, 4> strides_a = strides_of(ops.self_b), strides_b = strides_of(ops.other_b);
+    uint64_t address_a = get_tensor_address(ops.self_b) + batch_offset(ops.self_b, b0);
+    uint64_t address_b = get_tensor_address(ops.other_b) + batch_offset(ops.other_b, b0);
     bool b_kmajor = strides_b[1] == 1 && strides_b[2] != 1;
     bool a_mmajor = strides_a[1] == 1 && strides_a[2] != 1;
     // a K-major A loads 8 halves along K; an M-major one 4 halves along M from each of two K rows, like an N-major B
@@ -256,22 +259,11 @@ bool matmul_dot2_vec_loads(const MatmulOperands& ops, int64_t b0)
 }
 
 // the cooperative-matrix tuner times this too: emulated cooperative matrices can lose to it by far
-TuneDispatch matmul_simd_dispatch(
-    const MatmulOperands& ops,
-    const at::Tensor& out,
-    uint32_t has_bias,
-    MatmulActivation activation,
-    const at::Scalar& alpha,
-    const at::Scalar& beta,
-    uint32_t tile_m,
-    uint32_t tile_n,
-    uint32_t subgroup,
-    uint32_t use_dot2,
-    int64_t b0,
-    int64_t batch)
+TuneDispatch matmul_simd_dispatch(const MatmulOperands& ops, const at::Tensor& out, uint32_t has_bias, MatmulActivation activation, const at::Scalar& alpha,
+    const at::Scalar& beta, uint32_t tile_m, uint32_t tile_n, uint32_t subgroup, uint32_t use_dot2, int64_t b0, int64_t batch)
 {
     c10::ScalarType result_dtype = out.scalar_type();
-    c10::ScalarType compute_type = matmul_accumulate_dtype(result_dtype);
+    c10::ScalarType compute_type = reduce_accumulate_dtype(result_dtype);
     uint32_t M = static_cast<uint32_t>(out.size(1));
     uint32_t N = static_cast<uint32_t>(out.size(2));
     uint32_t K = static_cast<uint32_t>(ops.self_b.size(2));
@@ -281,16 +273,14 @@ TuneDispatch matmul_simd_dispatch(
     uint32_t isAligned = (K % vecSize == 0) && (N % vecSize == 0) &&
                          ops.self_b.is_contiguous() && ops.other_b.is_contiguous() && isBiasAligned;
 
-    uint32_t strides_a[4], strides_b[4], strides_c[4];
-    uint32_t strides_bias[4] = {0, 0, 0, 0};
-    strides_of(ops.self_b, strides_a);
-    strides_of(ops.other_b, strides_b);
-    strides_of(out, strides_c);
-    if (has_bias) strides_of(ops.bias_b, strides_bias);
+    std::array<uint32_t, 4> strides_a = strides_of(ops.self_b), strides_b = strides_of(ops.other_b);
+    at::Tensor bias = has_bias ? ops.bias_b : at::Tensor();
 
     TORCH_INTERNAL_ASSERT(tile_m <= MATMUL_MAX_TILE_M, "SIMD matmul tile_m ", tile_m, " is over ", MATMUL_MAX_TILE_M);
-    TuneDispatch d;
-    d.subgroupSize = subgroup;
+    uint32_t groupX = static_cast<uint32_t>(ceil_div(N, tile_n));
+    uint32_t groupY = static_cast<uint32_t>(ceil_div(M, tile_m));
+    uint32_t groupZ = static_cast<uint32_t>(batch);
+    Bindings io;
     Dot2Kind dot2 = use_dot2 ? matmul_dot2_kind(get_device_context(out), result_dtype) : Dot2Kind::None;
     if (dot2 != Dot2Kind::None)
     {
@@ -301,54 +291,61 @@ TuneDispatch matmul_simd_dispatch(
         // once per 8. Set by size rather than tuned: a tuning probe runs part of the grid and doesn't see what the whole
         // grid does to the caches.
         uint32_t group_m = uint64_t(K) * N * c10::elementSize(result_dtype) >= (uint64_t(32) << 20) ? 8 : 1;
-        d.key = ShaderKey{dot2 == Dot2Kind::Valve ? torchvulkan::Kernel::MATMUL_DOT2 : torchvulkan::Kernel::MATMUL_DOT2_PLAIN, result_dtype};
-        d.spd.push(MATMUL_DOT2_WG_X)
-             .push(MATMUL_DOT2_WG_Y)
-             .push(uint32_t(0)) // IS_ALIGNED: the epilogue reads the bias and writes the output through their strides
-             .push(has_bias)
-             .push(static_cast<uint32_t>(activation))
-             .push(tile_m)
-             .at(7)
-             .push(b_kmajor)
-             .at(9)
-             .push(uint32_t(matmul_dot2_vec_loads(ops, b0)))
-             .push(a_mmajor)
-             .at(11)
-             .push(group_m);
-    }
-    else
-    {
-        d.key = ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype};
-        d.spd.push(matmul_is_fixed(get_device_context(out), result_dtype) ? tile_n / 4 : MATMUL_WG)
-             .push(MATMUL_WG)
-             .push(isAligned)
-             .push(has_bias)
-             .push(static_cast<uint32_t>(activation))
-             .push(tile_m);
+        ShaderKey key{dot2 == Dot2Kind::Valve ? torchvulkan::Kernel::MATMUL_DOT2 : torchvulkan::Kernel::MATMUL_DOT2_PLAIN, result_dtype};
+        kernels::MatmulDot2::Spec spec{
+            .WG_x = MATMUL_DOT2_WG_X,
+            .WG_y = MATMUL_DOT2_WG_Y,
+            .IS_ALIGNED = 0, // the epilogue reads the bias and writes the output through their strides
+            .HAS_BIAS = has_bias,
+            .ACTIVATION = activation,
+            .TILE_M = tile_m,
+            .B_KMAJOR = b_kmajor,
+            .VEC_LOADS = matmul_dot2_vec_loads(ops, b0),
+            .A_MMAJOR = a_mmajor,
+            .DOT2_GROUP_M = group_m,
+        };
+        kernels::MatmulDot2::Push push{
+            .tensor_a = io.read(ops.self_b, batch_offset(ops.self_b, b0)),
+            .tensor_b = io.read(ops.other_b, batch_offset(ops.other_b, b0)),
+            .tensor_out = io.write(out, batch_offset(out, b0)),
+            .tensor_bias = io.read(bias, has_bias ? batch_offset(bias, b0) : 0),
+            .strides_A = strides_a,
+            .strides_B = strides_b,
+            .strides_C = strides_of(out),
+            .strides_bias = strides_of(bias),
+            .M = M,
+            .N = N,
+            .K = K,
+            .alpha = static_cast<float>(alpha.toDouble()),
+            .beta = static_cast<float>(beta.toDouble()),
+        };
+        return kernel_dispatch(key, subgroup, spec, push, io, groupX, groupY, groupZ);
     }
 
-    d.pcs.push(get_batch_address(ops.self_b, b0))
-         .push(get_batch_address(ops.other_b, b0))
-         .push(get_batch_address(out, b0))
-         .push(has_bias ? get_batch_address(ops.bias_b, b0) : uint64_t(0)) // the shader only reads the bias when it exists
-         .push_array(strides_a)
-         .push_array(strides_b)
-         .push_array(strides_c)
-         .push_array(strides_bias)
-         .push(M)
-         .push(N)
-         .push(K)
-         .push(uint32_t(0)) // padding
-         .push_scalar(alpha, compute_type)
-         .push_scalar(beta, compute_type);
-
-    d.read = {ops.self_b, ops.other_b};
-    if (has_bias) d.read.push_back(ops.bias_b);
-    d.write = {out};
-    d.groupX = static_cast<uint32_t>(ceil_div(N, tile_n));
-    d.groupY = static_cast<uint32_t>(ceil_div(M, tile_m));
-    d.groupZ = static_cast<uint32_t>(batch);
-    return d;
+    kernels::MatmulSimd::Spec spec{
+        .WG_x = matmul_is_fixed(get_device_context(out), result_dtype) ? tile_n / 4 : MATMUL_WG,
+        .WG_y = MATMUL_WG,
+        .IS_ALIGNED = isAligned,
+        .HAS_BIAS = has_bias,
+        .ACTIVATION = activation,
+        .TILE_M = tile_m,
+    };
+    kernels::MatmulSimd::Push push{
+        .tensor_a = io.read(ops.self_b, batch_offset(ops.self_b, b0)),
+        .tensor_b = io.read(ops.other_b, batch_offset(ops.other_b, b0)),
+        .tensor_out = io.write(out, batch_offset(out, b0)),
+        .tensor_bias = io.read(bias, has_bias ? batch_offset(bias, b0) : 0),
+        .strides_A = strides_a,
+        .strides_B = strides_b,
+        .strides_C = strides_of(out),
+        .strides_bias = strides_of(bias),
+        .M = M,
+        .N = N,
+        .K = K,
+        .alpha = PushScalar{alpha, compute_type},
+        .beta = PushScalar{beta, compute_type},
+    };
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype}, subgroup, spec, push, io, groupX, groupY, groupZ);
 }
 
 at::Tensor dispatch_matmul_simd_shader(
@@ -374,7 +371,7 @@ at::Tensor dispatch_matmul_simd_shader(
         return cpu_fallback();
     }
 
-    c10::ScalarType compute_type = matmul_accumulate_dtype(result_dtype);
+    c10::ScalarType compute_type = reduce_accumulate_dtype(result_dtype);
 
     TORCH_CHECK(
         activation != MatmulActivation::GELU || at::isFloatingType(result_dtype),
@@ -400,34 +397,33 @@ at::Tensor dispatch_matmul_simd_shader(
     TORCH_CHECK(ceil_div(N, MATMUL_TILE_N) <= limits.maxComputeWorkGroupCount[0],
         "torchvulkan [ERROR]: matmul with N = ", N, " needs more column tiles than the device allows.");
 
-    materialize_cow(out);
     bool fixed = matmul_is_fixed(device, result_dtype);
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
-        uint32_t tile_m = fixed ? MATMUL_FIXED_TILE_M : config[0];
-        uint32_t tile_n = fixed ? config[0] : MATMUL_TILE_N;
-        return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, tile_m, tile_n, config[1], config[2], b0, batch);
+        uint32_t tile_m = fixed ? MATMUL_FIXED_TILE_M : config["tile_m"];
+        uint32_t tile_n = fixed ? config["tile_n"] : MATMUL_TILE_N;
+        return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, tile_m, tile_n, config["subgroup"], config["dot2"], b0, batch);
     };
 
-    TuneSpace space;
-    space.params = {
-        {fixed ? "tile_n" : "tile_m", {128, 64}},
-        {"subgroup", subgroup_size_options(device)},
-        {"dot2", matmul_dot2_options(device, result_dtype)},
-    };
-    space.valid = [&](const TuneConfig& config) {
-        return fixed ? matmul_fixed_fits(device, config[0], config[1], M, N) : matmul_simd_fits(device, compute_type, config[0], config[1], M, N);
+    auto make_space = [&]() {
+        TuneSpace space;
+        space.params = {
+            {fixed ? "tile_n" : "tile_m", {128, 64}},
+            {"subgroup", subgroup_size_options(device)},
+            {"dot2", matmul_dot2_options(device, result_dtype)},
+        };
+        space.valid = [&](const TuneConfig& config) {
+            if (fixed) return matmul_fixed_fits(device, config["tile_n"], config["subgroup"], M, N);
+            return matmul_simd_fits(device, compute_type, config["tile_m"], config["subgroup"], M, N);
+        };
+        return space;
     };
 
     const int64_t max_batch = limits.maxComputeWorkGroupCount[2];
     // the dot2 kernel runs about half as fast on operands it can't load in vectors, so those calls are tuned on their own
-    // (the bit is 0 for aligned calls and where dot2 isn't offered, which keep the keys they had)
-    uint64_t dot2_unaligned = matmul_dot2_kind(device, result_dtype) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
-    const TuneConfig& config = device->tuner->select(
-        ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype},
-        matmul_tune_key(ops, M, N, K, B) | (dot2_unaligned << 47),
-        space,
-        [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); }
-    );
+    bool dot2_unaligned = matmul_dot2_kind(device, result_dtype) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
+    TuneKey problem = matmul_tune_key(ops, M, N, K, B).add("dot2_unaligned", dot2_unaligned);
+    const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::MATMUL_SIMD, result_dtype}, problem, make_space,
+        [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); });
     if (config.empty()) {
         TORCHVULKAN_FALLBACK("no ", result_dtype, " matmul tile fits in the device's ", max_shared_memory, " bytes of shared memory. Falling back to CPU.");
         return cpu_fallback();
@@ -442,28 +438,77 @@ at::Tensor dispatch_matmul_simd_shader(
     return finish_matmul_output(out, shape);
 }
 
-CoopTiling matmul_coop_tiling(const TuneConfig& config)
-{
-    return CoopTiling{config[0], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
-}
-
-// the tuner's pick between the cooperative-matrix kernel and the SIMD one
-bool matmul_coop_kernel(const TuneConfig& config)
-{
-    return config[8] == 1;
-}
+bool is_coop(const TuneConfig& config) { return config["kernel"] == COOP_KERNEL; }
 
 bool coop_transposed(const at::Tensor& t)
 {
     return t.stride(-1) != 1 && t.stride(-2) == 1;
 }
 
-// cooperative-matrix loads and stores need 16-byte aligned rows
-bool coop_aligned(const at::Tensor& t, bool transposed)
+bool coop_loadable(const at::Tensor& t) { return t.stride(-1) == 1 || t.stride(-2) == 1; }
+
+bool rows_aligned(const at::Tensor& t, bool transposed, int64_t bytes)
 {
-    int64_t bytes = t.element_size();
     int64_t lead = transposed ? t.stride(-1) : t.stride(-2);
-    return get_tensor_address(t) % 16 == 0 && (lead * bytes) % 16 == 0 && (t.stride(0) * bytes) % 16 == 0;
+    bool batches = t.size(0) == 1 || (t.stride(0) * t.element_size()) % bytes == 0;
+    return get_tensor_address(t) % bytes == 0 && (lead * t.element_size()) % bytes == 0 && batches;
+}
+
+constexpr int64_t COOP_ALIGNMENT = 16;
+
+struct CoopOperands {
+    uint32_t M;
+    uint32_t N;
+    uint32_t vec;
+    bool a_transposed;
+    bool b_transposed;
+    bool a_vec_aligned;
+    bool b_vec_aligned;
+    bool out_aligned;
+    bool direct_aligned;
+    // what M and N divide by, as a log2 of at most 5
+    uint64_t m_align;
+    uint64_t n_align;
+
+    CoopOperands(const at::Tensor& a, const at::Tensor& b, const at::Tensor& out)
+        : M(static_cast<uint32_t>(out.size(1))), N(static_cast<uint32_t>(out.size(2))), vec(get_dtype_vec_size(a.scalar_type())),
+          a_transposed(coop_transposed(a)), b_transposed(coop_transposed(b)), a_vec_aligned(rows_aligned(a, a_transposed, vec * a.element_size())),
+          b_vec_aligned(rows_aligned(b, b_transposed, vec * b.element_size())), out_aligned(rows_aligned(out, false, COOP_ALIGNMENT)),
+          direct_aligned(rows_aligned(a, a_transposed, COOP_ALIGNMENT) && rows_aligned(b, b_transposed, COOP_ALIGNMENT)),
+          m_align(std::min(std::countr_zero(M), 5)), n_align(std::min(std::countr_zero(N), 5))
+    {}
+};
+
+kernels::GemmLoads coop_loads_spec(const CoopOperands& ops, const CoopTiling& t, uint32_t block_k, uint32_t pad)
+{
+    uint32_t threads = coop_threads(t);
+    return kernels::GemmLoads{
+        .A_TRANSPOSED = ops.a_transposed,
+        .B_TRANSPOSED = ops.b_transposed,
+        .OUT_ALIGNED = ops.out_aligned,
+        .LOADS_A = ceil_div(coop_tile_m(t) * t.bk / ops.vec, threads),
+        .M_ALIGNED = ops.M % coop_tile_m(t) == 0,
+        .N_ALIGNED = ops.N % coop_tile_n(t) == 0,
+        .A_VEC_ALIGNED = ops.a_vec_aligned,
+        .B_VEC_ALIGNED = ops.b_vec_aligned,
+        .LOADS_B = ceil_div(t.bk * coop_tile_n(t) / ops.vec, threads),
+        .PAD = pad,
+        .BLOCK_K = block_k,
+    };
+}
+
+// the config serves every size up to the next power of two
+bool coop_gemm_fits(const DeviceContext* device, const CoopOperands& ops, const CoopTiling& t, uint32_t block_k, uint32_t pad, int64_t batch,
+    at::ScalarType dtype, at::ScalarType accumulate)
+{
+    const auto& limits = device->properties.limits;
+    uint64_t max_m = std::bit_ceil(ops.M), max_n = std::bit_ceil(ops.N), max_b = std::bit_ceil(static_cast<uint64_t>(batch));
+    uint64_t tile_m = coop_tile_m(t), tile_n = coop_tile_n(t);
+    if (t.bk % block_k != 0 || !coop_tile_fits(device, t, max_m, max_n)) return false;
+    if (coop_shared_bytes(t, ops.a_transposed, ops.b_transposed, pad, dtype, accumulate) > limits.maxComputeSharedMemorySize) return false;
+    if (!t.shared && (!ops.direct_aligned || (1u << ops.m_align) % t.block != 0 || (1u << ops.n_align) % t.block != 0)) return false;
+    if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[0] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[1]) return false;
+    return max_b * round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
 }
 
 at::Tensor complex_matmul(const at::Tensor& self, const at::Tensor& other, const at::Tensor& bias, const at::Scalar& alpha, const at::Scalar& beta,
@@ -501,7 +546,7 @@ at::Tensor dispatch_matmul_coop_shader(
     if (at::isComplexType(promoted_type)) return complex_matmul(self_, other_, bias_, alpha, beta, promoted_type);
     if (!can_dispatch(device, torchvulkan::Kernel::MATMUL_COOP, promoted_type)) return simd_fallback();
 
-    c10::ScalarType accumulate_type = matmul_accumulate_dtype(promoted_type);
+    c10::ScalarType accumulate_type = reduce_accumulate_dtype(promoted_type);
     std::vector<uint32_t> available_block_sizes = coop_block_sizes(device, promoted_type, accumulate_type);
     if (available_block_sizes.empty()) return simd_fallback();
 
@@ -519,161 +564,87 @@ at::Tensor dispatch_matmul_coop_shader(
         return finish_matmul_output(apply_matmul_activation(result, activation), shape);
     }
 
-    auto coop_loadable = [](const at::Tensor& t) { return t.stride(-1) == 1 || t.stride(-2) == 1; };
     if (!coop_loadable(ops.self_b) || !coop_loadable(ops.other_b) || !fits_matmul_indexing(ops, out)) return simd_fallback();
 
-    uint32_t strides_a[4], strides_b[4], strides_out[4];
-    uint32_t strides_bias[4] = {0, 0, 0, 0};
-    strides_of(ops.self_b, strides_a);
-    strides_of(ops.other_b, strides_b);
-    strides_of(out, strides_out);
-    if (has_bias) strides_of(ops.bias_b, strides_bias);
+    CoopOperands coop(ops.self_b, ops.other_b, out);
+    at::Tensor bias = has_bias ? ops.bias_b : at::Tensor();
 
-    uint32_t self_transposed = coop_transposed(ops.self_b) ? 1 : 0;
-    uint32_t other_transposed = coop_transposed(ops.other_b) ? 1 : 0;
-    uint32_t out_aligned = coop_aligned(out, false) ? 1 : 0;
-
-    const uint32_t vecSize = get_dtype_vec_size(promoted_type);
-    auto vec_aligned = [&](const at::Tensor& t, uint32_t transposed, const uint32_t (&strides)[4]) {
-        uint32_t lead = transposed ? strides[2] : strides[1];
-        return get_tensor_address(t) % (vecSize * t.element_size()) == 0 && lead % vecSize == 0 && strides[0] % vecSize == 0;
-    };
-    uint32_t a_vec_aligned = vec_aligned(ops.self_b, self_transposed, strides_a) ? 1 : 0;
-    uint32_t b_vec_aligned = vec_aligned(ops.other_b, other_transposed, strides_b) ? 1 : 0;
-
-    // without shared memory whole blocks load straight from A and B, so M, N and the operands must be block aligned
-    uint64_t m_align = std::min<uint64_t>(std::countr_zero(M), 5);
-    uint64_t n_align = std::min<uint64_t>(std::countr_zero(N), 5);
-    bool direct_aligned = coop_aligned(ops.self_b, self_transposed) && coop_aligned(ops.other_b, other_transposed);
-
-    std::vector<at::Tensor> readTensors = {ops.self_b, ops.other_b};
-    if (has_bias) readTensors.push_back(ops.bias_b);
-
-    materialize_cow(out);
     auto make_dispatch = [&](const TuneConfig& config, int64_t b0, int64_t batch) {
-        if (!matmul_coop_kernel(config)) return matmul_simd_dispatch(ops, out, has_bias, activation, alpha, beta, config[9], MATMUL_TILE_N, config[7], config[10], b0, batch);
-        CoopTiling t = matmul_coop_tiling(config);
-        uint32_t tile_m = coop_tile_m(t);
-        uint32_t tile_n = coop_tile_n(t);
-        uint32_t threads = coop_threads(t);
-
-        TuneDispatch d;
-        d.key = ShaderKey{torchvulkan::Kernel::MATMUL_COOP, promoted_type};
-        d.subgroupSize = t.subgroup;
-        d.spd.push(threads)
-             .push(t.subgroup)
-             .push(t.warps_m)
-             .push(t.warps_n)
-             .push(t.frags_m)
-             .push(t.frags_n)
-             .push(t.bk)
-             .push(static_cast<uint32_t>(alpha.toDouble() != 1.0))
-             .push(static_cast<uint32_t>(activation))
-             .push(has_bias)
-             .push(self_transposed)
-             .push(other_transposed)
-             .push(out_aligned)
-             .push(static_cast<uint32_t>(ceil_div(tile_m * t.bk / vecSize, threads))) // LOADS_A
-             .push(static_cast<uint32_t>(M % tile_m == 0))
-             .push(static_cast<uint32_t>(N % tile_n == 0))
-             .push(a_vec_aligned)
-             .push(b_vec_aligned)
-             .push(t.block)
-             .push(t.shared)
-             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / vecSize, threads))) // LOADS_B
-             .push(COOP_PAD)
-             .push(t.block); // BLOCK_K
-
-        d.pcs.push(get_batch_address(ops.self_b, b0))
-             .push(get_batch_address(ops.other_b, b0))
-             .push(get_batch_address(out, b0))
-             .push(has_bias ? get_batch_address(ops.bias_b, b0) : uint64_t(0))
-             .push_array(strides_a)
-             .push_array(strides_b)
-             .push_array(strides_out)
-             .push_array(strides_bias)
-             .push(M)
-             .push(N)
-             .push(K)
-             .push(uint32_t(0)) // padding
-             .push_scalar(alpha, accumulate_type)
-             .push_scalar(beta, accumulate_type);
-
-        d.read = readTensors;
-        d.write = {out};
-        d.groupX = static_cast<uint32_t>(ceil_div(N, tile_n));
-        d.groupY = static_cast<uint32_t>(ceil_div(M, tile_m));
-        d.groupZ = static_cast<uint32_t>(batch);
-        return d;
-    };
-
-    uint64_t max_m = uint64_t(1) << log2_ceil(M);
-    uint64_t max_n = uint64_t(1) << log2_ceil(N);
-    uint64_t max_b = uint64_t(1) << log2_ceil(B);
-    TuneSpace space;
-    space.params = {
-        {"block", available_block_sizes},
-        {"warps_m", {1, 2, 4, 8}},
-        {"warps_n", {1, 2, 4, 8}},
-        {"frags_m", {1, 2, 4}},
-        {"frags_n", {1, 2, 4}},
-        {"bk", {8, 16, 32, 64}},
-        {"shared", {0, 1}},
-        {"subgroup", subgroup_size_options(device)},
-        {"kernel", {0, 1}},
-        {"simd_tile_m", {128, 64}},
-        {"simd_dot2", matmul_dot2_options(device, promoted_type)},
-    };
-    space.kernel_param = 8;
-    space.valid = [&](const TuneConfig& config) {
-        // each kernel takes only the first option of the other's params
-        for (size_t i = 0; i < 9; i++) {
-            if (i != 7 && !matmul_coop_kernel(config) && config[i] != space.params[i].options.front()) return false;
+        if (!is_coop(config)) {
+            return matmul_simd_dispatch(
+                ops, out, has_bias, activation, alpha, beta, config["simd_tile_m"], MATMUL_TILE_N, config["subgroup"], config["simd_dot2"], b0, batch);
         }
-        if (!matmul_coop_kernel(config)) return matmul_simd_fits(device, accumulate_type, config[9], config[7], M, N);
-        if (config[9] != space.params[9].options.front() || config[10] != space.params[10].options.front()) return false;
+        CoopTiling t = coop_tiling(config, config["block"], config["shared"]);
 
-        CoopTiling t = matmul_coop_tiling(config);
-        uint64_t subgroups = t.warps_m * t.warps_n;
-        uint64_t tile_m = coop_tile_m(t);
-        uint64_t tile_n = coop_tile_n(t);
+        kernels::MatmulCoop::Spec spec{
+            .tile = coop_tile_spec(t),
+            .loads = coop_loads_spec(coop, t, t.block, COOP_PAD),
+            .HAS_ALPHA = alpha.toDouble() != 1.0,
+            .ACTIVATION = activation,
+            .HAS_BIAS = has_bias,
+        };
+        Bindings io;
+        kernels::MatmulCoop::Push push{
+            .tensor_a = io.read(ops.self_b, batch_offset(ops.self_b, b0)),
+            .tensor_b = io.read(ops.other_b, batch_offset(ops.other_b, b0)),
+            .tensor_out = io.write(out, batch_offset(out, b0)),
+            .tensor_bias = io.read(bias, has_bias ? batch_offset(bias, b0) : 0),
+            .strides_a = strides_of(ops.self_b),
+            .strides_b = strides_of(ops.other_b),
+            .strides_out = strides_of(out),
+            .strides_bias = strides_of(bias),
+            .m_dim = M,
+            .n_dim = N,
+            .k_dim = K,
+            .alpha = PushScalar{alpha, accumulate_type},
+            .beta = PushScalar{beta, accumulate_type},
+        };
+        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::MATMUL_COOP, promoted_type}, t.subgroup, spec, push, io, get_group_count(N, coop_tile_n(t)),
+            get_group_count(M, coop_tile_m(t)), static_cast<uint32_t>(batch));
+    };
 
-        // must match Shared<T> and EpilogueShared in helpers/gemm_coop.slang
-        uint64_t stage_a = self_transposed ? t.bk * (tile_m + COOP_PAD) : tile_m * (t.bk + COOP_PAD);
-        uint64_t stage_b = other_transposed ? tile_n * (t.bk + COOP_PAD) : t.bk * (tile_n + COOP_PAD);
-        uint64_t staged = t.shared ? 2 * (stage_a + stage_b) : tile_m * t.bk + t.bk * tile_n;
-        uint64_t shared_bytes = c10::elementSize(promoted_type) * staged + c10::elementSize(accumulate_type) * subgroups * t.block * t.block;
-
-        if (t.bk % t.block != 0 || shared_bytes > limits.maxComputeSharedMemorySize) return false;
-        if (!t.shared && (!direct_aligned || (1u << m_align) % t.block != 0 || (1u << n_align) % t.block != 0)) return false;
-        if (subgroups > 8 || !fits_workgroup_size(device, coop_threads(t), t.subgroup)) return false;
-        if (tile_m > std::max<uint64_t>(2 * max_m, t.block) || tile_n > std::max<uint64_t>(2 * max_n, t.block)) return false;
-        if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[0] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[1]) return false;
-        return max_b * round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    auto make_space = [&]() {
+        TuneSpace space;
+        space.params = {
+            {"block", available_block_sizes, {COOP_KERNEL}},
+            {"warps_m", {1, 2, 4, 8}, {COOP_KERNEL}},
+            {"warps_n", {1, 2, 4, 8}, {COOP_KERNEL}},
+            {"frags_m", {1, 2, 4}, {COOP_KERNEL}},
+            {"frags_n", {1, 2, 4}, {COOP_KERNEL}},
+            {"bk", {8, 16, 32, 64}, {COOP_KERNEL}},
+            {"shared", {0, 1}, {COOP_KERNEL}},
+            {"subgroup", subgroup_size_options(device)},
+            {"kernel", {SIMD_KERNEL, COOP_KERNEL}},
+            {"simd_tile_m", {128, 64}, {SIMD_KERNEL}},
+            {"simd_dot2", matmul_dot2_options(device, promoted_type), {SIMD_KERNEL}},
+        };
+        space.valid = [&](const TuneConfig& config) {
+            if (!is_coop(config)) return matmul_simd_fits(device, accumulate_type, config["simd_tile_m"], config["subgroup"], M, N);
+            CoopTiling t = coop_tiling(config, config["block"], config["shared"]);
+            return coop_gemm_fits(device, coop, t, t.block, COOP_PAD, B, promoted_type, accumulate_type);
+        };
+        return space;
     };
 
     const int64_t max_batch = limits.maxComputeWorkGroupCount[2];
     // as in the SIMD tuner, operands the dot2 kernel can't load in vectors are tuned on their own
-    uint64_t dot2_unaligned = matmul_dot2_kind(device, promoted_type) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
-    const TuneConfig& config = device->tuner->select(
-        ShaderKey{torchvulkan::Kernel::MATMUL_COOP, promoted_type},
-        matmul_tune_key(ops, M, N, K, B) | (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46) | (dot2_unaligned << 47),
-        space,
-        [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); }
-    );
+    bool dot2_unaligned = matmul_dot2_kind(device, promoted_type) != Dot2Kind::None && !matmul_dot2_vec_loads(ops, 0);
+    TuneKey problem = matmul_tune_key(ops, M, N, K, B)
+                          .add("m_align", coop.m_align)
+                          .add("n_align", coop.n_align)
+                          .add("direct_aligned", coop.direct_aligned)
+                          .add("dot2_unaligned", dot2_unaligned);
+    const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::MATMUL_COOP, promoted_type}, problem, make_space,
+        [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); });
     if (config.empty()) return simd_fallback();
 
-    CoopTiling tiling = matmul_coop_tiling(config);
-    const int64_t target_grid = 512;
-    int64_t grid = ceil_div(M, coop_tile_m(tiling)) * ceil_div(N, coop_tile_n(tiling)) * B;
+    // a deep product with few output tiles leaves a GPU idle: K is split into a batch of products, then summed
     int64_t split = 1;
-    if (matmul_coop_kernel(config) && promoted_type == accumulate_type && B == 1 && grid < target_grid && K >= 4096) {
-        while (
-            split * 2 * grid <= target_grid && (K % (split * 2)) == 0 &&
-            ((K / (split * 2)) % 64) == 0 && (K / (split * 2)) >= 512
-        ) {
-            split *= 2;
-        }
+    if (is_coop(config) && promoted_type == accumulate_type && B == 1 && K >= 4096) {
+        CoopTiling t = coop_tiling(config, config["block"], config["shared"]);
+        const int64_t target_grid = 512;
+        int64_t grid = ceil_div(M, coop_tile_m(t)) * ceil_div(N, coop_tile_n(t));
+        while (split * 2 * grid <= target_grid && K % (split * 2 * 64) == 0 && K / (split * 2) >= 512) split *= 2;
     }
 
     if (split > 1) {
@@ -685,10 +656,10 @@ at::Tensor dispatch_matmul_coop_shader(
 
         at::Tensor partial = dispatch_matmul_coop_shader(a_chunks, b_chunks, {}, alpha, 0, MatmulActivation::NONE, cpu_fallback);
         for (int64_t s = split / 2; s >= 1; s /= 2) {
-            partial = torchvulkan::add_vulkan(partial.narrow(0, 0, s), partial.narrow(0, s, s), 1);
+            partial = at::add(partial.narrow(0, 0, s), partial.narrow(0, s, s));
         }
         at::Tensor result = finish_matmul_output(partial, shape);
-        if (has_bias) result = torchvulkan::add_vulkan(result, bias_.to(result.scalar_type()), beta);
+        if (has_bias) result = at::add(result, bias_.to(result.scalar_type()), beta);
         return apply_matmul_activation(result, activation);
     }
 
@@ -709,28 +680,24 @@ at::Tensor dispatch_matmul_shader(
     MatmulActivation activation,
     std::function<at::Tensor()> cpu_fallback)
 {
+    TORCH_CHECK_NOT_IMPLEMENTED(self.scalar_type() != at::kBool, "matmul is not implemented for '", self.scalar_type(), "'");
+    TORCH_CHECK(!bias.defined() || bias.scalar_type() == self.scalar_type(), "self and mat2 must have the same dtype, but got ", bias.scalar_type(), " and ",
+        self.scalar_type());
+    // baddbmm's meta checks this itself; addmm's leaves it to the kernel, also where beta = 0 drops the bias
+    if (bias.defined() && self.dim() == 2) {
+        std::array<int64_t, 2> out_shape = {self.size(0), other.size(1)};
+        TORCH_CHECK(at::is_expandable_to(bias.sizes(), out_shape), "addmm: the input's shape ", bias.sizes(), " can't expand to the output's ",
+            at::IntArrayRef(out_shape));
+    }
     DeviceContext* device = get_device_context(self);
-
     if (device->support_coopmat) return dispatch_matmul_coop_shader(self, other, bias, alpha, beta, activation, cpu_fallback);
     return dispatch_matmul_simd_shader(self, other, bias, alpha, beta, activation, cpu_fallback);
-}
-
-// the CPU's mm / addmm checks (mat1 is "self" in its messages)
-void check_matrix_product(const char* name, const at::Tensor& mat1, const at::Tensor& mat2)
-{
-    TORCH_CHECK(mat1.dim() == 2, name, ": self must be a matrix, got ", mat1.dim(), "-D tensor");
-    TORCH_CHECK(mat2.dim() == 2, name, ": mat2 must be a matrix, got ", mat2.dim(), "-D tensor");
-    TORCH_CHECK(mat1.size(1) == mat2.size(0), name, ": mat1 and mat2 shapes cannot be multiplied (", mat1.size(0), "x", mat1.size(1), " and ",
-        mat2.size(0), "x", mat2.size(1), ")");
 }
 
 at::Tensor mm_vulkan(
     const at::Tensor& self,
     const at::Tensor& other)
 {
-    TORCH_CHECK(self.device() == other.device(), "Expected all tensors to be on the same device, but found at least two devices, ", self.device(),
-        " and ", other.device(), "!");
-    check_matrix_product("mm", self, other);
     return dispatch_matmul_shader(
         self, other, {}, 1, 0, MatmulActivation::NONE,
         [&]() { return at::mm(self.to(at::kCPU), other.to(at::kCPU)).to(self.device()); }
@@ -741,14 +708,6 @@ at::Tensor bmm_vulkan(
     const at::Tensor& self, 
     const at::Tensor& other)
 {
-    // the structured meta function's checks
-    TORCH_CHECK(self.dim() == 3, "batch1 must be a 3D tensor");
-    TORCH_CHECK(other.dim() == 3, "batch2 must be a 3D tensor");
-    TORCH_CHECK(self.device() == other.device(), "Expected all tensors to be on the same device, but found at least two devices, ", self.device(),
-        " and ", other.device(), "!");
-    TORCH_CHECK(self.scalar_type() == other.scalar_type(), "expected scalar type ", self.scalar_type(), " but found ", other.scalar_type());
-    TORCH_CHECK(other.size(0) == self.size(0) && other.size(1) == self.size(2), "Expected size for first two dimensions of batch2 tensor to be: [",
-        self.size(0), ", ", self.size(2), "] but got: [", other.size(0), ", ", other.size(1), "].");
     return dispatch_matmul_shader(
         self, other, {}, 1, 0, MatmulActivation::NONE,
         [&]() { return at::bmm(self.to(at::kCPU), other.to(at::kCPU)).to(self.device()); }
@@ -762,11 +721,6 @@ at::Tensor addmm_vulkan(
     const at::Scalar& beta, 
     const at::Scalar& alpha) 
 {
-    for (const at::Tensor* t : {&mat1, &mat2}) {
-        TORCH_CHECK(t->device() == input.device(), "Expected all tensors to be on the same device, but found at least two devices, ", input.device(),
-            " and ", t->device(), "!");
-    }
-    check_matrix_product("addmm", mat1, mat2);
     return dispatch_matmul_shader(
         mat1, mat2, input, alpha, beta, MatmulActivation::NONE,
         [&]() { return at::addmm(input.to(at::kCPU), mat1.to(at::kCPU), mat2.to(at::kCPU), beta, alpha).to(mat1.device()); }
@@ -780,8 +734,6 @@ at::Tensor baddbmm_vulkan(
     const at::Scalar& beta, 
     const at::Scalar& alpha)
 {
-    TORCH_CHECK(input.scalar_type() == mat1.scalar_type() && mat1.scalar_type() == mat2.scalar_type(), "Input dtypes must be the same, got: input ",
-        input.dtype().name(), ", batch1: ", mat1.dtype().name(), ", batch2: ", mat2.dtype().name());
     return dispatch_matmul_shader(
         mat1, mat2, input, alpha, beta, MatmulActivation::NONE,
         [&]() { return at::baddbmm(input.to(at::kCPU), mat1.to(at::kCPU), mat2.to(at::kCPU), beta, alpha).to(mat1.device()); }
@@ -803,26 +755,6 @@ at::Tensor addmm_activation_vulkan(
     );
 }
 
-at::Tensor& bmm_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out)
-{
-    check_out_device(out, self);
-    return fill_out(out, bmm_vulkan(self, other));
-}
-
-at::Tensor& addmm_out_vulkan(const at::Tensor& input, const at::Tensor& mat1, const at::Tensor& mat2, const at::Scalar& beta, const at::Scalar& alpha, at::Tensor& out)
-{
-    return fill_out(out, addmm_vulkan(input, mat1, mat2, beta, alpha));
-}
-
-at::Tensor& baddbmm_out_vulkan(const at::Tensor& input, const at::Tensor& mat1, const at::Tensor& mat2, const at::Scalar& beta, const at::Scalar& alpha, at::Tensor& out)
-{
-    return fill_out(out, baddbmm_vulkan(input, mat1, mat2, beta, alpha));
-}
-
-at::Tensor& addmm_activation_out_vulkan(const at::Tensor& input, const at::Tensor& mat1, const at::Tensor& mat2, const at::Scalar& beta, const at::Scalar& alpha, bool use_gelu, at::Tensor& out)
-{
-    return fill_out(out, addmm_activation_vulkan(input, mat1, mat2, beta, alpha, use_gelu));
-}
 
 // torch's _scaled_mm_out_cpu_emulated: float8 operands upcast and scaled (one scale each, or a row of A by a column of B),
 // multiplied in float32
@@ -886,7 +818,6 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
     // the kernels write rows of a contiguous result
     at::Tensor result = out.is_contiguous() ? out : at::empty({M, N}, out.options());
     DeviceContext* device = get_device_context(self);
-    materialize_cow(result);
     const auto& limits = device->properties.limits;
 
     // the scalar grid is one workgroup per 64x64 tile, so a large output goes in chunks of the device's limits
@@ -895,25 +826,22 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
     auto scalar_dispatch = [&](int64_t m0, int64_t n0) {
         int64_t rows = std::min(chunk_m, M - m0), cols = std::min(chunk_n, N - n0);
         at::Tensor a = self.narrow(0, m0, rows), b = mat2.narrow(1, n0, cols), c = result.narrow(0, m0, rows).narrow(1, n0, cols);
-        TuneDispatch d;
-        d.key = ShaderKey{torchvulkan::Kernel::INT_MM, at::kChar};
-        d.subgroupSize = device->default_subgroup_size;
-        d.pcs.push(get_tensor_address(a))
-             .push(get_tensor_address(b))
-             .push(get_tensor_address(c))
-             .push(a.stride(0))
-             .push(a.stride(1))
-             .push(b.stride(0))
-             .push(b.stride(1))
-             .push(c.stride(0))
-             .push(static_cast<uint32_t>(rows))
-             .push(static_cast<uint32_t>(cols))
-             .push(static_cast<uint32_t>(K));
-        d.read = {a, b};
-        d.write = {c};
-        d.groupX = static_cast<uint32_t>(ceil_div(cols, 64));
-        d.groupY = static_cast<uint32_t>(ceil_div(rows, 64));
-        return d;
+        Bindings io;
+        kernels::IntMm::Push push{
+            .a = io.read(a),
+            .b = io.read(b),
+            .out = io.write(c),
+            .a_stride_m = a.stride(0),
+            .a_stride_k = a.stride(1),
+            .b_stride_k = b.stride(0),
+            .b_stride_n = b.stride(1),
+            .out_stride_m = c.stride(0),
+            .M = static_cast<uint32_t>(rows),
+            .N = static_cast<uint32_t>(cols),
+            .K = static_cast<uint32_t>(K),
+        };
+        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::INT_MM, at::kChar}, device->default_subgroup_size, kernels::IntMm::Spec{}, push, io,
+            static_cast<uint32_t>(ceil_div(cols, 64)), static_cast<uint32_t>(ceil_div(rows, 64)));
     };
     auto run_scalar = [&]() -> at::Tensor& {
         for (int64_t m0 = 0; m0 < M; m0 += chunk_m)
@@ -936,142 +864,87 @@ at::Tensor& int_mm_out_vulkan(const at::Tensor& self, const at::Tensor& mat2, at
             block_ks.push_back(s.k);
         }
     }
-    auto coop_loadable = [](const at::Tensor& t) { return t.stride(-1) == 1 || t.stride(-2) == 1; };
     if (blocks.empty() || !coop_loadable(self) || !coop_loadable(mat2) || !fits_32bit_indexing({self, mat2, result})) return run_scalar();
 
     // the coop kernel takes [batch, rows, cols] strides
     at::Tensor a = self.unsqueeze(0), b = mat2.unsqueeze(0), c = result.unsqueeze(0);
-    uint32_t strides_a[4], strides_b[4], strides_out[4];
-    uint32_t strides_bias[4] = {0, 0, 0, 0};
-    strides_of(a, strides_a);
-    strides_of(b, strides_b);
-    strides_of(c, strides_out);
-    uint32_t a_transposed = coop_transposed(a) ? 1 : 0;
-    uint32_t b_transposed = coop_transposed(b) ? 1 : 0;
-    const uint32_t vecSize = get_dtype_vec_size(at::kChar);
-    auto vec_aligned = [&](const at::Tensor& t, uint32_t transposed, const uint32_t (&strides)[4]) {
-        uint32_t lead = transposed ? strides[2] : strides[1];
-        return get_tensor_address(t) % vecSize == 0 && lead % vecSize == 0;
-    };
-    uint32_t a_vec_aligned = vec_aligned(a, a_transposed, strides_a) ? 1 : 0;
-    uint32_t b_vec_aligned = vec_aligned(b, b_transposed, strides_b) ? 1 : 0;
-    uint64_t m_align = std::min<uint64_t>(std::countr_zero(static_cast<uint64_t>(M)), 5);
-    uint64_t n_align = std::min<uint64_t>(std::countr_zero(static_cast<uint64_t>(N)), 5);
-    bool direct_aligned = coop_aligned(a, a_transposed) && coop_aligned(b, b_transposed);
-
-    // params: shape (index into blocks), warps_m, warps_n, frags_m, frags_n, bk, shared, subgroup, pad, kernel
+    CoopOperands coop(a, b, c);
+    auto tiling = [&](const TuneConfig& config) { return coop_tiling(config, blocks[config["shape"]], config["shared"]); };
     auto make_dispatch = [&](const TuneConfig& config) {
-        if (config[9] == 0) return scalar_dispatch(0, 0);
-        CoopTiling t{blocks[config[0]], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
-        uint32_t block_k = block_ks[config[0]];
-        uint32_t tile_m = coop_tile_m(t);
-        uint32_t tile_n = coop_tile_n(t);
-        uint32_t threads = coop_threads(t);
-
-        TuneDispatch d;
-        d.key = ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar};
-        d.subgroupSize = t.subgroup;
-        d.spd.push(threads)
-             .push(t.subgroup)
-             .push(t.warps_m)
-             .push(t.warps_n)
-             .push(t.frags_m)
-             .push(t.frags_n)
-             .push(t.bk)
-             .push(uint32_t(0)) // HAS_ALPHA
-             .push(uint32_t(0)) // ACTIVATION
-             .push(uint32_t(0)) // HAS_BIAS
-             .push(a_transposed)
-             .push(b_transposed)
-             .push(coop_aligned(c, false) ? uint32_t(1) : uint32_t(0))
-             .push(static_cast<uint32_t>(ceil_div(tile_m * t.bk / vecSize, threads))) // LOADS_A
-             .push(static_cast<uint32_t>(M % tile_m == 0))
-             .push(static_cast<uint32_t>(N % tile_n == 0))
-             .push(a_vec_aligned)
-             .push(b_vec_aligned)
-             .push(t.block)
-             .push(t.shared)
-             .push(static_cast<uint32_t>(ceil_div(t.bk * tile_n / vecSize, threads))) // LOADS_B
-             .push(config[8]) // PAD
-             .push(block_k);
-        d.pcs.push(get_tensor_address(a))
-             .push(get_tensor_address(b))
-             .push(get_tensor_address(c))
-             .push(uint64_t(0))
-             .push_array(strides_a)
-             .push_array(strides_b)
-             .push_array(strides_out)
-             .push_array(strides_bias)
-             .push(static_cast<uint32_t>(M))
-             .push(static_cast<uint32_t>(N))
-             .push(static_cast<uint32_t>(K))
-             .push(uint32_t(0)) // padding
-             .push(int32_t(1))  // alpha
-             .push(int32_t(0)); // beta
-        d.read = {a, b};
-        d.write = {c};
-        d.groupX = static_cast<uint32_t>(ceil_div(N, tile_n));
-        d.groupY = static_cast<uint32_t>(ceil_div(M, tile_m));
-        return d;
+        if (config["kernel"] == SIMD_KERNEL) return scalar_dispatch(0, 0);
+        CoopTiling t = tiling(config);
+        kernels::IntMmCoop::Spec spec{
+            .tile = coop_tile_spec(t),
+            .loads = coop_loads_spec(coop, t, block_ks[config["shape"]], config["pad"]),
+            .HAS_ALPHA = false,
+            .ACTIVATION = MatmulActivation::NONE,
+            .HAS_BIAS = false,
+        };
+        Bindings io;
+        kernels::IntMmCoop::Push push{
+            .tensor_a = io.read(a),
+            .tensor_b = io.read(b),
+            .tensor_out = io.write(c),
+            .tensor_bias = 0,
+            .strides_a = strides_of(a),
+            .strides_b = strides_of(b),
+            .strides_out = strides_of(c),
+            .strides_bias = strides_of(at::Tensor()),
+            .m_dim = static_cast<uint32_t>(M),
+            .n_dim = static_cast<uint32_t>(N),
+            .k_dim = static_cast<uint32_t>(K),
+            .alpha = 1,
+            .beta = 0,
+        };
+        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, t.subgroup, spec, push, io, get_group_count(N, coop_tile_n(t)),
+            get_group_count(M, coop_tile_m(t)));
     };
 
-    std::vector<uint32_t> shape_indices(blocks.size());
-    for (uint32_t i = 0; i < blocks.size(); i++) shape_indices[i] = i;
-    uint64_t max_m = uint64_t(1) << log2_ceil(M);
-    uint64_t max_n = uint64_t(1) << log2_ceil(N);
-    TuneSpace space;
-    space.params = {
-        {"shape", shape_indices},
-        {"warps_m", {1, 2, 4, 8}},
-        {"warps_n", {1, 2, 4, 8}},
-        {"frags_m", {1, 2, 4}},
-        {"frags_n", {1, 2, 4}},
-        {"bk", {16, 32, 64, 128}},
-        {"shared", {0, 1}},
-        {"subgroup", subgroup_size_options(device)},
-        {"pad", {0, 16}}, // shared-memory rows stay 16-byte aligned, as coop loads require
-        {"kernel", {0, 1}},
-    };
-    space.kernel_param = 9;
-    space.valid = [&](const TuneConfig& config) {
-        // the scalar kernel takes only the first option of the coop params
-        if (config[9] == 0) {
-            for (size_t i = 0; i < 9; i++) if (config[i] != space.params[i].options.front()) return false;
-            return true;
-        }
-        CoopTiling t{blocks[config[0]], config[1], config[2], config[3], config[4], config[5], config[7], config[6]};
-        uint32_t block_k = block_ks[config[0]];
-        uint64_t pad = config[8];
-        if (!t.shared && pad != space.params[8].options.front()) return false;
-        uint64_t subgroups = t.warps_m * t.warps_n;
-        uint64_t tile_m = coop_tile_m(t);
-        uint64_t tile_n = coop_tile_n(t);
-
-        // must match Shared<T> and EpilogueShared in helpers/gemm_coop.slang (int8 operands, int32 epilogue)
-        uint64_t stage_a = a_transposed ? t.bk * (tile_m + pad) : tile_m * (t.bk + pad);
-        uint64_t stage_b = b_transposed ? tile_n * (t.bk + pad) : t.bk * (tile_n + pad);
-        uint64_t staged = t.shared ? 2 * (stage_a + stage_b) : tile_m * t.bk + t.bk * tile_n;
-        uint64_t shared_bytes = staged + sizeof(int32_t) * subgroups * t.block * t.block;
-        // the padded staged rows must stay 16-byte aligned, which an 8-wide int8 tile can miss
-        uint64_t row_a = a_transposed ? tile_m + pad : t.bk + pad;
-        uint64_t row_b = b_transposed ? t.bk + pad : tile_n + pad;
-        if (t.shared && (row_a % 16 != 0 || row_b % 16 != 0)) return false;
-
-        if (t.bk % block_k != 0 || shared_bytes > limits.maxComputeSharedMemorySize) return false;
-        // a transposed A staged one fragment step deep gives wrong results on the RX 6800 XT (AMD's Windows driver
-        // emulates int8 coop on RDNA2) once tiles reach 64 rows; float types and NVIDIA are fine
-        if (t.shared && a_transposed && t.bk == block_k) return false;
-        if (!t.shared && (!direct_aligned || (1u << m_align) % t.block != 0 || (1u << n_align) % t.block != 0)) return false;
-        if (subgroups > 8 || !fits_workgroup_size(device, coop_threads(t), t.subgroup)) return false;
-        if (tile_m > std::max<uint64_t>(2 * max_m, t.block) || tile_n > std::max<uint64_t>(2 * max_n, t.block)) return false;
-        if (ceil_div(max_n, tile_n) > limits.maxComputeWorkGroupCount[0] || ceil_div(max_m, tile_m) > limits.maxComputeWorkGroupCount[1]) return false;
-        return round_up(max_m, tile_m) * round_up(max_n, tile_n) <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+    auto make_space = [&]() {
+        std::vector<uint32_t> shape_indices(blocks.size());
+        std::iota(shape_indices.begin(), shape_indices.end(), 0);
+        TuneSpace space;
+        space.params = {
+            {"shape", shape_indices, {COOP_KERNEL}},
+            {"warps_m", {1, 2, 4, 8}, {COOP_KERNEL}},
+            {"warps_n", {1, 2, 4, 8}, {COOP_KERNEL}},
+            {"frags_m", {1, 2, 4}, {COOP_KERNEL}},
+            {"frags_n", {1, 2, 4}, {COOP_KERNEL}},
+            {"bk", {16, 32, 64, 128}, {COOP_KERNEL}},
+            {"shared", {0, 1}, {COOP_KERNEL}},
+            {"subgroup", subgroup_size_options(device), {COOP_KERNEL}},
+            {"pad", {0, 16}, {COOP_KERNEL}}, // shared-memory rows stay 16-byte aligned, as coop loads require
+            {"kernel", {SIMD_KERNEL, COOP_KERNEL}},
+        };
+        space.valid = [&](const TuneConfig& config) {
+            if (config["kernel"] == SIMD_KERNEL) return true;
+            CoopTiling t = tiling(config);
+            uint32_t block_k = block_ks[config["shape"]];
+            uint32_t pad = config["pad"];
+            if (!t.shared && pad != 0) return false;
+            // the padded staged rows must stay 16-byte aligned, which an 8-wide int8 tile can miss
+            uint32_t row_a = (coop.a_transposed ? coop_tile_m(t) : t.bk) + pad;
+            uint32_t row_b = (coop.b_transposed ? t.bk : coop_tile_n(t)) + pad;
+            if (t.shared && (row_a % 16 != 0 || row_b % 16 != 0)) return false;
+            // a transposed A staged one fragment step deep gives wrong results on the RX 6800 XT (AMD's Windows driver
+            // emulates int8 coop on RDNA2) once tiles reach 64 rows; float types and NVIDIA are fine
+            if (t.shared && coop.a_transposed && t.bk == block_k) return false;
+            return coop_gemm_fits(device, coop, t, block_k, pad, 1, at::kChar, at::kInt);
+        };
+        return space;
     };
 
-    uint64_t key = a_transposed | (b_transposed << 1) | (log2_ceil(M) << 8) | (log2_ceil(N) << 16) | (log2_ceil(K) << 24) |
-        (m_align << 40) | (n_align << 43) | (uint64_t(direct_aligned) << 46);
-    const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, key, space, make_dispatch);
-    if (config.empty() || config[9] == 0) return run_scalar();
+    TuneKey key = TuneKey()
+                      .add("a_transposed", coop.a_transposed)
+                      .add("b_transposed", coop.b_transposed)
+                      .add_log2("M", M)
+                      .add_log2("N", N)
+                      .add_log2("K", K)
+                      .add("m_align", coop.m_align)
+                      .add("n_align", coop.n_align)
+                      .add("direct_aligned", coop.direct_aligned);
+    const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::INT_MM_COOP, at::kChar}, key, make_space, make_dispatch);
+    if (config.empty() || config["kernel"] == SIMD_KERNEL) return run_scalar();
     dispatch_tuned_shader(device, make_dispatch(config));
     if (!result.is_same(out)) out.copy_(result);
     return out;
@@ -1111,22 +984,29 @@ at::Tensor scaled_mm_v2_vulkan(const at::Tensor& mat_a, const at::Tensor& mat_b,
         use_fast_accum, out);
 }
 
+using MmOp = StructuredKernel<&mm_vulkan, at::meta::structured_mm>;
+using BmmOp = StructuredKernel<&bmm_vulkan, at::meta::structured_bmm>;
+using AddmmOp = StructuredKernel<&addmm_vulkan, at::meta::structured_addmm>;
+using BaddbmmOp = StructuredKernel<&baddbmm_vulkan, at::meta::structured_baddbmm>;
+using AddmmActivationOp = StructuredKernel<&addmm_activation_vulkan, at::meta::structured__addmm_activation>;
+
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("mm", &mm_vulkan);
+    m.impl("mm", &MmOp::functional);
+    m.impl("mm.out", &MmOp::out);
     m.impl("_scaled_mm_v2", &scaled_mm_v2_vulkan);
     m.impl("_scaled_mm_v2.out", &scaled_mm_v2_out_vulkan);
     m.impl("_scaled_mm", &scaled_mm_vulkan);
     m.impl("_scaled_mm.out", &scaled_mm_out_vulkan);
-    m.impl("bmm", &bmm_vulkan);
-    m.impl("addmm", &addmm_vulkan);
-    m.impl("baddbmm", &baddbmm_vulkan);
-    m.impl("_addmm_activation", &addmm_activation_vulkan);
-    m.impl("bmm.out", &bmm_out_vulkan);
-    m.impl("addmm.out", &addmm_out_vulkan);
-    m.impl("baddbmm.out", &baddbmm_out_vulkan);
-    m.impl("_addmm_activation.out", &addmm_activation_out_vulkan);
+    m.impl("bmm", &BmmOp::functional);
+    m.impl("addmm", &AddmmOp::functional);
+    m.impl("baddbmm", &BaddbmmOp::functional);
+    m.impl("_addmm_activation", &AddmmActivationOp::functional);
+    m.impl("bmm.out", &BmmOp::out);
+    m.impl("addmm.out", &AddmmOp::out);
+    m.impl("baddbmm.out", &BaddbmmOp::out);
+    m.impl("_addmm_activation.out", &AddmmActivationOp::out);
     m.impl("_int_mm", &int_mm_vulkan);
     m.impl("_int_mm.out", &int_mm_out_vulkan);
 }

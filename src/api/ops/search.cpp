@@ -1,4 +1,5 @@
 #include <torch/extension.h>
+#include <ATen/ops/isin_meta.h>
 #include <ATen/WrapDimUtils.h>
 #include <tuple>
 #include <vector>
@@ -25,34 +26,27 @@ void dispatch_searchsorted_shader(
     at::ScalarType dtype = sorted.scalar_type();
     uint32_t workgroupSizeX = get_dtype_workgroup_size(dtype, 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(right))
-       .push(static_cast<uint32_t>(sorter.defined()))
-       .push(static_cast<uint32_t>(out.scalar_type() == at::kInt))
-       .push(workgroupSizeX);
+    kernels::Searchsorted::Spec spec{
+        .RIGHT = right,
+        .HAS_SORTER = sorter.defined(),
+        .OUT_INT32 = out.scalar_type() == at::kInt,
+        .WG_x = workgroupSizeX,
+    };
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(sorted))
-       .push(sorter.defined() ? get_tensor_address(sorter) : uint64_t(0))
-       .push(get_tensor_address(values))
-       .push(get_output_address(out))
-       .push(count)
-       .push(static_cast<uint32_t>(sorted.size(-1)))
-       .push(static_cast<uint32_t>(std::max<int64_t>(values_per_row, 1)))
-       .push(static_cast<uint32_t>(shared));
+    Bindings io;
+    kernels::Searchsorted::Push push{
+        .sorted = io.read(sorted),
+        .sorter = io.read(sorter),
+        .values = io.read(values),
+        .out = io.write(out),
+        .count = count,
+        .boundaries = static_cast<uint32_t>(sorted.size(-1)),
+        .values_per_row = static_cast<uint32_t>(std::max<int64_t>(values_per_row, 1)),
+        .shared_boundaries = static_cast<uint32_t>(shared),
+    };
 
-    std::vector<at::Tensor> reads = {sorted, values};
-    if (sorter.defined()) reads.push_back(sorter);
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::SEARCHSORTED, dtype},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ {out},
-        get_group_count(count, workgroupSizeX), 1, 1
-    );
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::SEARCHSORTED, dtype}, device->default_subgroup_size, spec, push, io,
+        get_group_count(count, workgroupSizeX), 1, 1);
 }
 
 at::Tensor searchsorted_impl(
@@ -60,7 +54,7 @@ at::Tensor searchsorted_impl(
     const at::Tensor& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter)
 {
     if (side.has_value()) {
@@ -105,7 +99,7 @@ at::Tensor searchsorted_tensor_vulkan(
     const at::Tensor& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter)
 {
     return searchsorted_impl(sorted_sequence, self, out_int32, right, side, sorter);
@@ -116,7 +110,7 @@ at::Tensor& searchsorted_tensor_out_vulkan(
     const at::Tensor& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter,
     at::Tensor& out)
 {
@@ -135,7 +129,7 @@ at::Tensor searchsorted_scalar_vulkan(
     const at::Scalar& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter)
 {
     TORCH_CHECK(sorted_sequence.dim() == 1, "torch.searchsorted(): input value can be a scalar only when boundaries tensor dimension is 1, but we got boundaries tensor dim(",
@@ -149,7 +143,7 @@ at::Tensor& searchsorted_scalar_out_vulkan(
     const at::Scalar& self,
     bool out_int32,
     bool right,
-    c10::optional<c10::string_view> side,
+    c10::optional<std::string_view> side,
     const c10::optional<at::Tensor>& sorter,
     at::Tensor& out)
 {
@@ -368,10 +362,7 @@ std::tuple<at::Tensor&, at::Tensor&> histogram_bins_tensor_out_vulkan(
     at::Tensor& hist,
     at::Tensor& bin_edges)
 {
-    auto [h, e] = histogram_bins_tensor_vulkan(self, bins, weight, density);
-    fill_out(hist, h);
-    fill_out(bin_edges, e);
-    return std::forward_as_tuple(hist, bin_edges);
+    return fill_outs(histogram_bins_tensor_vulkan(self, bins, weight, density), hist, bin_edges);
 }
 
 std::tuple<at::Tensor, at::Tensor> histogram_bin_ct_vulkan(
@@ -396,10 +387,7 @@ std::tuple<at::Tensor&, at::Tensor&> histogram_bin_ct_out_vulkan(
     at::Tensor& hist,
     at::Tensor& bin_edges)
 {
-    auto [h, e] = histogram_bin_ct_vulkan(self, bins, range, weight, density);
-    fill_out(hist, h);
-    fill_out(bin_edges, e);
-    return std::forward_as_tuple(hist, bin_edges);
+    return fill_outs(histogram_bin_ct_vulkan(self, bins, range, weight, density), hist, bin_edges);
 }
 
 at::Tensor bincount_vulkan(const at::Tensor& self, const c10::optional<at::Tensor>& weights, int64_t minlength)
@@ -435,21 +423,21 @@ at::Tensor isin_impl(const at::Tensor& elements, const at::Tensor& test_elements
     return invert ? at::logical_not(found) : found;
 }
 
-at::Tensor& isin_tensor_tensor_out_vulkan(const at::Tensor& elements, const at::Tensor& test_elements, bool /* assume_unique */, bool invert, at::Tensor& out)
+at::Tensor isin_tensor_tensor_vulkan(const at::Tensor& elements, const at::Tensor& test_elements, bool /* assume_unique */, bool invert)
 {
     TORCH_CHECK(elements.device() == test_elements.device(), "Expected all tensors to be on the same device, but found at least two devices, ",
         elements.device(), " and ", test_elements.device(), "!");
-    return fill_out(out, isin_impl(elements, test_elements, invert));
+    return isin_impl(elements, test_elements, invert);
 }
 
-at::Tensor& isin_tensor_scalar_out_vulkan(const at::Tensor& elements, const at::Scalar& test_element, bool /* assume_unique */, bool invert, at::Tensor& out)
+at::Tensor isin_tensor_scalar_vulkan(const at::Tensor& elements, const at::Scalar& test_element, bool /* assume_unique */, bool invert)
 {
-    return fill_out(out, isin_impl(elements, scalar_value(test_element, elements), invert));
+    return isin_impl(elements, scalar_value(test_element, elements), invert);
 }
 
-at::Tensor& isin_scalar_tensor_out_vulkan(const at::Scalar& element, const at::Tensor& test_elements, bool /* assume_unique */, bool invert, at::Tensor& out)
+at::Tensor isin_scalar_tensor_vulkan(const at::Scalar& element, const at::Tensor& test_elements, bool /* assume_unique */, bool invert)
 {
-    return fill_out(out, isin_impl(scalar_value(element, test_elements).to(test_elements.device()), test_elements, invert));
+    return isin_impl(scalar_value(element, test_elements).to(test_elements.device()), test_elements, invert);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> unique_runs(const at::Tensor& rows)
@@ -591,9 +579,9 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("_histogramdd_from_bin_cts", &histogramdd_from_bin_cts_vulkan);
     m.impl("_histogramdd_from_bin_tensors", &histogramdd_from_bin_tensors_vulkan);
     m.impl("bincount", &bincount_vulkan);
-    m.impl("isin.Tensor_Tensor_out", &isin_tensor_tensor_out_vulkan);
-    m.impl("isin.Tensor_Scalar_out", &isin_tensor_scalar_out_vulkan);
-    m.impl("isin.Scalar_Tensor_out", &isin_scalar_tensor_out_vulkan);
+    m.impl("isin.Tensor_Tensor_out", &StructuredKernel<&isin_tensor_tensor_vulkan, at::meta::structured_isin_Tensor_Tensor>::out);
+    m.impl("isin.Tensor_Scalar_out", &StructuredKernel<&isin_tensor_scalar_vulkan, at::meta::structured_isin_Tensor_Scalar>::out);
+    m.impl("isin.Scalar_Tensor_out", &StructuredKernel<&isin_scalar_tensor_vulkan, at::meta::structured_isin_Scalar_Tensor>::out);
     m.impl("_unique", &unique_vulkan);
     m.impl("_unique2", &unique2_vulkan);
     m.impl("unique_consecutive", &unique_consecutive_vulkan);

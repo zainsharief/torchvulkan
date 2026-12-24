@@ -27,7 +27,9 @@ void fill_deterministic_if_enabled(const at::Tensor& tensor)
 
 void warn_complex_half(at::ScalarType dtype)
 {
-    if (dtype == at::kComplexHalf) TORCH_WARN_ONCE("ComplexHalf support is experimental and many operators don't support it yet.");
+    if (dtype == at::kComplexHalf) {
+        TORCH_WARN_ONCE("ComplexHalf support is experimental and many operators don't support it yet.");
+    }
 }
 
 } // namespace

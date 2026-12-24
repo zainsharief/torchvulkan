@@ -91,49 +91,37 @@ void dispatch_ctc_shader(
     at::ScalarType dtype = p.log_probs.scalar_type();
     uint32_t workgroupSizeX = std::min<uint32_t>(256u, device->properties.limits.maxComputeWorkGroupInvocations);
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(mode))
-       .push(workgroupSizeX);
+    kernels::Ctc::Spec spec{
+        .MODE = mode,
+        .WG_x = workgroupSizeX,
+    };
 
-    auto address = [](const at::Tensor& t) { return t.defined() ? get_tensor_address(t) : uint64_t(0); };
-
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(p.log_probs))
-       .push(get_tensor_address(p.targets))
-       .push(get_tensor_address(p.target_offsets))
-       .push(get_tensor_address(p.input_lengths))
-       .push(get_tensor_address(p.target_lengths))
-       .push(address(log_alpha))
-       .push(address(log_beta))
-       .push(address(nll))
-       .push(address(grad_out))
-       .push(address(grad))
-       .push(static_cast<uint32_t>(p.time))
-       .push(static_cast<uint32_t>(p.batch))
-       .push(static_cast<uint32_t>(p.labels))
-       .push(static_cast<uint32_t>(states))
-       .push(static_cast<uint32_t>(blank))
-       .push(static_cast<uint32_t>(zero_infinity));
-
-    std::vector<at::Tensor> reads = {p.log_probs, p.targets, p.target_offsets, p.input_lengths, p.target_lengths};
-    std::vector<at::Tensor> writes;
-    if (mode == CtcMode::ALPHA) writes = {log_alpha, nll};
-    if (mode == CtcMode::BETA) writes = {log_beta};
-    if (mode == CtcMode::GRAD) {
-        reads.insert(reads.end(), {log_alpha, log_beta, nll, grad_out});
-        writes = {grad};
-    }
+    bool alpha = mode == CtcMode::ALPHA;
+    bool beta = mode == CtcMode::BETA;
+    bool grad_pass = mode == CtcMode::GRAD;
+    const at::Tensor none;
+    Bindings io;
+    kernels::Ctc::Push push{
+        .log_probs = io.read(p.log_probs),
+        .targets = io.read(p.targets),
+        .target_offsets = io.read(p.target_offsets),
+        .input_lengths = io.read(p.input_lengths),
+        .target_lengths = io.read(p.target_lengths),
+        .log_alpha = grad_pass ? io.read(log_alpha) : io.write(alpha ? log_alpha : none),
+        .log_beta = grad_pass ? io.read(log_beta) : io.write(beta ? log_beta : none),
+        .nll = grad_pass ? io.read(nll) : io.write(alpha ? nll : none),
+        .grad_out = io.read(grad_pass ? grad_out : none),
+        .grad = io.write(grad_pass ? grad : none),
+        .time = static_cast<uint32_t>(p.time),
+        .batch = static_cast<uint32_t>(p.batch),
+        .labels = static_cast<uint32_t>(p.labels),
+        .states = static_cast<uint32_t>(states),
+        .blank = static_cast<uint32_t>(blank),
+        .zero_infinity = static_cast<uint32_t>(zero_infinity),
+    };
     uint32_t groups = mode == CtcMode::GRAD ? get_group_count(static_cast<uint64_t>(p.time * p.batch * p.labels), workgroupSizeX) : static_cast<uint32_t>(p.batch);
 
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::CTC, dtype},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ writes,
-        groups, 1, 1
-    );
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::CTC, dtype}, device->default_subgroup_size, spec, push, io, groups, 1, 1);
 }
 
 std::tuple<at::Tensor, at::Tensor> ctc_loss_vulkan(

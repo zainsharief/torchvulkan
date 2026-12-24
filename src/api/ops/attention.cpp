@@ -12,37 +12,11 @@
 #include <tuple>
 #include <vector>
 #include "vulkan/vulkan_context.h"
+#include "api/ops/attention.h"
 #include "api/ops/helpers.h"
 #include "api/ops/internal.h"
 
-namespace {
-
-enum class AttentionMode : uint32_t {
-    FORWARD = 0,
-    BACKWARD_KV = 1,
-    BACKWARD_Q = 2
-};
-
-const uint32_t ATTENTION_COOP_PAD = 8; // must match PAD in attention_coop.slang
-
-struct Attention {
-    at::Tensor q;
-    at::Tensor k;
-    at::Tensor v;
-    at::Tensor bias;
-    int64_t B = 0;
-    int64_t Hq = 0;
-    int64_t Hk = 0;
-    int64_t L = 0;
-    int64_t S = 0;
-    int64_t D = 0;
-    int64_t Dv = 0;
-    int64_t group = 1;
-    bool causal = false;
-    double scale = 1.0;
-    at::ScalarType dtype = at::kFloat;
-    at::ScalarType accumulate = at::kFloat;
-};
+namespace torchvulkan {
 
 Attention prepare_attention(
     const at::Tensor& q,
@@ -81,8 +55,13 @@ Attention prepare_attention(
     return a;
 }
 
-double neg_inf() { return -std::numeric_limits<double>::infinity(); }
-double pos_inf() { return std::numeric_limits<double>::infinity(); }
+at::Tensor expanded_bias(const Attention& a) { return a.bias.defined() ? a.bias.expand({a.B, a.Hq, a.L, a.S}) : at::Tensor(); }
+
+at::Tensor attention_output(const Attention& a)
+{
+    if (a.q.stride(1) < a.q.stride(2)) return at::empty({a.B, a.L, a.Hq, a.Dv}, a.q.options()).transpose(1, 2);
+    return at::empty({a.B, a.Hq, a.L, a.Dv}, a.q.options());
+}
 
 int64_t chunk_rows(const Attention& a)
 {
@@ -101,114 +80,27 @@ int64_t chunk_rows(const Attention& a)
     return int64_t(1) << (log2_ceil(rows + 1) - 1);
 }
 
-// [B, Hq, rows, X] as [B, Hk, group * rows, X]
-at::Tensor by_kv_head(const at::Tensor& t, const Attention& a)
-{
-    return t.reshape({a.B, a.Hk, a.group * t.size(2), t.size(3)});
-}
+namespace {
 
-at::Tensor chunk_scores(const Attention& a, const at::Tensor& q, const at::Tensor& k, const at::Tensor& bias, int64_t r0, int64_t rows)
-{
-    at::Tensor scores = at::matmul(by_kv_head(q.narrow(2, r0, rows), a), k.transpose(-2, -1));
-    scores = at::mul(scores.reshape({a.B, a.Hq, rows, a.S}), a.scale);
-    if (bias.defined()) scores = at::add(scores, bias.narrow(2, r0, rows));
-    if (a.causal) {
-        at::TensorOptions index = scores.options().dtype(at::kLong);
-        at::Tensor row = at::arange(r0, r0 + rows, index).unsqueeze(1);
-        at::Tensor col = at::arange(0, a.S, index).unsqueeze(0);
-        scores = at::where(at::gt(col, row), at::scalar_tensor(neg_inf(), scores.options()), scores);
-    }
-    return scores;
-}
+enum class AttentionMode : uint32_t {
+    FORWARD = 0,
+    BACKWARD_KV = 1,
+    BACKWARD_Q = 2
+};
 
-at::Tensor expanded_bias(const Attention& a)
-{
-    return a.bias.defined() ? a.bias.expand({a.B, a.Hq, a.L, a.S}) : at::Tensor();
-}
-
-std::tuple<at::Tensor, at::Tensor> chunked_forward(const Attention& a, const at::Tensor& out, int64_t step = 0)
-{
-    at::Tensor q = a.q.to(a.accumulate);
-    at::Tensor k = a.k.to(a.accumulate);
-    at::Tensor v = a.v.to(a.accumulate);
-    at::Tensor bias = expanded_bias(a);
-    at::Tensor lse = at::empty({a.B, a.Hq, a.L}, q.options());
-    at::Tensor zero = at::scalar_tensor(0.0, q.options());
-
-    if (step == 0) step = chunk_rows(a);
-    for (int64_t r0 = 0; r0 < a.L; r0 += step) {
-        int64_t rows = std::min(step, a.L - r0);
-        at::Tensor scores = chunk_scores(a, q, k, bias, r0, rows);
-        at::Tensor max = at::amax(scores, {-1}, true);
-        // a row with every key masked attends to nothing
-        at::Tensor safe_max = at::where(at::eq(max, neg_inf()), zero, max);
-        at::Tensor p = at::exp(at::sub(scores, safe_max));
-        at::Tensor sum = at::sum(p, {-1}, true);
-        at::Tensor empty = at::eq(sum, 0.0);
-        at::Tensor o = at::matmul(by_kv_head(p, a), v).reshape({a.B, a.Hq, rows, a.Dv});
-        o = at::div(o, at::where(empty, at::scalar_tensor(1.0, q.options()), sum));
-        out.narrow(2, r0, rows).copy_(o);
-        lse.narrow(2, r0, rows).copy_(at::where(empty, at::scalar_tensor(pos_inf(), q.options()), at::add(safe_max, at::log(sum))).squeeze(-1));
-    }
-    return {out, lse};
-}
-
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> chunked_backward(
-    const Attention& a,
-    const at::Tensor& grad_out,
-    const at::Tensor& out,
-    const at::Tensor& lse,
-    bool want_bias)
-{
-    at::Tensor q = a.q.to(a.accumulate);
-    at::Tensor k = a.k.to(a.accumulate);
-    at::Tensor v = a.v.to(a.accumulate);
-    at::Tensor dout = grad_out.to(a.accumulate);
-    at::Tensor bias = expanded_bias(a);
-    at::Tensor delta = at::sum(at::mul(dout, out.to(a.accumulate)), {-1}, true);
-    at::Tensor log_sum = lse.to(a.accumulate).unsqueeze(-1);
-
-    at::Tensor grad_q = at::empty({a.B, a.Hq, a.L, a.D}, q.options());
-    at::Tensor grad_k = at::zeros({a.B, a.Hk, a.S, a.D}, q.options());
-    at::Tensor grad_v = at::zeros({a.B, a.Hk, a.S, a.Dv}, q.options());
-    at::Tensor grad_bias;
-    bool bias_rows = false;
-    if (want_bias) {
-        grad_bias = at::zeros(a.bias.sizes(), q.options());
-        bias_rows = a.bias.dim() >= 2 && a.bias.size(-2) == a.L && a.L != 1;
-    }
-
-    int64_t step = chunk_rows(a);
-    for (int64_t r0 = 0; r0 < a.L; r0 += step) {
-        int64_t rows = std::min(step, a.L - r0);
-        at::Tensor scores = chunk_scores(a, q, k, bias, r0, rows);
-        // masked keys and rows that attend to nothing (lse = +inf) get p = 0
-        at::Tensor p = at::exp(at::sub(scores, log_sum.narrow(2, r0, rows)));
-        at::Tensor dout_rows = by_kv_head(dout.narrow(2, r0, rows), a);
-
-        grad_v.add_(at::matmul(by_kv_head(p, a).transpose(-2, -1), dout_rows));
-        at::Tensor dp = at::matmul(dout_rows, v.transpose(-2, -1)).reshape({a.B, a.Hq, rows, a.S});
-        at::Tensor ds = at::mul(p, at::sub(dp, delta.narrow(2, r0, rows)));
-        at::Tensor dsg = by_kv_head(ds, a);
-
-        grad_q.narrow(2, r0, rows).copy_(at::mul(at::matmul(dsg, k).reshape({a.B, a.Hq, rows, a.D}), a.scale));
-        grad_k.add_(at::mul(at::matmul(dsg.transpose(-2, -1), by_kv_head(q.narrow(2, r0, rows), a)), a.scale));
-
-        if (want_bias) {
-            std::vector<int64_t> shape(a.bias.sizes().begin(), a.bias.sizes().end());
-            if (bias_rows) {
-                shape[shape.size() - 2] = rows;
-                grad_bias.narrow(-2, r0, rows).copy_(at::sum_to(ds, shape));
-            } else {
-                grad_bias.add_(at::sum_to(ds, shape));
-            }
-        }
-    }
-    return {grad_q.to(a.dtype), grad_k.to(a.dtype), grad_v.to(a.dtype), want_bias ? grad_bias.to(a.bias.scalar_type()) : at::Tensor()};
-}
+// the backward passes write dK and dV, or dQ alone, to grad_a and grad_b
+struct Pass {
+    AttentionMode mode;
+    at::Tensor out;
+    at::Tensor lse;
+    at::Tensor dout;
+    at::Tensor delta;
+    at::Tensor grad_a;
+    at::Tensor grad_b;
+};
 
 struct AttentionTiling {
-    bool coop;
+    uint32_t kernel;
     uint32_t wg;
     uint32_t br;
     uint32_t bc;
@@ -217,33 +109,129 @@ struct AttentionTiling {
     uint32_t splits = 1;
     uint32_t lanes = 2;
     uint32_t vg = 1;
-    bool dot2 = false;
 };
 
-AttentionTiling attention_tiling(const TuneConfig& config)
+AttentionTiling attention_tiling(const TuneConfig& c, AttentionMode mode)
 {
-    AttentionTiling t{config[0] == 1, config[1], config[2], config[3], config[4], config[5]};
-    if (config.values.size() > 6) t.splits = config[6];
-    if (config.values.size() > 7) t.lanes = config[7];
-    if (config.values.size() > 8) t.vg = config[8];
-    t.dot2 = config[0] == 2;
+    AttentionTiling t{c["kernel"], c["wg"], c["br"], c["bc"], c["block"], c["subgroup"]};
+    if (mode == AttentionMode::FORWARD) {
+        t.splits = c["splits"];
+        t.lanes = c["lanes"];
+        t.vg = c["vg"];
+    }
     return t;
+}
+
+int64_t split_keys(const Attention& a, const AttentionTiling& t) { return round_up(ceil_div(a.S, t.splits), t.bc); }
+
+kernels::AttentionShape attention_shape_spec(const Attention& a, const AttentionTiling& t)
+{
+    return kernels::AttentionShape{
+        .WG = t.wg,
+        .BR = t.br,
+        .BC = t.bc,
+        .D = a.D,
+        .DV = a.Dv,
+        .GROUP = a.group,
+        .HAS_BIAS = a.bias.defined(),
+        .CAUSAL = a.causal,
+        .SPLITS = t.splits,
+        .SPLIT_KEYS = t.splits > 1 ? split_keys(a, t) : 0,
+    };
+}
+
+template <typename Push>
+Push forward_push(Bindings& io, const Attention& a, const Pass& pass, int64_t b0, int64_t splits)
+{
+    at::Tensor bias = expanded_bias(a);
+    auto stride = [](const at::Tensor& t, int i) { return t.defined() ? static_cast<uint32_t>(t.stride(i)) : uint32_t(0); };
+    return Push{
+        .q = io.read(a.q, batch_offset(a.q, b0)),
+        .k = io.read(a.k, batch_offset(a.k, b0)),
+        .v = io.read(a.v, batch_offset(a.v, b0)),
+        .bias = io.read(bias, bias.defined() ? batch_offset(bias, b0) : 0),
+        .out = io.write(pass.out, batch_offset(pass.out, b0 * splits)),
+        .lse = io.write(pass.lse, batch_offset(pass.lse, b0 * splits)),
+        .q_batch = stride(a.q, 0),
+        .q_head = stride(a.q, 1),
+        .q_row = stride(a.q, 2),
+        .k_batch = stride(a.k, 0),
+        .k_head = stride(a.k, 1),
+        .k_row = stride(a.k, 2),
+        .v_batch = stride(a.v, 0),
+        .v_head = stride(a.v, 1),
+        .v_row = stride(a.v, 2),
+        .out_batch = stride(pass.out, 0),
+        .out_head = stride(pass.out, 1),
+        .out_row = stride(pass.out, 2),
+        .bias_batch = stride(bias, 0),
+        .bias_head = stride(bias, 1),
+        .bias_row = stride(bias, 2),
+        .bias_col = stride(bias, 3),
+        .L = static_cast<uint32_t>(a.L),
+        .S = static_cast<uint32_t>(a.S),
+        .heads = static_cast<uint32_t>(a.Hq),
+        .scale = static_cast<float>(a.scale),
+    };
+}
+
+template <typename Push>
+Push backward_push(Bindings& io, const Attention& a, const Pass& pass, int64_t b0)
+{
+    at::Tensor bias = expanded_bias(a);
+    auto bias_stride = [&](int i) { return bias.defined() ? static_cast<uint32_t>(bias.stride(i)) : uint32_t(0); };
+    return Push{
+        .q = io.read(a.q, batch_offset(a.q, b0)),
+        .k = io.read(a.k, batch_offset(a.k, b0)),
+        .v = io.read(a.v, batch_offset(a.v, b0)),
+        .bias = io.read(bias, bias.defined() ? batch_offset(bias, b0) : 0),
+        .grad_out = io.read(pass.dout, batch_offset(pass.dout, b0)),
+        .lse = io.read(pass.lse, batch_offset(pass.lse, b0)),
+        .delta = io.read(pass.delta, batch_offset(pass.delta, b0)),
+        .grad_a = io.write(pass.grad_a, batch_offset(pass.grad_a, b0)),
+        .grad_b = io.write(pass.grad_b, pass.grad_b.defined() ? batch_offset(pass.grad_b, b0) : 0),
+        .bias_batch = bias_stride(0),
+        .bias_head = bias_stride(1),
+        .bias_row = bias_stride(2),
+        .bias_col = bias_stride(3),
+        .L = static_cast<uint32_t>(a.L),
+        .S = static_cast<uint32_t>(a.S),
+        .heads = static_cast<uint32_t>(a.Hq),
+        .scale = static_cast<float>(a.scale),
+    };
+}
+
+std::array<uint32_t, 3> attention_grid(AttentionMode mode, const Attention& a, const AttentionTiling& t, int64_t batch)
+{
+    bool kv = mode == AttentionMode::BACKWARD_KV;
+    return {
+        static_cast<uint32_t>(kv ? ceil_div(a.S, t.bc) : ceil_div(a.L, t.br)),
+        static_cast<uint32_t>(kv ? a.Hk : a.Hq),
+        static_cast<uint32_t>(batch * t.splits),
+    };
 }
 
 // attention_dot2.slang: float16, head size 64 or 128, no bias (causal or not), workgroups of 128 threads (subgroups of 32 or
 // 64) over 64 query rows and 32-key blocks. Its pair dot products are OpFDot2MixAcc32VALVE where the device exposes
 // VK_VALVE_shader_mixed_float_dot_product, else plain float math, which AMD's Windows compiler turns into
 // v_dot2_f32_f16 where the GPU has it. Elsewhere it's an ordinary candidate: the tuner keeps it only where it's faster.
+// attention_dot2_backward.slang: the same conditions, on contiguous q, k, v and dout; workgroups of 128 threads own 32
+// keys (dK, dV) or 32 query rows (dQ) and stream the other side 16 at a time.
 const uint32_t ATTENTION_DOT2_ROWS = 64;
 const uint32_t ATTENTION_DOT2_THREADS = 128;
 const uint64_t ATTENTION_DOT2_SHARED = 4 * (64 * 68 + 64 * 36 + 16 * 68); // sQ, sKV, sP: must match attention_dot2.slang
+const uint32_t ATTENTION_DOT2_BACKWARD_OWN = 32;
+const uint64_t ATTENTION_DOT2_BACKWARD_SHARED = 4 * (2 * 32 * 68 + 2 * 16 * 68 + 2 * 8 * 36); // must match the shader
 
-torchvulkan::Kernel attention_dot2_kernel(const DeviceContext* device)
+torchvulkan::Kernel dot2_kernel(AttentionMode mode, const DeviceContext* device)
 {
-    return device->support_dot2_f16_f32 ? torchvulkan::Kernel::ATTENTION_DOT2 : torchvulkan::Kernel::ATTENTION_DOT2_PLAIN;
+    if (mode == AttentionMode::FORWARD) {
+        return device->support_dot2_f16_f32 ? torchvulkan::Kernel::ATTENTION_DOT2 : torchvulkan::Kernel::ATTENTION_DOT2_PLAIN;
+    }
+    return device->support_dot2_f16_f32 ? torchvulkan::Kernel::ATTENTION_DOT2_BACKWARD : torchvulkan::Kernel::ATTENTION_DOT2_PLAIN_BACKWARD;
 }
 
-bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
+bool dot2_offered(AttentionMode mode, const Attention& a, const at::Tensor& dout, const DeviceContext* device)
 {
     if (a.dtype != at::kHalf || !device->support_float16) return false;
     if ((a.D != 64 && a.D != 128) || a.Dv != a.D || a.bias.defined()) return false;
@@ -257,28 +245,51 @@ bool attention_dot2_fits(const Attention& a, const DeviceContext* device)
         if (get_tensor_address(t) % 16 != 0 || t.stride(3) != 1) return false;
         for (int i = 0; i < 3; i++) if (t.stride(i) % 8 != 0) return false;
     }
-    return true;
-}
-
-// attention_dot2_backward.slang: the same conditions, on contiguous q, k, v and dout; workgroups of 128 threads own 32
-// keys (dK, dV) or 32 query rows (dQ) and stream the other side 16 at a time
-const uint32_t ATTENTION_DOT2_BACKWARD_OWN = 32;
-const uint64_t ATTENTION_DOT2_BACKWARD_SHARED = 4 * (2 * 32 * 68 + 2 * 16 * 68 + 2 * 8 * 36); // must match the shader
-
-torchvulkan::Kernel attention_dot2_backward_kernel(const DeviceContext* device)
-{
-    return device->support_dot2_f16_f32 ? torchvulkan::Kernel::ATTENTION_DOT2_BACKWARD
-                                        : torchvulkan::Kernel::ATTENTION_DOT2_PLAIN_BACKWARD;
-}
-
-bool attention_dot2_backward_fits(const Attention& a, const at::Tensor& dout, const DeviceContext* device)
-{
-    if (!attention_dot2_fits(a, device)) return false;
+    if (mode == AttentionMode::FORWARD) {
+        // rows reduce through subgroup xor shuffles and the rescale skip votes
+        return device->support_subgroup_shuffle_vote && can_dispatch(device, dot2_kernel(mode, device), a.dtype);
+    }
     if (ATTENTION_DOT2_BACKWARD_SHARED > device->properties.limits.maxComputeSharedMemorySize) return false;
     for (const at::Tensor& t : {a.q, a.k, a.v, dout}) {
         if (!t.is_contiguous() || get_tensor_address(t) % 16 != 0) return false;
     }
-    return can_dispatch(device, attention_dot2_backward_kernel(device), a.dtype);
+    return can_dispatch(device, dot2_kernel(mode, device), a.dtype);
+}
+
+// its tiling is fixed (in backward, br and bc both the 32 owned items, so the grid is right)
+bool dot2_valid(AttentionMode mode, const Attention& a, const AttentionTiling& t, const DeviceContext* device)
+{
+    bool forward = mode == AttentionMode::FORWARD;
+    uint32_t br = forward ? ATTENTION_DOT2_ROWS : ATTENTION_DOT2_BACKWARD_OWN;
+    uint32_t bc = forward ? 32 : ATTENTION_DOT2_BACKWARD_OWN;
+    int64_t length = mode == AttentionMode::BACKWARD_KV ? a.S : a.L;
+    return t.wg == ATTENTION_DOT2_THREADS && t.br == br && t.bc == bc && (t.subgroup == 32 || t.subgroup == 64) &&
+        fits_workgroup_size(device, ATTENTION_DOT2_THREADS, t.subgroup) &&
+        ceil_div(length, forward ? br : ATTENTION_DOT2_BACKWARD_OWN) <= device->properties.limits.maxComputeWorkGroupCount[0];
+}
+
+TuneDispatch dot2_dispatch(const Attention& a, const AttentionTiling& t, const Pass& pass, int64_t b0, int64_t batch)
+{
+    ShaderKey key{dot2_kernel(pass.mode, get_device_context(a.q)), a.dtype};
+    auto [gx, gy, gz] = attention_grid(pass.mode, a, t, batch);
+    Bindings io;
+    if (pass.mode == AttentionMode::FORWARD) {
+        kernels::AttentionDot2::Spec spec{
+            .GROUP = a.group,
+            .HEAD = a.D,
+            .CAUSAL = a.causal,
+        };
+        auto push = forward_push<kernels::AttentionDot2::Push>(io, a, pass, b0, t.splits);
+        return kernel_dispatch(key, t.subgroup, spec, push, io, gx, gy, gz);
+    }
+    kernels::AttentionDot2Backward::Spec spec{
+        .GROUP = a.group,
+        .HEAD = a.D,
+        .MODE = pass.mode,
+        .CAUSAL = a.causal,
+    };
+    auto push = backward_push<kernels::AttentionDot2Backward::Push>(io, a, pass, b0);
+    return kernel_dispatch(key, t.subgroup, spec, push, io, gx, gy, gz);
 }
 
 const uint32_t ATTENTION_SIMD_PAD = 1; // must match PAD in attention_simd.slang
@@ -301,14 +312,6 @@ SimdForwardLayout simd_forward_layout(const AttentionTiling& t, uint64_t d, uint
     return s;
 }
 
-bool simd_forward_valid(const AttentionTiling& t, const SimdForwardLayout& s)
-{
-    if (t.wg % t.lanes != 0 || t.br % (t.wg / t.lanes) != 0 || t.bc % t.lanes != 0) return false;
-    if (t.br % (t.wg / s.o_threads) != 0) return false;
-    // past these, the score and output registers spill
-    return s.s_rows * s.s_cols <= 32 && s.o_rows * s.o_cols * 4 <= 64;
-}
-
 // in groups of 4 elements
 uint64_t simd_forward_shared_t(uint64_t br, uint64_t bc, uint64_t dp, uint64_t dv)
 {
@@ -325,16 +328,67 @@ uint64_t simd_forward_shared_a(uint64_t br, uint64_t lanes)
     return br * lanes + br;
 }
 
-// must match the shared offsets in attention_simd.slang
-uint64_t simd_shared(AttentionMode mode, uint64_t br, uint64_t bc, uint64_t d, uint64_t dv)
+// must match the shared offsets in attention_simd.slang's backward passes
+uint64_t simd_backward_shared(AttentionMode mode, uint64_t br, uint64_t bc, uint64_t d, uint64_t dv)
 {
-    switch (mode) {
-        case AttentionMode::FORWARD: break;
-        case AttentionMode::BACKWARD_KV: return bc * (d + 1) + bc * (dv + 1) + br * (d + 1) + br * (dv + 1) + 2 * br * (bc + 1) + 2 * br;
-        case AttentionMode::BACKWARD_Q: return br * (d + 1) + br * (dv + 1) + bc * (d + 1) + bc * (dv + 1) + br * (bc + 1) + 2 * br;
-    }
-    return 0;
+    if (mode == AttentionMode::BACKWARD_KV) return bc * (d + 1) + bc * (dv + 1) + br * (d + 1) + br * (dv + 1) + 2 * br * (bc + 1) + 2 * br;
+    return br * (d + 1) + br * (dv + 1) + bc * (d + 1) + bc * (dv + 1) + br * (bc + 1) + 2 * br;
 }
+
+bool simd_valid(AttentionMode mode, const Attention& a, const AttentionTiling& t, const DeviceContext* device)
+{
+    uint64_t max_shared = device->properties.limits.maxComputeSharedMemorySize;
+    size_t t_bytes = c10::elementSize(a.dtype);
+    size_t a_bytes = c10::elementSize(a.accumulate);
+    if (mode != AttentionMode::FORWARD) return a_bytes * simd_backward_shared(mode, t.br, t.bc, a.D, a.Dv) <= max_shared;
+
+    if (t.bc > t.wg) return false;
+    SimdForwardLayout s = simd_forward_layout(t, a.D, a.Dv);
+    if (t.wg % t.lanes != 0 || t.br % (t.wg / t.lanes) != 0 || t.bc % t.lanes != 0) return false;
+    if (t.br % (t.wg / s.o_threads) != 0) return false;
+    // past these, the score and output registers spill
+    if (s.s_rows * s.s_cols > 32 || s.o_rows * s.o_cols * 4 > 64) return false;
+    uint64_t a_elements = 4 * simd_forward_shared_p(t.br, t.bc) + simd_forward_shared_a(t.br, t.lanes);
+    return 4 * t_bytes * simd_forward_shared_t(t.br, t.bc, s.dp, a.Dv) + a_bytes * a_elements <= max_shared;
+}
+
+TuneDispatch simd_dispatch(const Attention& a, const AttentionTiling& t, const Pass& pass, int64_t b0, int64_t batch)
+{
+    uint32_t subgroup = get_device_context(a.q)->default_subgroup_size;
+    auto [gx, gy, gz] = attention_grid(pass.mode, a, t, batch);
+    Bindings io;
+    if (pass.mode == AttentionMode::FORWARD) {
+        SimdForwardLayout s = simd_forward_layout(t, a.D, a.Dv);
+        kernels::AttentionSimd::Spec spec{
+            .shape = attention_shape_spec(a, t),
+            .SMEM_SIZE = simd_forward_shared_a(t.br, t.lanes),
+            .DP = s.dp,
+            .LANES = t.lanes,
+            .S_ROWS = s.s_rows,
+            .S_COLS = s.s_cols,
+            .O_THREADS = s.o_threads,
+            .O_ROWS = s.o_rows,
+            .O_COLS = s.o_cols,
+            .SMEM_T = simd_forward_shared_t(t.br, t.bc, s.dp, a.Dv),
+            .SMEM_P = simd_forward_shared_p(t.br, t.bc),
+        };
+        auto push = forward_push<kernels::AttentionSimd::Push>(io, a, pass, b0, t.splits);
+        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD, a.dtype}, subgroup, spec, push, io, gx, gy, gz);
+    }
+    bool kv = pass.mode == AttentionMode::BACKWARD_KV;
+    uint32_t rows = kv ? t.bc : t.br;
+    kernels::AttentionSimdBackward::Spec spec{
+        .shape = attention_shape_spec(a, t),
+        .MODE = pass.mode,
+        .SMEM_SIZE = simd_backward_shared(pass.mode, t.br, t.bc, a.D, a.Dv),
+        .ACC_A = ceil_div(rows * a.D, t.wg),
+        .ACC_B = kv ? ceil_div(rows * a.Dv, t.wg) : 1,
+    };
+    auto push = backward_push<kernels::AttentionSimdBackward::Push>(io, a, pass, b0);
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype}, subgroup, spec, push, io, gx, gy, gz);
+}
+
+const uint32_t ATTENTION_COOP_PAD = 8; // must match PAD in attention_coop.slang
 
 // must match the shared arrays in attention_coop.slang
 uint64_t coop_shared_t(uint64_t br, uint64_t bc, uint64_t dp, uint64_t dvp)
@@ -345,32 +399,6 @@ uint64_t coop_shared_t(uint64_t br, uint64_t bc, uint64_t dp, uint64_t dvp)
 uint64_t coop_shared_a(uint64_t br, uint64_t bc, uint64_t block, uint64_t wg)
 {
     return br * (bc + ATTENTION_COOP_PAD) + br * block + wg;
-}
-
-// must match how attention_coop.slang's forward splits fragments over subgroups
-struct CoopForwardLayout {
-    uint32_t rb, scb, ocb, q_frags, mma_warps;
-};
-
-// one row group per row block while there are subgroups for them, so a small br leaves subgroups out of the products
-CoopForwardLayout coop_forward_layout(const AttentionTiling& t, uint64_t dp, uint64_t dvp)
-{
-    uint32_t row_groups = std::min(t.wg / t.subgroup / t.vg, t.br / t.block);
-    CoopForwardLayout c{t.br / (row_groups * t.block), t.bc / t.block / t.vg, static_cast<uint32_t>(dvp / t.block / t.vg), 1, row_groups * t.vg};
-    // the query's fragments stay in registers when they fit beside the accumulators
-    uint32_t q_frags = c.rb * static_cast<uint32_t>(dp / t.block);
-    if ((2 * (c.rb * c.ocb + c.rb * c.scb) + q_frags) * t.block * t.block / t.subgroup <= 256) c.q_frags = q_frags;
-    return c;
-}
-
-bool coop_forward_valid(const AttentionTiling& t, uint64_t dvp)
-{
-    uint32_t subgroups = t.wg / t.subgroup;
-    if (subgroups % t.vg != 0 || t.br % t.block != 0 || (t.br / t.block) % std::min(subgroups / t.vg, t.br / t.block) != 0) return false;
-    if ((t.bc / t.block) % t.vg != 0 || (dvp / t.block) % t.vg != 0) return false;
-    CoopForwardLayout c = coop_forward_layout(t, dvp, dvp);
-    // past these, the accumulators and the softmax's scores spill
-    return (c.rb * c.ocb + c.rb * c.scb) * t.block * t.block / t.subgroup <= 128 && t.bc / (t.wg / t.br) <= 64;
 }
 
 uint64_t coop_backward_shared_t(uint64_t br, uint64_t bc, uint64_t dp, uint64_t dvp)
@@ -389,9 +417,100 @@ uint64_t coop_backward_frags(AttentionMode mode, uint64_t br, uint64_t bc, uint6
     return ceil_div(blocks, subgroups);
 }
 
-int64_t split_keys(const Attention& a, const AttentionTiling& t)
+// must match how attention_coop.slang's forward splits fragments over subgroups
+struct CoopForwardLayout {
+    uint32_t rb, scb, ocb, q_frags, mma_warps;
+};
+
+// one row group per row block while there are subgroups for them, so a small br leaves subgroups out of the products
+CoopForwardLayout coop_forward_layout(const AttentionTiling& t, uint64_t dp, uint64_t dvp)
 {
-    return round_up(ceil_div(a.S, t.splits), t.bc);
+    uint32_t row_groups = std::min(t.wg / t.subgroup / t.vg, t.br / t.block);
+    CoopForwardLayout c{t.br / (row_groups * t.block), t.bc / t.block / t.vg, static_cast<uint32_t>(dvp / t.block / t.vg), 1, row_groups * t.vg};
+    // the query's fragments stay in registers when they fit beside the accumulators
+    uint32_t q_frags = c.rb * static_cast<uint32_t>(dp / t.block);
+    if ((2 * (c.rb * c.ocb + c.rb * c.scb) + q_frags) * t.block * t.block / t.subgroup <= 256) c.q_frags = q_frags;
+    return c;
+}
+
+bool coop_valid(AttentionMode mode, const Attention& a, const AttentionTiling& t, const DeviceContext* device)
+{
+    uint64_t max_shared = device->properties.limits.maxComputeSharedMemorySize;
+    size_t t_bytes = c10::elementSize(a.dtype);
+    size_t a_bytes = c10::elementSize(a.accumulate);
+    uint32_t subgroups = t.wg / t.subgroup;
+    uint64_t Dp = round_up(a.D, t.block);
+    uint64_t Dvp = round_up(a.Dv, t.block);
+    if (t.wg % t.subgroup != 0 || t.br % t.block != 0 || t.bc % t.block != 0 || !fits_workgroup_size(device, t.wg, t.subgroup)) return false;
+
+    if (mode != AttentionMode::FORWARD) {
+        // the gradient blocks stay in registers
+        if (coop_backward_frags(mode, t.br, t.bc, Dp, Dvp, t.block, subgroups) * t.block * t.block > 128 * t.subgroup) return false;
+        return t_bytes * coop_backward_shared_t(t.br, t.bc, Dp, Dvp) + a_bytes * coop_backward_shared_a(t.br, t.bc, t.block, subgroups) <= max_shared;
+    }
+
+    uint32_t row_threads = t.wg / t.br;
+    if (t.wg % t.br != 0 || t.bc % row_threads != 0 || row_threads > t.block) return false;
+    if (subgroups % t.vg != 0 || (t.br / t.block) % std::min(subgroups / t.vg, t.br / t.block) != 0) return false;
+    if ((t.bc / t.block) % t.vg != 0 || (Dvp / t.block) % t.vg != 0) return false;
+    CoopForwardLayout c = coop_forward_layout(t, Dp, Dvp);
+    // past these, the accumulators and the softmax's scores spill
+    if ((c.rb * c.ocb + c.rb * c.scb) * t.block * t.block / t.subgroup > 128 || t.bc / (t.wg / t.br) > 64) return false;
+    return t_bytes * coop_shared_t(t.br, t.bc, Dp, Dvp) + a_bytes * coop_shared_a(t.br, t.bc, t.block, t.wg) <= max_shared;
+}
+
+TuneDispatch coop_dispatch(const Attention& a, const AttentionTiling& t, const Pass& pass, int64_t b0, int64_t batch)
+{
+    uint32_t Dp = static_cast<uint32_t>(round_up(a.D, t.block));
+    uint32_t Dvp = static_cast<uint32_t>(round_up(a.Dv, t.block));
+    auto [gx, gy, gz] = attention_grid(pass.mode, a, t, batch);
+    Bindings io;
+    if (pass.mode == AttentionMode::FORWARD) {
+        CoopForwardLayout c = coop_forward_layout(t, Dp, Dvp);
+        kernels::AttentionCoop::Spec spec{
+            .shape = attention_shape_spec(a, t),
+            .SUBGROUP_SIZE = t.subgroup,
+            .DP = Dp,
+            .DVP = Dvp,
+            .BLOCK_SIZE = t.block,
+            .SMEM_T = coop_shared_t(t.br, t.bc, Dp, Dvp),
+            .SMEM_A = coop_shared_a(t.br, t.bc, t.block, t.wg),
+            .S_COLS = t.bc / (t.wg / t.br),
+            .O_FRAGS = c.rb * c.ocb,
+            .VG = t.vg,
+            .RB = c.rb,
+            .SCB = c.scb,
+            .OCB = c.ocb,
+            .S_FRAGS = c.rb * c.scb,
+            .Q_FRAGS = c.q_frags,
+            .MMA_WARPS = c.mma_warps,
+        };
+        auto push = forward_push<kernels::AttentionCoop::Push>(io, a, pass, b0, t.splits);
+        return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_COOP, a.dtype}, t.subgroup, spec, push, io, gx, gy, gz);
+    }
+    uint32_t subgroups = t.wg / t.subgroup;
+    kernels::AttentionCoopBackward::Spec spec{
+        .shape = attention_shape_spec(a, t),
+        .SUBGROUP_SIZE = t.subgroup,
+        .DP = Dp,
+        .DVP = Dvp,
+        .BLOCK_SIZE = t.block,
+        .SMEM_T = coop_backward_shared_t(t.br, t.bc, Dp, Dvp),
+        .SMEM_A = coop_backward_shared_a(t.br, t.bc, t.block, subgroups),
+        .MODE = pass.mode,
+        .FRAGS = coop_backward_frags(pass.mode, t.br, t.bc, Dp, Dvp, t.block, subgroups),
+    };
+    auto push = backward_push<kernels::AttentionCoopBackward::Push>(io, a, pass, b0);
+    return kernel_dispatch(ShaderKey{torchvulkan::Kernel::ATTENTION_COOP_BACKWARD, a.dtype}, t.subgroup, spec, push, io, gx, gy, gz);
+}
+
+TuneDispatch attention_dispatch(const Attention& a, const AttentionTiling& t, const Pass& pass, int64_t b0, int64_t batch)
+{
+    switch (t.kernel) {
+        case DOT2_KERNEL: return dot2_dispatch(a, t, pass, b0, batch);
+        case COOP_KERNEL: return coop_dispatch(a, t, pass, b0, batch);
+        default: return simd_dispatch(a, t, pass, b0, batch);
+    }
 }
 
 bool fused_shapes_fit(const Attention& a, const DeviceContext* device)
@@ -404,135 +523,100 @@ bool fused_shapes_fit(const Attention& a, const DeviceContext* device)
     return a.Hq <= limits.maxComputeWorkGroupCount[1] && a.D > 0 && a.Dv > 0;
 }
 
-uint64_t attention_tune_key(const Attention& a)
+bool grid_valid(AttentionMode mode, const Attention& a, const AttentionTiling& t, DeviceContext* device)
 {
-    uint64_t key = static_cast<uint64_t>(a.D) | (static_cast<uint64_t>(a.Dv) << 10) | (log2_ceil(a.L) << 20) | (log2_ceil(a.S) << 26) | (log2_ceil(a.B * a.Hq) << 32);
-    return key | (log2_ceil(a.group) << 38) | (uint64_t(a.bias.defined()) << 44) | (uint64_t(a.causal) << 45);
-}
-
-void push_forward_constants(
-    PushConstantBuilder& pcs,
-    const Attention& a,
-    const at::Tensor& out,
-    const at::Tensor& lse,
-    int64_t b0,
-    int64_t splits)
-{
-    at::Tensor bias = expanded_bias(a);
-    pcs.push(get_batch_address(a.q, b0))
-       .push(get_batch_address(a.k, b0))
-       .push(get_batch_address(a.v, b0))
-       .push(bias.defined() ? get_batch_address(bias, b0) : uint64_t(0))
-       .push(get_batch_address(out, b0 * splits))
-       .push(get_batch_address(lse, b0 * splits));
-    for (const at::Tensor& t : {a.q, a.k, a.v, out}) {
-        for (int i = 0; i < 3; i++) pcs.push(static_cast<uint32_t>(t.stride(i)));
+    const auto& limits = device->properties.limits;
+    if (t.wg > std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0])) return false;
+    if (mode == AttentionMode::FORWARD) {
+        if (t.br > t.wg) return false;
+        if (t.splits > 1 && ((t.splits - 1) * split_keys(a, t) >= a.S || t.splits > limits.maxComputeWorkGroupCount[2])) return false;
+        // a search caches every split count's partial outputs, and splits only pay off where those are small
+        uint64_t split_bytes = uint64_t(t.splits) * a.B * a.Hq * a.L * (a.Dv + 1) * c10::elementSize(a.accumulate);
+        if (t.splits > 1 && split_bytes > device->memoryTotal() / 16) return false;
+    } else if (t.bc > t.wg || t.wg % t.bc != 0) {
+        return false;
     }
-    for (int i = 0; i < 4; i++) pcs.push(bias.defined() ? static_cast<uint32_t>(bias.stride(i)) : uint32_t(0));
-    pcs.push(static_cast<uint32_t>(a.L))
-       .push(static_cast<uint32_t>(a.S))
-       .push(static_cast<uint32_t>(a.Hq))
-       .push(static_cast<float>(a.scale));
+    int64_t length = mode == AttentionMode::BACKWARD_KV ? a.S : a.L;
+    uint64_t owned = mode == AttentionMode::BACKWARD_KV ? t.bc : t.br;
+    return owned <= std::max<uint64_t>(2 * (uint64_t(1) << log2_ceil(length)), 8) && ceil_div(length, owned) <= limits.maxComputeWorkGroupCount[0];
 }
 
-TuneDispatch attention_forward_dispatch(
-    const Attention& a,
-    const TuneConfig& config,
-    const at::Tensor& out,
-    const at::Tensor& lse,
-    int64_t b0,
-    int64_t batch)
+TuneKey attention_tune_key(const Attention& a, AttentionMode mode)
 {
-    AttentionTiling t = attention_tiling(config);
-    uint32_t D = static_cast<uint32_t>(a.D);
-    uint32_t Dv = static_cast<uint32_t>(a.Dv);
-    uint32_t keys = t.splits > 1 ? static_cast<uint32_t>(split_keys(a, t)) : 0;
+    return TuneKey()
+        .add("mode", static_cast<uint64_t>(mode))
+        .add("D", a.D)
+        .add("Dv", a.Dv)
+        .add_log2("L", a.L)
+        .add_log2("S", a.S)
+        .add_log2("heads", a.B * a.Hq)
+        .add_log2("group", a.group)
+        .add("bias", a.bias.defined())
+        .add("causal", a.causal);
+}
 
-    TuneDispatch d;
-    if (t.dot2) {
-        d.key = ShaderKey{attention_dot2_kernel(get_device_context(a.q)), a.dtype};
-        d.subgroupSize = t.subgroup;
-        d.spd.push(static_cast<uint32_t>(a.group))
-             .push(D)
-             .push(static_cast<uint32_t>(a.causal));
-    } else if (t.coop) {
-        uint32_t Dp = static_cast<uint32_t>(round_up(D, t.block));
-        uint32_t Dvp = static_cast<uint32_t>(round_up(Dv, t.block));
-        CoopForwardLayout c = coop_forward_layout(t, Dp, Dvp);
-        d.key = ShaderKey{torchvulkan::Kernel::ATTENTION_COOP, a.dtype};
-        d.subgroupSize = t.subgroup;
-        d.spd.push(t.wg)
-             .push(t.subgroup)
-             .push(t.br)
-             .push(t.bc)
-             .push(D)
-             .push(Dv)
-             .push(Dp)
-             .push(Dvp)
-             .push(static_cast<uint32_t>(a.group))
-             .push(static_cast<uint32_t>(a.bias.defined()))
-             .push(static_cast<uint32_t>(a.causal))
-             .push(t.block)
-             .push(static_cast<uint32_t>(coop_shared_t(t.br, t.bc, Dp, Dvp)))
-             .push(static_cast<uint32_t>(coop_shared_a(t.br, t.bc, t.block, t.wg)))
-             .push(t.bc / (t.wg / t.br)) // S_COLS
-             .push(c.rb * c.ocb) // O_FRAGS
-             .push(t.splits)
-             .push(keys)
-             .push(uint32_t(1)) // MODE
-             .push(uint32_t(1)) // FRAGS
-             .push(t.vg)
-             .push(c.rb)
-             .push(c.scb)
-             .push(c.ocb)
-             .push(c.rb * c.scb) // S_FRAGS
-             .push(c.q_frags)
-             .push(c.mma_warps);
+const TuneConfig& choose(const Attention& a, AttentionMode mode, const at::Tensor& dout, Autotuner::BuildDispatch build)
+{
+    DeviceContext* device = get_device_context(a.q);
+    bool forward = mode == AttentionMode::FORWARD;
+    std::vector<uint32_t> blocks = coop_block_sizes(device, a.dtype, a.accumulate);
+    std::vector<uint32_t> offered = {SIMD_KERNEL};
+    if (blocks.empty()) {
+        blocks = {0};
     } else {
-        SimdForwardLayout s = simd_forward_layout(t, D, Dv);
-        d.key = ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD, a.dtype};
-        d.subgroupSize = get_device_context(a.q)->default_subgroup_size;
-        d.spd.push(static_cast<uint32_t>(AttentionMode::FORWARD))
-             .push(t.wg)
-             .push(t.br)
-             .push(t.bc)
-             .push(D)
-             .push(Dv)
-             .push(static_cast<uint32_t>(a.group))
-             .push(static_cast<uint32_t>(a.bias.defined()))
-             .push(static_cast<uint32_t>(a.causal))
-             .push(static_cast<uint32_t>(simd_forward_shared_a(t.br, t.lanes)))
-             .push(uint32_t(1)) // ACC_A
-             .push(uint32_t(1)) // ACC_B
-             .push(t.splits)
-             .push(keys)
-             .push(s.dp)
-             .push(t.lanes)
-             .push(s.s_rows)
-             .push(s.s_cols)
-             .push(s.o_threads)
-             .push(s.o_rows)
-             .push(s.o_cols)
-             .push(static_cast<uint32_t>(simd_forward_shared_t(t.br, t.bc, s.dp, Dv)))
-             .push(static_cast<uint32_t>(simd_forward_shared_p(t.br, t.bc)));
+        offered.push_back(COOP_KERNEL);
     }
+    if (dot2_offered(mode, a, dout, device)) offered.push_back(DOT2_KERNEL);
 
-    push_forward_constants(d.pcs, a, out, lse, b0, t.splits);
+    auto make_space = [&]() {
+        TuneSpace space;
+        space.params = {
+            {"kernel", offered},
+            {"wg", {64, 128, 256}},
+            {"br", forward ? std::vector<uint32_t>{8, 16, 32, 64, 128} : std::vector<uint32_t>{4, 8, 16, 32, 64}},
+            {"bc", forward ? std::vector<uint32_t>{16, 32, 64, 128} : std::vector<uint32_t>{8, 16, 32, 64}},
+            {"block", blocks, {COOP_KERNEL}},
+            {"subgroup", subgroup_size_options(device), {COOP_KERNEL, DOT2_KERNEL}},
+        };
+        if (forward) {
+            space.params.push_back({"splits", {1, 2, 4, 8, 16, 32}, {SIMD_KERNEL, COOP_KERNEL}});
+            space.params.push_back({"lanes", {2, 4, 8, 16}, {SIMD_KERNEL}});
+            space.params.push_back({"vg", {1, 2, 4, 8}, {COOP_KERNEL}});
+        }
+        space.valid = [&](const TuneConfig& config) {
+            AttentionTiling t = attention_tiling(config, mode);
+            if (t.kernel == DOT2_KERNEL) return dot2_valid(mode, a, t, device);
+            if (!grid_valid(mode, a, t, device)) return false;
+            return t.kernel == COOP_KERNEL ? coop_valid(mode, a, t, device) : simd_valid(mode, a, t, device);
+        };
+        return space;
+    };
 
-    d.read = {a.q, a.k, a.v};
-    if (a.bias.defined()) d.read.push_back(a.bias);
-    d.write = {out, lse};
-    d.groupX = static_cast<uint32_t>(ceil_div(a.L, t.br));
-    d.groupY = static_cast<uint32_t>(a.Hq);
-    d.groupZ = static_cast<uint32_t>(batch * t.splits);
-    return d;
+    // keyed on the most specific kernel offered: the tune key leaves out the alignment dot2 needs
+    torchvulkan::Kernel kernel = forward ? torchvulkan::Kernel::ATTENTION_SIMD : torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD;
+    if (offered.back() == COOP_KERNEL) kernel = forward ? torchvulkan::Kernel::ATTENTION_COOP : torchvulkan::Kernel::ATTENTION_COOP_BACKWARD;
+    if (offered.back() == DOT2_KERNEL) kernel = dot2_kernel(mode, device);
+    return device->tuner->select(ShaderKey{kernel, a.dtype}, attention_tune_key(a, mode), make_space, build);
 }
 
-// as [B, L, Hq, Dv] underneath when the query is [B, L, Hq, D], so merging the heads back is a view
-at::Tensor attention_output(const Attention& a)
+void run(const Attention& a, const TuneConfig& config, const Pass& pass)
 {
-    if (a.q.stride(1) < a.q.stride(2)) return at::empty({a.B, a.L, a.Hq, a.Dv}, a.q.options()).transpose(1, 2);
-    return at::empty({a.B, a.Hq, a.L, a.Dv}, a.q.options());
+    DeviceContext* device = get_device_context(a.q);
+    AttentionTiling t = attention_tiling(config, pass.mode);
+    int64_t max_batch = device->properties.limits.maxComputeWorkGroupCount[2] / t.splits;
+    for (int64_t b0 = 0; b0 < a.B; b0 += max_batch) {
+        TuneDispatch d = attention_dispatch(a, t, pass, b0, std::min(max_batch, a.B - b0));
+        int64_t blocks = d.groupX;
+        int64_t slices = std::clamp<int64_t>(static_cast<int64_t>(std::ceil(config.ns / MAX_DISPATCH_NS)), 1, blocks);
+        int64_t per_slice = ceil_div(blocks, slices);
+        for (int64_t x0 = 0; x0 < blocks; x0 += per_slice) {
+            TuneDispatch slice = d;
+            slice.baseX = static_cast<uint32_t>(x0);
+            slice.groupX = static_cast<uint32_t>(std::min(per_slice, blocks - x0));
+            dispatch_tuned_shader(device, slice);
+            if (slices > 1) device->flush();
+        }
+    }
 }
 
 // out is the splits' outputs weighted by exp(lse_split - lse); a split that saw no unmasked key (lse +inf) drops out
@@ -545,12 +629,12 @@ void merge_splits(
     const at::Tensor& lse)
 {
     at::Tensor part = partial_lse.view({a.B, splits, a.Hq, a.L});
-    at::Tensor attended = at::ne(part, pos_inf());
-    at::Tensor split_lse = at::where(attended, part, at::scalar_tensor(neg_inf(), part.options()));
+    at::Tensor attended = at::ne(part, INF);
+    at::Tensor split_lse = at::where(attended, part, at::scalar_tensor(-INF, part.options()));
     at::Tensor total = at::logsumexp(split_lse, {1});
     at::Tensor weight = at::where(attended, at::exp(at::sub(split_lse, total.unsqueeze(1))), at::scalar_tensor(0.0, part.options()));
     out.copy_(at::sum(at::mul(partial_out.view({a.B, splits, a.Hq, a.L, a.Dv}), weight.unsqueeze(-1)), {1}));
-    lse.copy_(at::where(at::eq(total, neg_inf()), at::scalar_tensor(pos_inf(), total.options()), total));
+    lse.copy_(at::where(at::eq(total, -INF), at::scalar_tensor(INF, total.options()), total));
 }
 
 // wall time of merging `splits` partial outputs for this shape, timed once on scratch tensors: the tuner
@@ -585,9 +669,10 @@ double merge_ns(const Attention& a, int64_t splits)
 double chunked_ns(const Attention& a)
 {
     static std::mutex mutex;
-    static std::map<std::vector<int64_t>, double> cache;
+    static std::map<std::pair<int64_t, uint64_t>, double> cache;
     DeviceContext* device = get_device_context(a.q);
-    const std::vector<int64_t> key{reinterpret_cast<int64_t>(device), static_cast<int64_t>(a.dtype), static_cast<int64_t>(attention_tune_key(a))};
+    const std::pair<int64_t, uint64_t> key{
+        reinterpret_cast<int64_t>(device), attention_tune_key(a, AttentionMode::FORWARD).add("dtype", static_cast<uint64_t>(a.dtype)).id()};
     std::lock_guard<std::mutex> lock(mutex);
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
@@ -608,7 +693,6 @@ double chunked_ns(const Attention& a)
 std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
 {
     DeviceContext* device = get_device_context(a.q);
-    const auto& limits = device->properties.limits;
     if (!can_dispatch(device, torchvulkan::Kernel::ATTENTION_SIMD, a.dtype)) return std::nullopt;
 
     if (a.q.stride(3) != 1) a.q = a.q.contiguous();
@@ -619,295 +703,42 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> fused_forward(Attention a)
     at::Tensor out = attention_output(a);
     at::Tensor lse = at::empty({a.B, a.Hq, a.L}, a.q.options().dtype(a.accumulate));
 
-    std::vector<uint32_t> blocks = coop_block_sizes(device, a.dtype, a.accumulate);
-    std::vector<uint32_t> kernels = {0};
-    if (blocks.empty()) {
-        blocks = {0};
-    } else {
-        kernels.push_back(1);
-    }
-    // rows reduce through subgroup xor shuffles and the rescale skip votes
-    if (attention_dot2_fits(a, device) && device->support_subgroup_shuffle_vote && can_dispatch(device, attention_dot2_kernel(device), a.dtype)) kernels.push_back(2);
-
-    uint64_t max_threads = std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
-    uint64_t max_l = uint64_t(1) << log2_ceil(a.L);
-    size_t t_bytes = c10::elementSize(a.dtype);
-    size_t a_bytes = c10::elementSize(a.accumulate);
-
-    // a search caches every split count's partial outputs, and splits only pay off where those are small
-    const uint64_t split_budget = device->memoryTotal() / 16;
-    auto split_bytes = [&](uint64_t splits) { return splits * a.B * a.Hq * a.L * (a.Dv + 1) * a_bytes; };
-
-    TuneSpace space;
-    space.params = {
-        {"kernel", kernels},
-        {"wg", {64, 128, 256}},
-        {"br", {8, 16, 32, 64, 128}},
-        {"bc", {16, 32, 64, 128}},
-        {"block", blocks},
-        {"subgroup", subgroup_size_options(device)},
-        {"splits", {1, 2, 4, 8, 16, 32}},
-        {"lanes", {2, 4, 8, 16}},
-        {"vg", {1, 2, 4, 8}},
-    };
-    space.kernel_param = 0;
-    space.valid = [&](const TuneConfig& config) {
-        AttentionTiling t = attention_tiling(config);
-        if (t.dot2) {
-            // its tiling is fixed: the other params take one value
-            return t.wg == ATTENTION_DOT2_THREADS && t.br == ATTENTION_DOT2_ROWS && t.bc == 32 && t.block == blocks.front() &&
-                   (t.subgroup == 32 || t.subgroup == 64) && t.splits == 1 && t.lanes == 2 && t.vg == 1 &&
-                   fits_workgroup_size(device, ATTENTION_DOT2_THREADS, t.subgroup) &&
-                   ceil_div(a.L, t.br) <= limits.maxComputeWorkGroupCount[0];
-        }
-        if (t.wg > max_threads || (!t.coop && t.bc > t.wg) || t.br > t.wg) return false;
-        if (t.splits > 1 && ((t.splits - 1) * split_keys(a, t) >= a.S || t.splits > limits.maxComputeWorkGroupCount[2])) return false;
-        if (t.splits > 1 && split_bytes(t.splits) > split_budget) return false;
-        if (t.br > std::max<uint64_t>(2 * max_l, 8) || ceil_div(a.L, t.br) > limits.maxComputeWorkGroupCount[0]) return false;
-        if (!t.coop) {
-            // the SIMD kernel takes only the first option of the cooperative-matrix params
-            if (t.block != blocks.front() || t.subgroup != device->min_subgroup_size || t.vg != 1) return false;
-            SimdForwardLayout s = simd_forward_layout(t, a.D, a.Dv);
-            if (!simd_forward_valid(t, s)) return false;
-            uint64_t a_elements = 4 * simd_forward_shared_p(t.br, t.bc) + simd_forward_shared_a(t.br, t.lanes);
-            return 4 * t_bytes * simd_forward_shared_t(t.br, t.bc, s.dp, a.Dv) + a_bytes * a_elements <= limits.maxComputeSharedMemorySize;
-        }
-        if (t.lanes != 2) return false;
-        uint32_t row_threads = t.wg / t.br;
-        if (t.wg % t.subgroup != 0 || t.wg % t.br != 0 || t.br % t.block != 0 || t.bc % t.block != 0) return false;
-        if (t.bc % row_threads != 0 || row_threads > t.block || !fits_workgroup_size(device, t.wg, t.subgroup)) return false;
-        uint64_t Dp = round_up(a.D, t.block);
-        uint64_t Dvp = round_up(a.Dv, t.block);
-        if (!coop_forward_valid(t, Dvp)) return false;
-        return t_bytes * coop_shared_t(t.br, t.bc, Dp, Dvp) + a_bytes * coop_shared_a(t.br, t.bc, t.block, t.wg) <= limits.maxComputeSharedMemorySize;
-    };
-
     // split keys write each split's output and logsumexp in the accumulate dtype, merged after
-    auto targets = [&](const AttentionTiling& t) {
-        if (t.splits == 1) return std::make_tuple(out, lse);
+    auto pass_for = [&](const AttentionTiling& t) {
+        if (t.splits == 1) return Pass{AttentionMode::FORWARD, out, lse};
         at::TensorOptions options = a.q.options().dtype(a.accumulate);
-        return std::make_tuple(at::empty({a.B * t.splits, a.Hq, a.L, a.Dv}, options), at::empty({a.B * t.splits, a.Hq, a.L}, options));
+        return Pass{AttentionMode::FORWARD, at::empty({a.B * t.splits, a.Hq, a.L, a.Dv}, options), at::empty({a.B * t.splits, a.Hq, a.L}, options)};
     };
 
-    const TuneConfig& config = device->tuner->select(
-        ShaderKey{kernels.back() == 2 ? attention_dot2_kernel(device)
-                  : kernels.size() > 1 ? torchvulkan::Kernel::ATTENTION_COOP : torchvulkan::Kernel::ATTENTION_SIMD, a.dtype},
-        attention_tune_key(a),
-        space,
-        [&](const TuneConfig& c) {
-            AttentionTiling t = attention_tiling(c);
-            auto [o, l] = targets(t);
-            TuneDispatch d = attention_forward_dispatch(a, c, o, l, 0, std::min<int64_t>(a.B, limits.maxComputeWorkGroupCount[2] / t.splits));
-            if (t.splits > 1) d.extra_ns = merge_ns(a, t.splits);
-            return d;
-        }
-    );
+    int64_t max_z = device->properties.limits.maxComputeWorkGroupCount[2];
+    at::Tensor no_dout;
+    const TuneConfig& config = choose(a, AttentionMode::FORWARD, no_dout, [&](const TuneConfig& c) {
+        AttentionTiling t = attention_tiling(c, AttentionMode::FORWARD);
+        TuneDispatch d = attention_dispatch(a, t, pass_for(t), 0, std::min<int64_t>(a.B, max_z / t.splits));
+        if (t.splits > 1) d.extra_ns = merge_ns(a, t.splits);
+        return d;
+    });
     if (config.empty() || (config.ns > 0 && chunked_ns(a) < config.ns)) return std::nullopt;
 
-    AttentionTiling tiling = attention_tiling(config);
-    auto [partial_out, partial_lse] = targets(tiling);
-
-    // the batch (times the splits) is the grid's z dimension, so it goes in chunks of the device's limit
-    int64_t max_batch = limits.maxComputeWorkGroupCount[2] / tiling.splits;
-    // a dispatch too slow for one submission runs as slices of its query-row blocks, each submitted alone
-    int64_t row_blocks = ceil_div(a.L, tiling.br);
-    int64_t slices = std::clamp<int64_t>(static_cast<int64_t>(std::ceil(config.ns / MAX_DISPATCH_NS)), 1, row_blocks);
-    int64_t per_slice = ceil_div(row_blocks, slices);
-    for (int64_t b0 = 0; b0 < a.B; b0 += max_batch) {
-        for (int64_t x0 = 0; x0 < row_blocks; x0 += per_slice) {
-            TuneDispatch d = attention_forward_dispatch(a, config, partial_out, partial_lse, b0, std::min(max_batch, a.B - b0));
-            d.baseX = static_cast<uint32_t>(x0);
-            d.groupX = static_cast<uint32_t>(std::min(per_slice, row_blocks - x0));
-            dispatch_tuned_shader(device, d);
-            if (slices > 1) device->flush();
-        }
-    }
-    if (tiling.splits > 1) merge_splits(a, tiling.splits, partial_out, partial_lse, out, lse);
+    AttentionTiling t = attention_tiling(config, AttentionMode::FORWARD);
+    Pass pass = pass_for(t);
+    run(a, config, pass);
+    if (t.splits > 1) merge_splits(a, t.splits, pass.out, pass.lse, out, lse);
     return std::make_tuple(out, lse);
 }
 
-TuneDispatch attention_backward_dispatch(
-    AttentionMode mode,
-    const Attention& a,
-    const TuneConfig& config,
-    const at::Tensor& dout,
-    const at::Tensor& lse,
-    const at::Tensor& delta,
-    const at::Tensor& grad_a,
-    const at::Tensor& grad_b,
-    int64_t b0,
-    int64_t batch)
+bool fused_backward_pass(const Attention& a, const Pass& pass)
 {
-    AttentionTiling t = attention_tiling(config);
-    uint32_t D = static_cast<uint32_t>(a.D);
-    uint32_t Dv = static_cast<uint32_t>(a.Dv);
-    at::Tensor bias = expanded_bias(a);
-
-    TuneDispatch d;
-    if (t.dot2) {
-        d.key = ShaderKey{attention_dot2_backward_kernel(get_device_context(a.q)), a.dtype};
-        d.subgroupSize = t.subgroup;
-        d.spd.push(static_cast<uint32_t>(a.group))
-             .push(D)
-             .push(static_cast<uint32_t>(mode))
-             .push(static_cast<uint32_t>(a.causal));
-    } else if (t.coop) {
-        uint32_t subgroups = t.wg / t.subgroup;
-        uint32_t Dp = static_cast<uint32_t>(round_up(D, t.block));
-        uint32_t Dvp = static_cast<uint32_t>(round_up(Dv, t.block));
-        d.key = ShaderKey{torchvulkan::Kernel::ATTENTION_COOP_BACKWARD, a.dtype};
-        d.subgroupSize = t.subgroup;
-        d.spd.push(t.wg)
-             .push(t.subgroup)
-             .push(t.br)
-             .push(t.bc)
-             .push(D)
-             .push(Dv)
-             .push(Dp)
-             .push(Dvp)
-             .push(static_cast<uint32_t>(a.group))
-             .push(static_cast<uint32_t>(a.bias.defined()))
-             .push(static_cast<uint32_t>(a.causal))
-             .push(t.block)
-             .push(static_cast<uint32_t>(coop_backward_shared_t(t.br, t.bc, Dp, Dvp)))
-             .push(static_cast<uint32_t>(coop_backward_shared_a(t.br, t.bc, t.block, subgroups)))
-             .push(uint32_t(1)) // S_COLS
-             .push(uint32_t(1)) // O_COLS
-             .push(uint32_t(1)) // SPLITS
-             .push(uint32_t(0)) // SPLIT_KEYS
-             .push(static_cast<uint32_t>(mode))
-             .push(static_cast<uint32_t>(coop_backward_frags(mode, t.br, t.bc, Dp, Dvp, t.block, subgroups)));
-    } else {
-        uint32_t rows = mode == AttentionMode::BACKWARD_KV ? t.bc : t.br;
-        d.key = ShaderKey{torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype};
-        d.subgroupSize = get_device_context(a.q)->default_subgroup_size;
-        d.spd.push(static_cast<uint32_t>(mode))
-             .push(t.wg)
-             .push(t.br)
-             .push(t.bc)
-             .push(D)
-             .push(Dv)
-             .push(static_cast<uint32_t>(a.group))
-             .push(static_cast<uint32_t>(a.bias.defined()))
-             .push(static_cast<uint32_t>(a.causal))
-             .push(static_cast<uint32_t>(simd_shared(mode, t.br, t.bc, D, Dv)))
-             .push(static_cast<uint32_t>(ceil_div(rows * D, t.wg))) // ACC_A
-             .push(static_cast<uint32_t>(mode == AttentionMode::BACKWARD_KV ? ceil_div(rows * Dv, t.wg) : 1)) // ACC_B
-             .push(uint32_t(1)) // SPLITS
-             .push(uint32_t(0)); // SPLIT_KEYS
-    }
-
-    d.pcs.push(get_batch_address(a.q, b0))
-         .push(get_batch_address(a.k, b0))
-         .push(get_batch_address(a.v, b0))
-         .push(bias.defined() ? get_batch_address(bias, b0) : uint64_t(0))
-         .push(get_batch_address(dout, b0))
-         .push(get_batch_address(lse, b0))
-         .push(get_batch_address(delta, b0))
-         .push(get_batch_address(grad_a, b0))
-         .push(grad_b.defined() ? get_batch_address(grad_b, b0) : uint64_t(0));
-    for (int i = 0; i < 4; i++) d.pcs.push(bias.defined() ? static_cast<uint32_t>(bias.stride(i)) : uint32_t(0));
-    d.pcs.push(static_cast<uint32_t>(a.L))
-         .push(static_cast<uint32_t>(a.S))
-         .push(static_cast<uint32_t>(a.Hq))
-         .push(static_cast<float>(a.scale));
-
-    d.read = {a.q, a.k, a.v, dout, lse, delta};
-    if (a.bias.defined()) d.read.push_back(a.bias);
-    d.write = {grad_a};
-    if (grad_b.defined()) d.write.push_back(grad_b);
-    d.groupX = static_cast<uint32_t>(mode == AttentionMode::BACKWARD_KV ? ceil_div(a.S, t.bc) : ceil_div(a.L, t.br));
-    d.groupY = static_cast<uint32_t>(mode == AttentionMode::BACKWARD_KV ? a.Hk : a.Hq);
-    d.groupZ = static_cast<uint32_t>(batch);
-    return d;
-}
-
-bool run_backward(
-    AttentionMode mode,
-    const Attention& a,
-    const at::Tensor& dout,
-    const at::Tensor& lse,
-    const at::Tensor& delta,
-    const at::Tensor& grad_a,
-    const at::Tensor& grad_b)
-{
-    DeviceContext* device = get_device_context(a.q);
-    const auto& limits = device->properties.limits;
-    uint64_t max_threads = std::min(limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0]);
-    size_t t_bytes = c10::elementSize(a.dtype);
-    size_t a_bytes = c10::elementSize(a.accumulate);
-    int64_t length = mode == AttentionMode::BACKWARD_KV ? a.S : a.L;
-    uint64_t max_length = uint64_t(1) << log2_ceil(length);
-
-    std::vector<uint32_t> blocks = coop_block_sizes(device, a.dtype, a.accumulate);
-    std::vector<uint32_t> kernels = {0};
-    if (blocks.empty()) {
-        blocks = {0};
-    } else {
-        kernels.push_back(1);
-    }
-    if (attention_dot2_backward_fits(a, dout, device)) kernels.push_back(2);
-
-    TuneSpace space;
-    space.params = {
-        {"kernel", kernels},
-        {"wg", {64, 128, 256}},
-        {"br", {4, 8, 16, 32, 64}},
-        {"bc", {8, 16, 32, 64}},
-        {"block", blocks},
-        {"subgroup", subgroup_size_options(device)},
-    };
-    space.kernel_param = 0;
-    space.valid = [&](const TuneConfig& config) {
-        AttentionTiling t = attention_tiling(config);
-        if (t.dot2) {
-            // its tiling is fixed (br and bc both the 32 owned items, so the grid below is right): the other params
-            // take one value
-            return t.wg == ATTENTION_DOT2_THREADS && t.br == ATTENTION_DOT2_BACKWARD_OWN && t.bc == ATTENTION_DOT2_BACKWARD_OWN &&
-                   t.block == blocks.front() && (t.subgroup == 32 || t.subgroup == 64) &&
-                   fits_workgroup_size(device, ATTENTION_DOT2_THREADS, t.subgroup) &&
-                   ceil_div(length, ATTENTION_DOT2_BACKWARD_OWN) <= limits.maxComputeWorkGroupCount[0];
-        }
-        if (t.wg > max_threads || t.bc > t.wg || t.wg % t.bc != 0) return false;
-        uint64_t owned = mode == AttentionMode::BACKWARD_KV ? t.bc : t.br;
-        if (owned > std::max<uint64_t>(2 * max_length, 8) || ceil_div(length, owned) > limits.maxComputeWorkGroupCount[0]) return false;
-        if (!t.coop) {
-            if (t.block != blocks.front() || t.subgroup != device->min_subgroup_size) return false;
-            return a_bytes * simd_shared(mode, t.br, t.bc, a.D, a.Dv) <= limits.maxComputeSharedMemorySize;
-        }
-        uint32_t subgroups = t.wg / t.subgroup;
-        if (t.wg % t.subgroup != 0 || t.br % t.block != 0 || t.bc % t.block != 0) return false;
-        if (!fits_workgroup_size(device, t.wg, t.subgroup)) return false;
-        uint64_t Dp = round_up(a.D, t.block);
-        uint64_t Dvp = round_up(a.Dv, t.block);
-        // the gradient blocks stay in registers
-        if (coop_backward_frags(mode, t.br, t.bc, Dp, Dvp, t.block, subgroups) * t.block * t.block > 128 * t.subgroup) return false;
-        uint64_t shared_bytes = t_bytes * coop_backward_shared_t(t.br, t.bc, Dp, Dvp) + a_bytes * coop_backward_shared_a(t.br, t.bc, t.block, subgroups);
-        return shared_bytes <= limits.maxComputeSharedMemorySize;
-    };
-
-    int64_t max_batch = limits.maxComputeWorkGroupCount[2];
-    // keyed on the dot2 kernel where it's offered, as in fused_forward: the tune key leaves out the alignment it needs
-    const TuneConfig& config = device->tuner->select(
-        ShaderKey{kernels.back() == 2 ? attention_dot2_backward_kernel(device)
-                  : kernels.size() > 1 ? torchvulkan::Kernel::ATTENTION_COOP_BACKWARD : torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype},
-        attention_tune_key(a) | (static_cast<uint64_t>(mode) << 46),
-        space,
-        [&](const TuneConfig& c) { return attention_backward_dispatch(mode, a, c, dout, lse, delta, grad_a, grad_b, 0, std::min(max_batch, a.B)); }
-    );
+    int64_t max_z = get_device_context(a.q)->properties.limits.maxComputeWorkGroupCount[2];
+    const TuneConfig& config = choose(
+        a, pass.mode, pass.dout, [&](const TuneConfig& c) { return attention_dispatch(a, attention_tiling(c, pass.mode), pass, 0, std::min(max_z, a.B)); });
     if (config.empty()) return false;
-
-    for (int64_t b0 = 0; b0 < a.B; b0 += max_batch) {
-        dispatch_tuned_shader(device, attention_backward_dispatch(mode, a, config, dout, lse, delta, grad_a, grad_b, b0, std::min(max_batch, a.B - b0)));
-    }
+    run(a, config, pass);
     return true;
 }
 
 std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> fused_backward(
-    Attention a,
-    const at::Tensor& grad_out,
-    const at::Tensor& out,
-    const at::Tensor& lse)
+    Attention a, const at::Tensor& grad_out, const at::Tensor& out, const at::Tensor& lse, bool want_q, bool want_kv)
 {
     DeviceContext* device = get_device_context(a.q);
     if (!can_dispatch(device, torchvulkan::Kernel::ATTENTION_SIMD_BACKWARD, a.dtype)) return std::nullopt;
@@ -921,11 +752,16 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> fused_backward(
     at::Tensor stats = lse.to(a.accumulate).contiguous();
     at::Tensor delta = at::sum(at::mul(dout.to(a.accumulate), out.to(a.accumulate)), {-1}).contiguous();
 
-    at::Tensor grad_q = at::empty({a.B, a.Hq, a.L, a.D}, a.q.options());
-    at::Tensor grad_k = at::empty({a.B, a.Hk, a.S, a.D}, a.q.options());
-    at::Tensor grad_v = at::empty({a.B, a.Hk, a.S, a.Dv}, a.q.options());
-    if (!run_backward(AttentionMode::BACKWARD_KV, a, dout, stats, delta, grad_k, grad_v)) return std::nullopt;
-    if (!run_backward(AttentionMode::BACKWARD_Q, a, dout, stats, delta, grad_q, at::Tensor())) return std::nullopt;
+    at::Tensor grad_q, grad_k, grad_v;
+    if (want_kv) {
+        grad_k = at::empty({a.B, a.Hk, a.S, a.D}, a.q.options());
+        grad_v = at::empty({a.B, a.Hk, a.S, a.Dv}, a.q.options());
+        if (!fused_backward_pass(a, Pass{AttentionMode::BACKWARD_KV, {}, stats, dout, delta, grad_k, grad_v})) return std::nullopt;
+    }
+    if (want_q) {
+        grad_q = at::empty({a.B, a.Hq, a.L, a.D}, a.q.options());
+        if (!fused_backward_pass(a, Pass{AttentionMode::BACKWARD_Q, {}, stats, dout, delta, grad_q, {}})) return std::nullopt;
+    }
     return std::make_tuple(grad_q, grad_k, grad_v);
 }
 
@@ -1003,25 +839,30 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> sdpa_backward_vulkan(
 {
     TORCH_CHECK(dropout_p == 0.0, "torchvulkan [ERROR]: fused attention doesn't support dropout; it runs on the math backend.");
     Attention a = prepare_attention(query, key, value, attn_bias, is_causal, scale);
-    if (!grad_input_mask[0] && !grad_input_mask[1] && !grad_input_mask[2] && !grad_input_mask[3]) return {};
+    std::array<bool, 4> mask = grad_input_mask;
+    mask[3] = mask[3] && attn_bias.defined();
+    if (std::none_of(mask.begin(), mask.end(), [](bool want) { return want; })) return {};
 
-    bool want_bias = grad_input_mask[3] && attn_bias.defined();
-    if (!want_bias) {
-        std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> fused = fused_backward(a, grad_out, out, logsumexp);
-        if (fused) return {std::get<0>(*fused), std::get<1>(*fused), std::get<2>(*fused), at::Tensor()};
+    if (!mask[3]) {
+        std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> fused = fused_backward(a, grad_out, out, logsumexp, mask[0], mask[1] || mask[2]);
+        if (fused) {
+            auto& [grad_q, grad_k, grad_v] = *fused;
+            return {grad_q, mask[1] ? grad_k : at::Tensor(), mask[2] ? grad_v : at::Tensor(), at::Tensor()};
+        }
     }
-    return chunked_backward(a, grad_out, out, logsumexp, want_bias);
+    return chunked_backward(a, grad_out, out, logsumexp, mask);
 }
 
 } // namespace
+} // namespace torchvulkan
 
 // scaled_dot_product_attention asks this stub which backend to run, not the _fused_sdp_choice op
 namespace at::native {
-REGISTER_PRIVATEUSE1_DISPATCH(_fused_sdp_choice_stub, &fused_sdp_choice_vulkan);
+REGISTER_PRIVATEUSE1_DISPATCH(_fused_sdp_choice_stub, &::torchvulkan::fused_sdp_choice_vulkan);
 }
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("_fused_sdp_choice", &fused_sdp_choice_vulkan);
-    m.impl("_scaled_dot_product_fused_attention_overrideable", &sdpa_forward_vulkan);
-    m.impl("_scaled_dot_product_fused_attention_overrideable_backward", &sdpa_backward_vulkan);
+    m.impl("_fused_sdp_choice", &torchvulkan::fused_sdp_choice_vulkan);
+    m.impl("_scaled_dot_product_fused_attention_overrideable", &torchvulkan::sdpa_forward_vulkan);
+    m.impl("_scaled_dot_product_fused_attention_overrideable_backward", &torchvulkan::sdpa_backward_vulkan);
 }
