@@ -12,6 +12,8 @@ import helpers.elementwise;
 [[vk::constant_id(5)]] public const uint B_SOURCE = 0;
 [[vk::constant_id(6)]] public const uint IS_BOOL = 0; // bool bytes: read as 0/1 and written as 0/1
 [[vk::constant_id(7)]] public const uint INT_DIV = 0; // integer division, where a zero divisor gives p0 (a >= 0) or p1 (a < 0)
+// not contiguous, but every operand's innermost stride is 0 or 1 and that dimension is a multiple of VEC_SIZE
+[[vk::constant_id(8)]] public const uint INNER_VEC = 0;
 
 public struct Metadata
 {
@@ -291,7 +293,8 @@ void binary_main<T : ITorchVulkan, let VEC_SIZE : int>(
         return;
     }
 
-    if (idx >= pcs.numel) return;
+    uint first = INNER_VEC != 0 ? idx * VEC_SIZE : idx;
+    if (first >= pcs.numel) return;
 
     Metadata md = *(Metadata*)pcs.metadata;
     uint* strides_a = (uint*)md.strides_a;
@@ -301,13 +304,28 @@ void binary_main<T : ITorchVulkan, let VEC_SIZE : int>(
     uint idx_a = 0;
     uint idx_b = 0;
     uint idx_out = 0;
-    var walker = IndexWalker(md.sizes, NDIM, idx);
+    var walker = IndexWalker(md.sizes, NDIM, first);
     for (uint i = 0; i < NDIM; i++)
     {
         uint coord = walker.next(i);
         idx_a += coord * strides_a[i];
         idx_b += coord * strides_b[i];
         idx_out += coord * strides_out[i];
+    }
+
+    if (INNER_VEC != 0)
+    {
+        uint inner_a = strides_a[0];
+        uint inner_b = strides_b[0];
+        T res[VEC_SIZE];
+        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++)
+        {
+            T.Accum a = operandValue<T>(A_SOURCE, pcs.tensor_a, idx_a + k * inner_a, scalar_a);
+            T.Accum b = operandValue<T>(B_SOURCE, pcs.tensor_b, idx_b + k * inner_b, scalar_b);
+            res[k] = evaluate<T>(a, b, p);
+        }
+        T.storeVec<VEC_SIZE>(pcs.tensor_out, idx_out, res, VEC_SIZE);
+        return;
     }
 
     T.Accum a = operandValue<T>(A_SOURCE, pcs.tensor_a, idx_a, scalar_a);
