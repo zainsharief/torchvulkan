@@ -75,7 +75,8 @@ T applyPadding<T : IReal>(T x, int size, out T grad)
     {
         T reflect_grad;
         T clip_grad;
-        x = (ALIGN_CORNERS != 0) ? reflectCoordinates<T>(x, 0, 2 * (size - 1), reflect_grad) : reflectCoordinates<T>(x, -1, 2 * size - 1, reflect_grad);
+        int twice_low = (ALIGN_CORNERS != 0) ? 0 : -1;
+        x = reflectCoordinates<T>(x, twice_low, 2 * (size - 1) - twice_low, reflect_grad);
         x = clipCoordinates<T>(x, size, clip_grad);
         grad = reflect_grad * clip_grad;
     }
@@ -104,13 +105,14 @@ T roundEven<T : IReal>(T x)
 
 void cubicCoefficients<T : IReal>(T t, out T c[4])
 {
-    T a = T(-0.75);
-    T x1 = t;
-    c[0] = ((a * (x1 + T(1)) - T(5) * a) * (x1 + T(1)) + T(8) * a) * (x1 + T(1)) - T(4) * a;
-    c[1] = ((a + T(2)) * x1 - (a + T(3))) * x1 * x1 + T(1);
-    T x2 = T(1) - t;
-    c[2] = ((a + T(2)) * x2 - (a + T(3))) * x2 * x2 + T(1);
-    c[3] = ((a * (x2 + T(1)) - T(5) * a) * (x2 + T(1)) + T(8) * a) * (x2 + T(1)) - T(4) * a;
+    // a = -0.75, so 5a = -3.75, 8a = -6, 4a = -3, a + 2 = 1.25 and a + 3 = 2.25; c[3] and c[2] mirror c[0] and c[1]
+    for (int i = 0; i < 2; i++)
+    {
+        T x = (i == 0) ? t : T(1) - t;
+        T y = x + T(1);
+        c[i * 3] = ((T(-0.75) * y + T(3.75)) * y - T(6)) * y + T(3);
+        c[i + 1] = (T(1.25) * x - T(2.25)) * x * x + T(1);
+    }
 }
 
 void cubicCoefficientsGrad<T : IReal>(T t, out T c[4])

@@ -63,12 +63,14 @@ public struct Float64Emulated : IArithmetic
     public int exponent;
     public bool negative;
 
+    // exact: 32 bits fit the significand
     public __init(int v)
     {
-        Float64Emulated r = fromI64(int64_t(v));
-        sig = r.sig;
-        exponent = r.exponent;
-        negative = r.negative;
+        uint m = uint(select(v < 0, -v, v));
+        uint shift = 31 - uint(firstbithigh(m | 1u));
+        sig = uint64_t(m << shift) << 21;
+        exponent = select(m == 0, F64_EXP_ZERO, -21 - int(shift));
+        negative = v < 0;
     }
     // exact: a float32 literal, as Slang reads one, or a float32 value
     public __init(float v)
@@ -100,8 +102,8 @@ public struct Float64Emulated : IArithmetic
 
     public bool isFinite() { return exponent != F64_EXP_SPECIAL; }
     public bool isZero() { return exponent == F64_EXP_ZERO; }
-    public bool isNaN() { return exponent == F64_EXP_SPECIAL && sig != 0; }
-    public bool isInf() { return exponent == F64_EXP_SPECIAL && sig == 0; }
+    public bool isNaN() { return (exponent == F64_EXP_SPECIAL) & (sig != 0); }
+    public bool isInf() { return (exponent == F64_EXP_SPECIAL) & (sig == 0); }
     // finite and nonzero: the one test the arithmetic's common path takes
     public bool isNormalized() { return uint(exponent + 0x8000) < 0x10000u; }
     // a NaN operand's result: that NaN, quieted
@@ -142,53 +144,58 @@ public struct Float64Emulated : IArithmetic
         // sig's leading one is worth 2^lead
         int lead = exp2 + 63;
         if (uint(lead + 1022) > 2044u) return roundedEdge(negative, lead, sig, sticky);
-        uint64_t kept = sig >> 11;
-        bool guard = ((sig >> 10) & 1) != 0;
-        bool rest = sticky | ((sig & 0x3FFull) != 0);
-        kept += select(guard & (rest | ((kept & 1) != 0)), 1ull, 0ull);
+        return roundedNormal(negative, exp2, sig, sticky);
+    }
+
+    // roundedTop, for a result known to be inside the normal range
+    static Float64Emulated roundedNormal(bool negative, int exp2, uint64_t sig, bool sticky)
+    {
+        uint64_t kept = roundedBits(sig, sticky);
         // rounding up 1.1...1 carries into bit 53
         uint carry = uint(kept >> 53);
         return make(negative, exp2 + 11 + int(carry), kept >> carry);
     }
 
-    // a result in the largest binade, which can round up to infinity, or outside the normal range
+    // sig without its low 11 bits, rounded to nearest even
+    static uint64_t roundedBits(uint64_t sig, bool sticky)
+    {
+        uint64_t kept = sig >> 11;
+        bool guard = ((sig >> 10) & 1) != 0;
+        bool rest = sticky | ((sig & 0x3FFull) != 0);
+        return kept + select(guard & (rest | ((kept & 1) != 0)), 1ull, 0ull);
+    }
+
+    // a result in the largest binade, which can round up to infinity, or outside the normal range. Every op holds a copy
+    // once a driver inlines it, so it is kept short
     [noinline]
     static Float64Emulated roundedEdge(bool negative, int lead, uint64_t sig, bool sticky)
     {
-        if (lead > 1023) return infinity(negative);
-        if (lead < -1022) return roundedSubnormal(negative, lead, sig, sticky);
-        uint64_t kept = sig >> 11;
-        bool guard = ((sig >> 10) & 1) != 0;
-        bool rest = sticky || (sig & 0x3FFull) != 0;
-        if (guard && (rest || (kept & 1) != 0)) kept += 1;
-        if (kept == (F64_ONE53 << 1)) return infinity(negative);
-        return make(negative, lead - 52, kept);
-    }
-
-    // below the smallest normal: fewer than 53 bits are kept
-    [noinline]
-    static Float64Emulated roundedSubnormal(bool negative, int lead, uint64_t sig, bool sticky)
-    {
-        // the smallest subnormal is 2^-1074, so 11 + (-1022 - lead) bits drop off the bottom
-        uint drop = uint(11 - 1022 - lead);
-        if (drop > 64) return zero(negative);  // below half the smallest subnormal
-        uint64_t kept = drop == 64 ? 0ull : sig >> drop;
-        bool guard = ((sig >> (drop - 1)) & 1) != 0;
-        bool rest = sticky || (drop >= 2 && (sig << (65 - drop)) != 0);
-        if (guard && (rest || (kept & 1) != 0)) kept += 1;
-        if (kept == 0) return zero(negative);
-        uint shift = leadingZeros64(kept) - 11;
-        return make(negative, -1074 - int(shift), kept << shift);
+        // below the smallest normal fewer than 53 bits are kept: the smallest subnormal is 2^-1074
+        uint drop = uint(max(-1022 - lead, 0));
+        uint shift = min(drop, 63u);
+        uint64_t kept = roundedBits(sig >> shift, sticky | ((sig & ((1ull << shift) - 1)) != 0));
+        uint lz = leadingZeros64(kept);
+        int exponent = lead + int(drop) - 41 - int(lz);
+        bool isInfinite = exponent > 971;
+        bool isZero = kept == 0;
+        return make(negative, select(isInfinite, F64_EXP_SPECIAL, select(isZero, F64_EXP_ZERO, exponent)),
+                    select(isInfinite | isZero, 0ull, (kept << (lz & 63)) >> 11));
     }
 
     public static Float64Emulated fromI64(int64_t v)
     {
         if (v == 0) return zero(false);
         bool negative = v < 0;
-        return rounded(negative, 0, negative ? uint64_t(0) - uint64_t(v) : uint64_t(v), false);
+        uint64_t m = negative ? uint64_t(0) - uint64_t(v) : uint64_t(v);
+        uint lz = leadingZeros64(m);
+        return roundedNormal(negative, -int(lz), m << lz, false);
     }
 
-    public static Float64Emulated fromU64(uint64_t v) { return v == 0 ? zero(false) : rounded(false, 0, v, false); }
+    public static Float64Emulated fromU64(uint64_t v)
+    {
+        uint lz = leadingZeros64(v);
+        return v == 0 ? zero(false) : roundedNormal(false, -int(lz), v << (lz & 63), false);
+    }
 
     [noinline]
     public static Float64Emulated fromF32(float f)
@@ -274,16 +281,15 @@ public struct Float64Emulated : IArithmetic
     [noinline]
     static Float64Emulated addSpecial(Float64Emulated a, Float64Emulated b)
     {
-        if (a.isNaN()) return a.quieted();
-        if (b.isNaN()) return b.quieted();
-        if (a.isInf())
-        {
-            if (b.isInf() && a.negative != b.negative) return nan();  // inf - inf
-            return a;
-        }
-        if (b.isInf()) return b;
-        if (a.isZero()) return b.isZero() ? zero(a.negative && b.negative) : b;  // -0 only from -0 + -0
-        return a;
+        // NaN, then infinity, then a finite value, then zero wins, and a on a tie
+        bool takeB = !a.isNaN() & (b.isNaN() | (b.exponent > a.exponent));
+        int exponent = select(takeB, b.exponent, a.exponent);
+        uint64_t sig = select(takeB, b.sig, a.sig);
+        bool negative = select(takeB, b.negative, a.negative);
+        negative &= (exponent != F64_EXP_ZERO) | b.negative;  // -0 only from -0 + -0
+        bool invalid = a.isInf() & b.isInf() & (a.negative != b.negative);  // inf - inf
+        bool isNaN = invalid | ((exponent == F64_EXP_SPECIAL) & (sig != 0));
+        return make(negative & !invalid, exponent, sig | select(isNaN, F64_QUIET, 0ull));
     }
 
     public Float64Emulated sub(Float64Emulated o) { return add(o.isNaN() ? o : o.neg()); }
@@ -310,15 +316,13 @@ public struct Float64Emulated : IArithmetic
     [noinline]
     static Float64Emulated mulSpecial(Float64Emulated a, Float64Emulated b)
     {
-        bool negative = a.negative != b.negative;
-        if (a.isNaN()) return a.quieted();
-        if (b.isNaN()) return b.quieted();
-        if (a.isInf() || b.isInf())
-        {
-            if (a.isZero() || b.isZero()) return nan();  // inf * 0
-            return infinity(negative);
-        }
-        return zero(negative);
+        bool nanA = a.isNaN();
+        bool isNaN = nanA | b.isNaN();
+        bool isInfinite = a.isInf() | b.isInf();
+        bool invalid = !isNaN & isInfinite & (a.isZero() | b.isZero());  // inf * 0
+        bool negative = select(isNaN, select(nanA, a.negative, b.negative), (a.negative != b.negative) & !invalid);
+        uint64_t sig = select(isNaN, select(nanA, a.sig, b.sig), 0ull) | select(isNaN | invalid, F64_QUIET, 0ull);
+        return make(negative, select(isNaN | isInfinite, F64_EXP_SPECIAL, F64_EXP_ZERO), sig);
     }
 
     [noinline]
