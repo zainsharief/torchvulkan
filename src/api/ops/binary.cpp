@@ -104,6 +104,17 @@ bool is_integer_division(BinaryOp op, at::ScalarType dtype)
 // an integer divided by zero gives all bits set, as on CUDA (its int64 only the low 32 for a non-negative dividend)
 BinaryParams division_by_zero(at::ScalarType dtype) { return {dtype == at::kLong ? at::Scalar(int64_t(4294967295LL)) : at::Scalar(-1), -1, 0}; }
 
+// every operand moves by 0 or 1 element along the innermost dimension, which is a whole number of vectors
+bool inner_vectorizable(const at::TensorIteratorBase& iter, uint32_t vec)
+{
+    if (vec <= 1 || iter.ndim() < 1 || iter.shape()[0] % vec != 0) return false;
+    for (int arg = 0; arg < iter.ntensors(); arg++) {
+        int64_t stride = iter.strides(arg)[0];
+        if (stride != 0 && stride != iter.element_size(arg)) return false;
+    }
+    return iter.strides(0)[0] != 0;
+}
+
 void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std::optional<at::Scalar>& scalar, const BinaryParams& params)
 {
     at::ScalarType dtype = iter.common_dtype();
@@ -116,7 +127,10 @@ void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std
     int b_arg = b_source == OperandSource::TENSOR ? 2 : -1;
     bool int_div = is_integer_division(op, dtype);
 
-    IterLayout layout(iter, {a_arg, b_arg, 0}, dtype, get_dtype_vec_size(dtype));
+    uint32_t vec = get_dtype_vec_size(dtype);
+    IterLayout layout(iter, {a_arg, b_arg, 0}, dtype, vec);
+    bool inner_vec = !layout.contiguous && inner_vectorizable(iter, vec);
+    uint32_t groups = inner_vec ? get_group_count(layout.numel / vec, layout.workgroup_size) : layout.groups;
 
     kernels::Binary::Spec spec{
         .OP = op,
@@ -127,6 +141,7 @@ void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std
         .B_SOURCE = b_source,
         .IS_BOOL = dtype == at::kBool,
         .INT_DIV = int_div,
+        .INNER_VEC = inner_vec,
     };
 
     at::Scalar a_scalar = a_source == OperandSource::SCALAR ? iter.tensor(1).item() : at::Scalar(0);
@@ -147,7 +162,7 @@ void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std
         .p2 = PushScalar{p.p2, accum},
     };
 
-    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::BINARY, dtype}, device->default_subgroup_size, spec, push, io, layout.groups);
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::BINARY, dtype}, device->default_subgroup_size, spec, push, io, groups);
 }
 
 void dispatch_ternary_shader(at::TensorIteratorBase& iter, TernaryOp op, const at::Scalar& value)
