@@ -54,26 +54,59 @@ python benchmark/benchmark.py all
 
 ### Emulated float64
 
-GPUs without native `float64`, such as Apple's, run it emulated in integer arithmetic. Matmul and convolution work in block fixed point, and the linalg factorizations run in blocks on top of that matmul. Times are in ms, before and after these optimizations; the RX 9070 XT has native `float64` to compare with, the M3 Pro only its CPU.
+GPUs without native `float64`, such as Apple's, run it emulated in integer arithmetic. An [earlier emulation](https://github.com/zainsharief/torchvulkan/pull/88) was dropped for being too slow. The current one differs in three ways:
 
-| Operation | RX 9070 XT emulated | RX 9070 XT native | M3 Pro emulated | M3 Pro CPU |
+- Matmul and convolution add up runs of 16 products as integers and round once per run, instead of after every operation.
+- Division and square root find several bits per step from a `float32` estimate, instead of one.
+- Cholesky, LU, QR and triangular solves run in `float64`, on blocks of 32 columns, so that most of the work is matmul.
+
+AMD RX 9070 XT, with emulation forced, against its native `float64` (ms):
+
+| Operation | Earlier | Now | Speedup | Native |
 | --- | ---: | ---: | ---: | ---: |
-| matmul 1024 | 21.0 → **1.9** | 8.0 | 168 → **18.0** | 5.4 |
-| matmul 2048 | 184 → **14.9** | 55.5 | 1241 → **139** | 45.9 |
-| conv2d (8x32x56x56, 64 3x3 filters) | 12.7 → **1.2** | 4.9 | 77 → **8.8** | 4.6 |
-| Cholesky 256 | 24.3 → **7.0** | 4.4 | 26.2 → **6.8** | |
-| LU 256 | 20.7 → **12.6** | 9.0 | 21.8 → **10.8** | |
-| triangular solve 256 | 85.7 → **3.0** | 4.4 | 15.2 → **3.2** | |
-| QR 256 | 82.9 → **63.4** | 23.3 | **70.7** | |
+| matmul 1024 | 20.5 | **2.2** | 9.2x | 8.0 |
+| matmul 2048 | 153 | **14.1** | 10.8x | 53.7 |
+| matrix-vector 1024 | 1.94 | **1.39** | 1.4x | 5.3 |
+| conv2d | 8.4 | **1.38** | 6.1x | 5.3 |
+| add, 4M values | 0.27 | **0.27** | 1.0x | 0.35 |
+| divide, 4M values | 0.37 | **0.24** | 1.6x | 0.25 |
+| sqrt, 4M values | 0.66 | **0.21** | 3.1x | 0.23 |
+| Cholesky 256 | 4.1* | **6.2** | | 5.0 |
+| Cholesky 512 | 17.3* | **12.3** | | 22.3 |
+| solve 256 | 77.2* | **16.1** | | 13.6 |
+| solve 512 | 189* | **50.4** | | 71.2 |
+| triangular solve 256 | 4.1* | **2.9** | | 4.6 |
+| triangular solve 512 | 14.2* | **5.7** | | 17.6 |
+
+Apple M3 Pro, which has no native `float64`, against its CPU (ms):
+
+| Operation | Earlier | Now | Speedup | CPU |
+| --- | ---: | ---: | ---: | ---: |
+| matmul 1024 | 191 | **18.6** | 10.3x | 5.6 |
+| matmul 2048 | 1520 | **145** | 10.5x | 46.1 |
+| matrix-vector 1024 | 3.6 | **2.1** | 1.7x | 0.03 |
+| conv2d | 82.5 | **8.9** | 9.3x | 5.2 |
+| add, 4M values | 1.17 | **1.06** | 1.1x | 0.91 |
+| divide, 4M values | 3.5 | **1.03** | 3.4x | 0.89 |
+| sqrt, 4M values | 4.8 | **1.10** | 4.4x | 0.61 |
+| Cholesky 256 | 4.8* | **6.8** | | 0.14 |
+| Cholesky 512 | 21.5* | **14.3** | | 0.68 |
+| solve 256 | 101* | **16.4** | | 0.23 |
+| solve 512 | 244* | **48.5** | | 1.10 |
+| triangular solve 256 | 3.4* | **3.1** | | 0.13 |
+| triangular solve 512 | 16.2* | **7.6** | | 0.77 |
+
+\* The earlier emulation had no `float64` linalg and computed these in `float32` (relative errors of 1e-7 to 1e-4, now 1e-16 to 1e-13), so there is no speedup to compare.
+
+Matrices are square; `solve` has 8 right-hand sides, and conv2d applies 64 3x3 filters to an 8x32x56x56 input. On Apple Silicon the CPU is still faster, most of all for linalg, so keep heavy `float64` work there.
 
 ## Examples
-
 
 | Example | Model | Data |
 | --- | --- | --- |
 | [`examples/mlp.py`](examples/mlp.py) | A multi-layer perceptron with GELU and dropout, trained with AdamW. | MNIST |
 | [`examples/llm.py`](examples/llm.py) | A small modern decoder-only transformer: RMSNorm, rotary embeddings, grouped-query attention, a SwiGLU MLP and tied embeddings. | Its own source code |
-| [`examples/resnet.py`](examples/resnet.py) | A ResNet with residual blocks, batch norm and global average pooling, trained with SGD and a one-cycle schedule. | CIFAR-10 |
+| [`examples/conv.py`](examples/conv.py) | A ResNet with residual blocks, batch norm and global average pooling, trained with SGD and a one-cycle schedule. | CIFAR-10 |
 
 ## Python API
 
@@ -127,7 +160,7 @@ torchvulkan.__version__               # package version
 
 - `torch.compile` works with `backend="aot_eager"` but not Inductor
 - No `torch.distributed` backend
-- `float64` on a device without native support is emulated in integer arithmetic (a warning says so). Basic arithmetic matches native `float64` bit for bit; matmul, convolution and linalg can differ in the last bits. Transcendentals are computed in `float32`
+- `float64` on a device without native support is emulated in integer arithmetic (a warning says so; see [Emulated float64](#emulated-float64) for speed). Basic arithmetic matches native `float64` bit for bit; matmul, convolution and linalg can differ in the last bits. Transcendentals are computed in `float32`
 
 ## Building from source
 
