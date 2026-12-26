@@ -916,7 +916,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> svd_impl(const at::Tensor& A, boo
 {
     TORCH_CHECK(A.dim() >= 2, "linalg.svd: The input tensor A must have at least 2 dimensions.");
     bool complex = A.is_complex();
-    at::ScalarType dtype = complex ? complex_compute_dtype(A.scalar_type()) : linalg_dtype(A, "linalg.svd");
+    at::ScalarType dtype = ldl_dtype(A, "linalg.svd");
     int64_t m = A.size(-2), n = A.size(-1), k = std::min(m, n);
     std::vector<int64_t> batch = batch_shape(A);
     // a wide matrix through its (conjugate) transpose, A^H = V S U^H
