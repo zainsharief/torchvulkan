@@ -71,6 +71,8 @@ static VkResult loadVulkan()
 {
 #ifdef __APPLE__
     setenv("MVK_CONFIG_LOG_LEVEL", "2", 0);
+    // the fences MoltenVK uses with argument buffers can hang an idle M2 (#143), and end the encoder at every barrier
+    setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0", 0);
 
     Dl_info info{};
     if (!isEnvSet("TORCHVULKAN_SYSTEM_VULKAN") && dladdr(reinterpret_cast<const void*>(&loadVulkan), &info) && info.dli_fname != nullptr) 

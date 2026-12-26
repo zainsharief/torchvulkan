@@ -70,7 +70,6 @@ runs:
         brew install vulkan-headers vulkan-loader ninja
         bash .github/scripts/fetch-moltenvk-macos.sh
         echo "SKBUILD_CMAKE_DEFINE=TORCHVULKAN_MOLTENVK=/tmp/moltenvk/libMoltenVK.dylib" >> "$GITHUB_ENV"
-        echo "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0" >> "$GITHUB_ENV"
 
     - name: Install Vulkan (Windows)
       if: runner.os == 'Windows'
