@@ -27,7 +27,7 @@ void roundPair(int round, int i, int players, out int p, out int q)
     q = max(left, right);
 }
 
-// (cos, sin) of the phase of x^H y, which a complex rotation divides out of y
+// (cos, sin) of the phase of x^H y (SVD) or a[p, q] (eigh), which a complex rotation divides out of y
 bool computeRotation<T : __BuiltinFloatingPointType>(T* a, int m, int n, int p, int q, out T c, out T s, out T phase_re, out T phase_im)
 {
     c = T(1);
@@ -73,6 +73,17 @@ bool computeRotation<T : __BuiltinFloatingPointType>(T* a, int m, int n, int p, 
         }
         if (apq == T(0) || abs(apq) <= epsilon<T>() * sqrt(app * aqq)) return false;
     }
+    else if (COMPLEX != 0)
+    {
+        app = a[(p * n + p) * 2];
+        aqq = a[(q * n + q) * 2];
+        T re = a[(p * n + q) * 2];
+        T im = a[(p * n + q) * 2 + 1];
+        apq = sqrt(re * re + im * im);
+        if (apq == T(0) || apq <= epsilon<T>() * sqrt(abs(app) * abs(aqq)) * T(0.5)) return false;
+        phase_re = re / apq;
+        phase_im = im / apq;
+    }
     else
     {
         app = a[p * n + p];
@@ -88,7 +99,7 @@ bool computeRotation<T : __BuiltinFloatingPointType>(T* a, int m, int n, int p, 
 }
 
 void applyRotations<T : __BuiltinFloatingPointType>(T* data, T* rotations, uint lane, int pairs, int round, int players, int length, int line_stride,
-    int element_stride, int n)
+    int element_stride, int n, bool conjugate = false)
 {
     int items = pairs * length;
     for (int base = 0; base < items; base += int(WG_x))
@@ -125,7 +136,7 @@ void applyRotations<T : __BuiltinFloatingPointType>(T* data, T* rotations, uint 
             else if (active)
             {
                 ph_re = rotations[pair * 4 + 2];
-                ph_im = rotations[pair * 4 + 3];
+                ph_im = conjugate ? -rotations[pair * 4 + 3] : rotations[pair * 4 + 3];
                 x = data[px * 2];
                 xi = data[px * 2 + 1];
                 y = data[qx * 2];
@@ -200,7 +211,7 @@ void jacobiKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, JacobiPushC
             }
             else
             {
-                applyRotations<T>(a, rotations, lane, pairs, round, players, n, n, 1, n);
+                applyRotations<T>(a, rotations, lane, pairs, round, players, n, n, 1, n, true);
                 applyRotations<T>(a, rotations, lane, pairs, round, players, n, 1, n, n);
             }
             applyRotations<T>(v, rotations, lane, pairs, round, players, n, 1, n, n);
