@@ -111,6 +111,8 @@ Match the code around your change. In particular:
   `run_elementwise` (see `binary.cpp`). Other structured ops register `StructuredKernel` (see `upsample.cpp`). Both run
   PyTorch's own argument checks, so don't repeat them. An op that isn't structured writes its `out=` with `fill_out`.
 - If PyTorch's composite for an op already works on the device, don't register the op.
+- GPU watchdogs reset a submission that runs for about 2 s. A kernel that runs a whole algorithm in one workgroup takes a
+  range of steps and keeps its state in buffers (see `for_each_piece` in `linalg.cpp`).
 - Name tuning params and read them by name (`config["bk"]`). List the kernels that read a param if not all do.
 - Don't register a `CompositeImplicitAutograd` op at `PrivateUse1`: it breaks autograd.
 - torchvulkan builds against one PyTorch minor version (see `pyproject.toml`). Don't widen the pin.

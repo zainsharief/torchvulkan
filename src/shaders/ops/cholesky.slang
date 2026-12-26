@@ -7,6 +7,8 @@ public struct CholeskyPushConstants
     public uint64_t a;
     public uint64_t info;
     public uint n;
+    public uint first;
+    public uint last;
 }
 
 // LAPACK's dpotf2
@@ -15,10 +17,12 @@ void choleskyKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, CholeskyP
     static groupshared int failed;
     int n = int(pcs.n);
     T* a = (T*)pcs.a + int64_t(b) * n * n;
-    if (lane == 0) failed = 0;
+    int* info = (int*)pcs.info + b;
+    if (lane == 0) failed = (pcs.first == 0) ? 0 : info[0];
     AllMemoryBarrierWithGroupSync();
 
-    for (int j = 0; j < n; j++)
+    int last = int(pcs.last);
+    for (int j = (failed != 0) ? last : int(pcs.first); j < last; j++)
     {
         if (lane == 0)
         {
@@ -47,11 +51,14 @@ void choleskyKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, CholeskyP
         AllMemoryBarrierWithGroupSync();
     }
 
-    for (int idx = int(lane); idx < n * n; idx += int(WG_x))
+    if (last == n)
     {
-        if (idx % n > idx / n) a[idx] = T(0);
+        for (int idx = int(lane); idx < n * n; idx += int(WG_x))
+        {
+            if (idx % n > idx / n) a[idx] = T(0);
+        }
     }
-    if (lane == 0) ((int*)pcs.info)[b] = failed;
+    if (lane == 0) info[0] = failed;
 }
 
 [shader("compute")]
