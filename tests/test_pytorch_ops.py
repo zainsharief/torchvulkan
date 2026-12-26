@@ -19,8 +19,8 @@ from torch.utils._pytree import tree_flatten, tree_map
 
 # all the datatypes we guarantee to be supported by torchvk
 VULKAN_DTYPES = [
-    torch.float64, torch.uint64, torch.int64,
-    torch.complex32, torch.float32, torch.uint32, torch.int32,
+    torch.complex128, torch.float64, torch.uint64, torch.int64,
+    torch.complex64, torch.complex32, torch.float32, torch.uint32, torch.int32,
     torch.float16, torch.bfloat16, torch.uint16, torch.int16,
     torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz, torch.float8_e5m2fnuz, torch.float8_e8m0fnu, torch.uint8, torch.int8,
     torch.bool,
@@ -93,17 +93,9 @@ def describe(obj):
 def tensors_of(obj):
     return [t for t in tree_flatten(obj)[0] if isinstance(t, torch.Tensor)]
 
-# a device without fp64 computes float64 in float32, where a result past float32's range overflows to an infinity
-# TODO: this is currently a workaround. fix the backend to compute float64 in float64 and remove this function
-def allow_float32_overflow(actual, expected):
-    if not isinstance(actual, torch.Tensor) or not isinstance(expected, torch.Tensor) or not expected.is_floating_point():
-        return expected
-    if actual.layout != torch.strided or expected.layout != torch.strided or actual.shape != expected.shape:
-        return expected
-    # on the CPU: the factory ops' expected values are on the device too, which may not compare float64
-    actual, reference = actual.detach().to("cpu", expected.dtype), expected.detach().cpu()
-    overflowed = actual.isinf() & (reference.abs() > torch.finfo(torch.float32).max) & (actual.sign() == reference.sign())
-    return torch.where(overflowed, actual, reference).to(expected.device) if overflowed.any() else expected
+# complex values are compared like their real parts
+SINGLE = (torch.float32, torch.complex64)
+DOUBLE = (torch.float64, torch.complex128)
 
 MATMUL_OPS = ("bmm", "baddbmm", "mm", "addmm", "addbmm", "matmul", "__rmatmul__")
 
@@ -123,6 +115,12 @@ TRANSPOSED_CONV_OPS = ("nn.functional.conv_transpose1d", "nn.functional.conv_tra
 # decompositions and solvers whose float32 results depend on the order of their eliminations
 LINALG_OPS = ("lu", "lu_solve", "lu_unpack", "ormqr", "cholesky_solve", "cholesky_inverse", "triangular_solve",
               "matrix_exp", "logdet", "det", "inverse", "pinverse", "geqrf")
+
+# special functions the backend computes in float32 for every dtype
+FLOAT32_SPECIAL_OPS = ("polygamma", "special.polygamma", "igamma", "igammac", "special.zeta", "special.ndtri", "special.airy_ai",
+                       "special.bessel_j0", "special.bessel_j1", "special.bessel_y0", "special.bessel_y1",
+                       "special.modified_bessel_i0", "special.modified_bessel_i1", "special.modified_bessel_k0", "special.modified_bessel_k1",
+                       "special.scaled_modified_bessel_k0", "special.scaled_modified_bessel_k1", "special.spherical_bessel_j0")
 
 def tie_order_dim(op_name, args, kwargs):
     """
@@ -166,8 +164,9 @@ def check_decomposition(case, op_name, input, args, kwargs, actual, expected, at
         values, vectors = actual
         case.assertEqual(values, expected[0], atol=atol, rtol=rtol)
         uplo = kwargs.get("UPLO", args[0] if len(args) > 0 else "L")
-        a = input.tril() + input.tril(-1).mT if uplo.upper() == "L" else input.triu() + input.triu(1).mT
-        case.assertEqual((vectors * values.unsqueeze(-2)) @ vectors.mT, a, atol=atol * 10, rtol=rtol * 10)
+        a = input.tril() + input.tril(-1).mH if uplo.upper() == "L" else input.triu() + input.triu(1).mH
+        a = a - 1j * torch.diag_embed(a.diagonal(dim1=-2, dim2=-1).imag) if a.is_complex() else a  # LAPACK takes the diagonal as real
+        case.assertEqual((vectors * values.unsqueeze(-2)) @ vectors.mH, a, atol=atol * 10, rtol=rtol * 10)
         return
     # svd and linalg.svd: U, S, and Vh (linalg.svd) or V (svd)
     u, s, third = actual
@@ -175,10 +174,10 @@ def check_decomposition(case, op_name, input, args, kwargs, actual, expected, at
     if u.numel() == 0 or (op_name == "svd" and not kwargs.get("compute_uv", args[1] if len(args) > 1 else True)):
         return
     k = s.shape[-1]
-    vh = third.mT if op_name == "svd" else third
+    vh = third.mH if op_name == "svd" else third
     reconstructed = (u[..., :, :k] * s.unsqueeze(-2)) @ vh[..., :k, :]
     case.assertEqual(reconstructed, input, atol=atol * 10, rtol=rtol * 10)
-    case.assertEqual(u.mT @ u, torch.eye(u.shape[-1], dtype=u.dtype).expand(u.mT.shape[:-2] + (u.shape[-1], u.shape[-1])), atol=atol * 10, rtol=rtol * 10)
+    case.assertEqual(u.mH @ u, torch.eye(u.shape[-1], dtype=u.dtype).expand(u.mT.shape[:-2] + (u.shape[-1], u.shape[-1])), atol=atol * 10, rtol=rtol * 10)
 
 class TestVulkanOps(TestCase):
 
@@ -257,6 +256,9 @@ class TestVulkanOps(TestCase):
             try:
                 with detector, mkldnn:
                     expected = op(cpu_input, *cpu_args, **cpu_kwargs)
+                # torch's CPU lstsq, pinv and polar return wrong complex results under a dispatch mode
+                if dtype.is_complex and not detector.seeded:
+                    expected = op(cpu_input, *cpu_args, **cpu_kwargs)
             except Exception as e:
                 cpu_error = e
 
@@ -312,7 +314,7 @@ class TestVulkanOps(TestCase):
                 continue
 
             if op.name in DECOMPOSITION_OPS and isinstance(cpu_input, torch.Tensor):
-                tolerance = 1e-3 if dtype == torch.float64 else 1e-4
+                tolerance = 1e-9 if dtype in DOUBLE else 1e-4
                 check_decomposition(self, op.name, cpu_input, cpu_args, cpu_kwargs, actual, expected, atol=tolerance, rtol=tolerance * 10)
                 continue
 
@@ -341,15 +343,15 @@ class TestVulkanOps(TestCase):
 
             # GPU matmul accumulates in a different order than the CPU reference;
             # the same holds for composite ops that decompose into matmuls.
-            elif dtype == torch.float32 and op.name in MATMUL_OPS + CONV_OPS + LINALG_OPS + (
+            elif dtype in SINGLE and op.name in MATMUL_OPS + CONV_OPS + LINALG_OPS + (
                 "nn.functional.multi_head_attention_forward",
                 "nn.functional.scaled_dot_product_attention", "pca_lowrank", "_upsample_bilinear2d_aa",
-            ) or (dtype == torch.float32 and op.name.startswith("linalg.")):
+            ) or (dtype in SINGLE and op.name.startswith("linalg.")):
                 self.assertEqual(actual, expected, atol=1e-4, rtol=1e-3)
                 continue
 
-            # FFTs sum in butterfly order with float32 twiddles, whatever the input dtype
-            elif (op.name.startswith("fft.") or op.name in ("stft", "istft")) and dtype != torch.float64:
+            # FFTs sum in butterfly order
+            elif (op.name.startswith("fft.") or op.name in ("stft", "istft")) and dtype not in DOUBLE:
                 self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4, exact_dtype=False)
                 continue
 
@@ -370,24 +372,9 @@ class TestVulkanOps(TestCase):
                 self.assertEqual(actual, expected, atol=1e-1, rtol=5e-2, exact_dtype=False)
                 continue
 
-            # loss/normalisation reductions accumulate in a different order and use float32
-            # intermediates on the GPU even for float64 inputs
-            elif dtype == torch.float64 and op.name in (
-                "nn.functional.cross_entropy", "nn.functional.linear_cross_entropy",
-                "nn.functional.local_response_norm", "nn.functional.poisson_nll_loss",
-            ):
-                self.assertEqual(actual, expected, atol=1e-3, rtol=5e-3)
-                continue
-
-            # exp/log and the other transcendentals are evaluated in float32 on the GPU
-            # even for float64 inputs, so their float64 results can't beat ~float32 precision
-            elif dtype == torch.float64 and op.name in (
-                "exp", "log", "sin", "cos", "tan", "asin", "acos", "atan",
-                "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
-                "exp2", "log2", "log10", "expm1", "log1p", "sigmoid",
-                "hypot", "xlogy", "logaddexp", "logaddexp2",
-            ):
-                self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
+            # float64 runs in float64, except in these special functions
+            elif dtype in DOUBLE and not (op.name in FLOAT32_SPECIAL_OPS or (op.name.startswith("special.") and "polynomial" in op.name)):
+                self.assertEqual(actual, expected, atol=1e-10, rtol=1e-10)
                 continue
 
             # special functions use float32 polynomial/rational approximations; the Bessel and
@@ -402,34 +389,19 @@ class TestVulkanOps(TestCase):
                 self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
                 continue
 
-            # the other special functions are accurate in float32 but downcast float64 to float32
-            elif dtype == torch.float64 and op.name in (
-                "erf", "erfc", "erfinv", "sinc", "special.entr", "lgamma", "digamma",
-                "nn.functional.gelu", "special.ndtr", "special.log_ndtr", "mvlgamma",
-            ):
-                self.assertEqual(actual, expected, atol=1e-2, rtol=1e-2)
-                continue
-
-            # softmax and log_softmax run through exp/log at float32, so float64 results can't beat ~1e-7
-            elif op.name in (
-                "softmax", "masked.softmax", "nn.functional.softmin",
-                "log_softmax", "masked.log_softmax",
-            ) and (
-                dtype == torch.float64 or cpu_kwargs.get("dtype") == torch.float64
-            ):
-                self.assertEqual(actual, expected, atol=1e-5, rtol=1e-5)
-                continue
-
             # the GPU's trig intrinsics (acos/asin/tan) are lower-accuracy than the reference
             # even in float32 (tan additionally blows up near its poles)
-            elif dtype == torch.float32 and op.name in ("acos", "asin", "tan"):
+            elif dtype in SINGLE and op.name in ("acos", "asin", "tan"):
                 self.assertEqual(actual, expected, atol=1e-3, rtol=1e-3)
                 continue
 
-            # the backend has no fp64 compute path (transcendentals, reductions and matmul all
-            # run in fp32), so any float64 result is at best fp32-accurate
-            elif dtype == torch.float64:
-                self.assertEqual(actual, allow_float32_overflow(actual, expected), atol=1e-3, rtol=1e-3)
+            # composed of several float32 functions
+            elif dtype == torch.complex64 and op.name in ("sinc", "asinh", "acosh"):
+                self.assertEqual(actual, expected, atol=1e-5, rtol=1e-5)
+                continue
+
+            elif dtype in DOUBLE:
+                self.assertEqual(actual, expected, atol=1e-3, rtol=1e-3)
                 continue
 
             elif op.name in ("pow", "__rpow__", "square", "float_power", "atan2", "ldexp") or dtype in (torch.float16, torch.bfloat16):
