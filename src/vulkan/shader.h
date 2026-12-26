@@ -100,6 +100,9 @@ public:
 
     void flush();
 
+    // submits pending work and keeps recording locked: no cached buffer is in use while the lock is held
+    [[nodiscard]] std::unique_lock<std::mutex> flushAndLock();
+
 private:
     DeviceContext* device = nullptr;
     DAGDispatcher dispatcher;

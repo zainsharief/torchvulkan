@@ -93,6 +93,13 @@ void VulkanShaderManager::flush()
     submit();
 }
 
+std::unique_lock<std::mutex> VulkanShaderManager::flushAndLock()
+{
+    std::unique_lock<std::mutex> lock(record_mutex_);
+    submit();
+    return lock;
+}
+
 void VulkanShaderManager::submit()
 {
     // assume active mutex

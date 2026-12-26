@@ -86,8 +86,8 @@ void DeviceContext::trimToBudget()
 
 bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
 {
-    // no cached buffer is in use once pending work has run
-    shader_manager->flush();
+    // a dropped tensor's buffer is cached before the work on it runs, so other threads can't record until the buffers are freed
+    std::unique_lock<std::mutex> recording = shader_manager->flushAndLock();
     refreshBudget();
     size_t budget = memoryBudget();
     size_t block_bytes = allocatedBlockBytes();
@@ -98,6 +98,7 @@ bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
         if (!cache.releaseOldestBuffer(usage)) break; // pool empty
         freed = true;
     }
+    recording.unlock();
     if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
 
     budget = memoryBudget();
@@ -106,13 +107,14 @@ bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
 
 void DeviceContext::releaseTuningBuffers()
 {
-    // no cached buffer is in use once pending work has run
-    shader_manager->flush();
+    std::unique_lock<std::mutex> recording = shader_manager->flushAndLock();
     refreshBudget();
     size_t budget = memoryBudget();
     size_t block_bytes = allocatedBlockBytes();
     bool exhausted = budgetExhausted();
-    if (cache.releaseTuningBuffers()) waitForFreedMemory(budget, block_bytes, exhausted);
+    bool freed = cache.releaseTuningBuffers();
+    recording.unlock();
+    if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
 }
 
 namespace {
