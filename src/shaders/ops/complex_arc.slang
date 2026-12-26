@@ -50,6 +50,9 @@ float halfTerm(float a, float b, float hypot_a_b)
     return a * a / (hypot_a_b + b) / 2.0f;
 }
 
+// asin and acos through atan2, which drivers compute more accurately
+float cosFromSin(float b) { return sqrt((1.0f - b) * (1.0f + b)); }
+
 struct HardWork
 {
     float rx;
@@ -140,7 +143,7 @@ float2 casinh(float x, float y)
     if (ax < SQRT_6_EPSILON / 4.0f && ay < SQRT_6_EPSILON / 4.0f) return float2(x, y);
 
     HardWork w = doHardWork(ax, ay);
-    float ry = w.B_is_usable ? float.ext_asin(w.B) : float.ext_atan2(w.new_y, w.sqrt_A2my2);
+    float ry = w.B_is_usable ? float.ext_atan2(w.B, cosFromSin(w.B)) : float.ext_atan2(w.new_y, w.sqrt_A2my2);
     return float2(copySign(w.rx, x), copySign(ry, y));
 }
 
@@ -169,7 +172,7 @@ float2 cacos(float x, float y)
     HardWork w = doHardWork(ay, ax);
     float rx;
     if (w.B_is_usable) {
-        rx = float.ext_acos(sx ? -w.B : w.B);
+        rx = float.ext_atan2(cosFromSin(w.B), sx ? -w.B : w.B);
     } else {
         rx = float.ext_atan2(w.sqrt_A2my2, sx ? -w.new_y : w.new_y);
     }

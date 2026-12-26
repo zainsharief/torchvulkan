@@ -71,6 +71,7 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
         .STATS_ACCUM = a.stats_accum,
         .OUTPUTS = a.outputs,
     };
+    at::ScalarType accum = reduce_accumulate_dtype(a.x.scalar_type());
     Bindings io;
     kernels::Norm::Push push{
         .x = io.read(a.x),
@@ -84,11 +85,11 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
         .running_var = a.update_running ? io.write(a.running_var) : io.read(a.running_var),
         .grad_weight = io.write(a.grad_weight),
         .grad_bias = io.write(a.grad_bias),
+        .eps = PushScalar{a.eps, accum},
+        .momentum = PushScalar{a.momentum, accum},
         .outer = a.outer,
         .channels = a.channels,
         .inner = a.inner,
-        .eps = static_cast<float>(a.eps),
-        .momentum = static_cast<float>(a.momentum),
     };
     dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::NORM, a.x.scalar_type()}, device->default_subgroup_size, spec, push, io, groups);
 }
