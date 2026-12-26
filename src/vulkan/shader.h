@@ -100,14 +100,8 @@ public:
 
     void flush();
 
-    // submits pending work, then runs fn before any thread can record more: no cached buffer is in use while it runs
-    template <typename F>
-    void flushAndRun(F&& fn)
-    {
-        std::lock_guard<std::mutex> lock(record_mutex_);
-        submit();
-        fn();
-    }
+    // submits pending work and keeps recording locked: no cached buffer is in use while the lock is held
+    [[nodiscard]] std::unique_lock<std::mutex> flushAndLock();
 
 private:
     DeviceContext* device = nullptr;

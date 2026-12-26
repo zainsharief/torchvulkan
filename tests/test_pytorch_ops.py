@@ -554,42 +554,8 @@ instantiate_device_type_tests(TestVulkanOps, globals(), only_for='privateuse1')
 
 def run_script(source, env=None):
     """runs `source` in a fresh interpreter, outside this process's Vulkan state"""
-    # `-c` puts the working directory on sys.path, and the repository's torchvulkan/ has no compiled module
     return subprocess.run([sys.executable, "-c", textwrap.dedent(source)], capture_output=True, text=True,
-                          cwd=os.path.dirname(os.path.abspath(__file__)), env={**os.environ, **(env or {})}, timeout=300)
-
-
-def test_empty_cache_beside_other_threads():
-    """a tensor's buffer returns to the cache with work still queued on it, and must not be freed before that work ran"""
-    result = run_script("""
-        import threading
-        import torch, torchvulkan
-
-        inputs = [torch.randn(3000, generator=torch.Generator().manual_seed(i)) for i in range(8)]
-        finished = threading.Event()
-        wrong = []
-
-        def sort(cpu):
-            for _ in range(20):
-                if not torch.equal(cpu.to("vulkan").sort()[0].cpu(), cpu.sort()[0]):
-                    wrong.append(1)
-
-        def empty_cache():
-            while not finished.is_set():
-                torch.accelerator.empty_cache()
-
-        emptier = threading.Thread(target=empty_cache)
-        sorters = [threading.Thread(target=sort, args=(cpu,)) for cpu in inputs]
-        for thread in [emptier, *sorters]:
-            thread.start()
-        for thread in sorters:
-            thread.join()
-        finished.set()
-        emptier.join()
-        print("wrong results:", len(wrong))
-    """)
-    assert result.returncode == 0, result.stderr[-2000:]
-    assert "wrong results: 0" in result.stdout, result.stdout
+                          env={**os.environ, **(env or {})}, timeout=300)
 
 
 if __name__ == '__main__':

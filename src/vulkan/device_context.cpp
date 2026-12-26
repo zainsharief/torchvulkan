@@ -86,23 +86,19 @@ void DeviceContext::trimToBudget()
 
 bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
 {
-    size_t budget = 0;
-    size_t block_bytes = 0;
-    bool exhausted = false;
-    bool freed = false;
+    // a dropped tensor's buffer is cached before the work on it runs, so other threads can't record until the buffers are freed
+    std::unique_lock<std::mutex> recording = shader_manager->flushAndLock();
+    refreshBudget();
+    size_t budget = memoryBudget();
+    size_t block_bytes = allocatedBlockBytes();
+    bool exhausted = budgetExhausted();
 
-    // recording stays locked until the buffers are gone: a cached buffer can still be in use by work another thread has
-    // just recorded, since a tensor's buffer returns to the cache before the work on it is submitted
-    shader_manager->flushAndRun([&]() {
-        refreshBudget();
-        budget = memoryBudget();
-        block_bytes = allocatedBlockBytes();
-        exhausted = budgetExhausted();
-        while (exhausted || size > budget || memoryUsage() > budget - size) {
-            if (!cache.releaseOldestBuffer(usage)) break; // pool empty
-            freed = true;
-        }
-    });
+    bool freed = false;
+    while (exhausted || size > budget || memoryUsage() > budget - size) {
+        if (!cache.releaseOldestBuffer(usage)) break; // pool empty
+        freed = true;
+    }
+    recording.unlock();
     if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
 
     budget = memoryBudget();
@@ -111,17 +107,13 @@ bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
 
 void DeviceContext::releaseTuningBuffers()
 {
-    size_t budget = 0;
-    size_t block_bytes = 0;
-    bool exhausted = false;
-    bool freed = false;
-    shader_manager->flushAndRun([&]() {
-        refreshBudget();
-        budget = memoryBudget();
-        block_bytes = allocatedBlockBytes();
-        exhausted = budgetExhausted();
-        freed = cache.releaseTuningBuffers();
-    });
+    std::unique_lock<std::mutex> recording = shader_manager->flushAndLock();
+    refreshBudget();
+    size_t budget = memoryBudget();
+    size_t block_bytes = allocatedBlockBytes();
+    bool exhausted = budgetExhausted();
+    bool freed = cache.releaseTuningBuffers();
+    recording.unlock();
     if (freed) waitForFreedMemory(budget, block_bytes, exhausted);
 }
 
