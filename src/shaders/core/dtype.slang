@@ -48,6 +48,22 @@ public interface ITorchVulkan : IDtypeOps, ICastable
     static void storeVec<let N : int>(uint64_t address, uint64_t index, This values[N], uint count);
 }
 
+// index, index + 1, ... like storeVec, with the elements past `count` repeating the last one
+public T[N] loadVec<T : ITorchVulkan, let N : int>(uint64_t address, uint64_t index, uint count)
+{
+    T values[N];
+    if (count == N)
+    {
+        // constant offsets, so the driver can merge the loads
+        [ForceUnroll] for (int k = 0; k < N; k++) values[k] = T.load(address, index + uint64_t(k));
+    }
+    else
+    {
+        [ForceUnroll] for (int k = 0; k < N; k++) values[k] = T.load(address, index + min(uint(k), count - 1));
+    }
+    return values;
+}
+
 public interface IDtypeOps
 {
     static This ext_pow(This a, This b);
