@@ -2,6 +2,7 @@ module multinomial;
 
 __exported import core.philox;
 import core.indexing;
+import core.real;
 
 [[vk::constant_id(0)]] public const uint WG_x = 0;
 
@@ -18,14 +19,14 @@ public struct MultinomialPushConstants
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void multinomial_main<R : __BuiltinFloatingPointType & IRandomReal>(
+void multinomial_main<R : IRandomReal>(
     uint3 gi : SV_DispatchThreadID,
     uniform MultinomialPushConstants pcs)
 {
     uint index = flat_thread(gi, WG_x);
     if (index >= pcs.numel) return;
 
-    R* cdf = (R*)pcs.cdf + (index / pcs.samples) * pcs.categories;
+    Elements<R> cdf = Elements<R>(pcs.cdf, int64_t((index / pcs.samples) * pcs.categories));
     var stream = RandomStream<R>(pcs.seed, pcs.offset, index);
     R target = stream.uniform() * cdf[pcs.categories - 1];
 

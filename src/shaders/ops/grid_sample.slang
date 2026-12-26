@@ -1,6 +1,7 @@
 module grid_sample;
 
 import core.indexing;
+import core.real;
 
 [[vk::constant_id(0)]] public const uint MODE = 0;
 [[vk::constant_id(1)]] public const uint DIMS = 2;
@@ -29,9 +30,9 @@ public struct GridSamplePushConstants
 
 // as ATen/native/GridSampler.h
 
-int toInt<T : __BuiltinFloatingPointType>(T x) { return int(trunc(x).toFloat()); }
+int toInt<T : IReal>(T x) { return int(T.ext_trunc(x).toF32()); }
 
-T unnormalize<T : __BuiltinFloatingPointType>(T coord, int size, out T grad)
+T unnormalize<T : IReal>(T coord, int size, out T grad)
 {
     if (ALIGN_CORNERS != 0)
     {
@@ -42,7 +43,7 @@ T unnormalize<T : __BuiltinFloatingPointType>(T coord, int size, out T grad)
     return ((coord + T(1)) * T(size) - T(1)) / T(2);
 }
 
-T clipCoordinates<T : __BuiltinFloatingPointType>(T x, int size, out T grad)
+T clipCoordinates<T : IReal>(T x, int size, out T grad)
 {
     if (x <= T(0)) { grad = T(0); return T(0); }
     T limit = T(size - 1);
@@ -51,7 +52,7 @@ T clipCoordinates<T : __BuiltinFloatingPointType>(T x, int size, out T grad)
     return x;
 }
 
-T reflectCoordinates<T : __BuiltinFloatingPointType>(T x, int twice_low, int twice_high, out T grad)
+T reflectCoordinates<T : IReal>(T x, int twice_low, int twice_high, out T grad)
 {
     if (twice_low == twice_high) { grad = T(0); return T(0); }
     T lo = T(twice_low) / T(2);
@@ -59,14 +60,14 @@ T reflectCoordinates<T : __BuiltinFloatingPointType>(T x, int twice_low, int twi
     x = x - lo;
     T sign = T(1);
     if (x < T(0)) { sign = T(-1); x = -x; }
-    T extra = fmod(x, span);
-    int flips = toInt<T>(floor(x / span));
+    T extra = T.realFmod(x, span);
+    int flips = toInt<T>(T.ext_floor(x / span));
     if (flips % 2 == 0) { grad = sign; return extra + lo; }
     grad = -sign;
     return span - extra + lo;
 }
 
-T applyPadding<T : __BuiltinFloatingPointType>(T x, int size, out T grad)
+T applyPadding<T : IReal>(T x, int size, out T grad)
 {
     grad = T(1);
     if (PADDING == 1) return clipCoordinates<T>(x, size, grad);
@@ -74,14 +75,15 @@ T applyPadding<T : __BuiltinFloatingPointType>(T x, int size, out T grad)
     {
         T reflect_grad;
         T clip_grad;
-        x = (ALIGN_CORNERS != 0) ? reflectCoordinates<T>(x, 0, 2 * (size - 1), reflect_grad) : reflectCoordinates<T>(x, -1, 2 * size - 1, reflect_grad);
+        int twice_low = (ALIGN_CORNERS != 0) ? 0 : -1;
+        x = reflectCoordinates<T>(x, twice_low, 2 * (size - 1) - twice_low, reflect_grad);
         x = clipCoordinates<T>(x, size, clip_grad);
         grad = reflect_grad * clip_grad;
     }
     return x;
 }
 
-T sourceIndex<T : __BuiltinFloatingPointType>(T coord, int size, out T grad)
+T sourceIndex<T : IReal>(T coord, int size, out T grad)
 {
     T unnormalize_grad;
     T padding_grad;
@@ -92,27 +94,28 @@ T sourceIndex<T : __BuiltinFloatingPointType>(T coord, int size, out T grad)
 }
 
 // round half to even, as std::nearbyint does
-T roundEven<T : __BuiltinFloatingPointType>(T x)
+T roundEven<T : IReal>(T x)
 {
-    T r = floor(x);
+    T r = T.ext_floor(x);
     T d = x - r;
     if (d > T(0.5)) return r + T(1);
     if (d < T(0.5)) return r;
-    return (fmod(r, T(2)) == T(0)) ? r : r + T(1);
+    return (T.realFmod(r, T(2)) == T(0)) ? r : r + T(1);
 }
 
-void cubicCoefficients<T : __BuiltinFloatingPointType>(T t, out T c[4])
+void cubicCoefficients<T : IReal>(T t, out T c[4])
 {
-    T a = T(-0.75);
-    T x1 = t;
-    c[0] = ((a * (x1 + T(1)) - T(5) * a) * (x1 + T(1)) + T(8) * a) * (x1 + T(1)) - T(4) * a;
-    c[1] = ((a + T(2)) * x1 - (a + T(3))) * x1 * x1 + T(1);
-    T x2 = T(1) - t;
-    c[2] = ((a + T(2)) * x2 - (a + T(3))) * x2 * x2 + T(1);
-    c[3] = ((a * (x2 + T(1)) - T(5) * a) * (x2 + T(1)) + T(8) * a) * (x2 + T(1)) - T(4) * a;
+    // a = -0.75, so 5a = -3.75, 8a = -6, 4a = -3, a + 2 = 1.25 and a + 3 = 2.25; c[3] and c[2] mirror c[0] and c[1]
+    for (int i = 0; i < 2; i++)
+    {
+        T x = (i == 0) ? t : T(1) - t;
+        T y = x + T(1);
+        c[i * 3] = ((T(-0.75) * y + T(3.75)) * y - T(6)) * y + T(3);
+        c[i + 1] = (T(1.25) * x - T(2.25)) * x * x + T(1);
+    }
 }
 
-void cubicCoefficientsGrad<T : __BuiltinFloatingPointType>(T t, out T c[4])
+void cubicCoefficientsGrad<T : IReal>(T t, out T c[4])
 {
     T a = T(-0.75);
     T x = -T(1) - t;
@@ -125,7 +128,7 @@ void cubicCoefficientsGrad<T : __BuiltinFloatingPointType>(T t, out T c[4])
     c[3] = (T(3) * a * x - T(10) * a) * x + T(8) * a;
 }
 
-int boundedTap<T : __BuiltinFloatingPointType>(int position, int size)
+int boundedTap<T : IReal>(int position, int size)
 {
     T grad;
     T x = applyPadding<T>(T(position), size, grad);
@@ -162,10 +165,10 @@ int tapCount()
 }
 
 // one axis of a 3-D bicubic sample, as resolve_cubic_taps: taps sit around the unclipped index, and one the padding drops is -1
-void cubicAxis<T : __BuiltinFloatingPointType>(T coord, int size, out T multiplier, out int index[4], out T coeff[4], out T coeff_grad[4])
+void cubicAxis<T : IReal>(T coord, int size, out T multiplier, out int index[4], out T coeff[4], out T coeff_grad[4])
 {
     T ix = unnormalize<T>(coord, size, multiplier);
-    T base = floor(ix);
+    T base = T.ext_floor(ix);
     cubicCoefficients<T>(ix - base, coeff);
     cubicCoefficientsGrad<T>(ix - base, coeff_grad);
     [ForceUnroll] for (int i = 0; i < 4; i++)
@@ -176,7 +179,7 @@ void cubicAxis<T : __BuiltinFloatingPointType>(T coord, int size, out T multipli
     }
 }
 
-void tricubicKernel<T : __BuiltinFloatingPointType>(int64_t idx, int64_t n, int64_t o, T coord[3], Geometry g, GridSamplePushConstants pcs)
+void tricubicKernel<T : IReal>(int64_t idx, int64_t n, int64_t o, T coord[3], Geometry g, GridSamplePushConstants pcs)
 {
     int64_t outputs = int64_t(g.out[0]) * g.out[1] * g.out[2];
     int64_t inputs = int64_t(g.in[0]) * g.in[1] * g.in[2];
@@ -199,7 +202,7 @@ void tricubicKernel<T : __BuiltinFloatingPointType>(int64_t idx, int64_t n, int6
     if (MODE == 1)
     {
         int64_t* tap_out = (int64_t*)pcs.taps;
-        T* weight_out = (T*)pcs.weights;
+        Elements<T> weight_out = Elements<T>(pcs.weights, 0);
         for (int k = 0; k < 4; k++)
         {
             for (int j = 0; j < 4; j++)
@@ -217,13 +220,13 @@ void tricubicKernel<T : __BuiltinFloatingPointType>(int64_t idx, int64_t n, int6
         return;
     }
 
-    T* input = (T*)pcs.input;
+    Elements<T> input = Elements<T>(pcs.input, 0);
     if (MODE == 0)
     {
-        T* output = (T*)pcs.output;
+        Elements<T> output = Elements<T>(pcs.output, 0);
         for (int c = 0; c < g.c; c++)
         {
-            T* plane = input + (n * g.c + c) * inputs;
+            Elements<T> plane = input.offset((n * g.c + c) * inputs);
             T value = T(0);
             for (int k = 0; k < 4; k++)
             {
@@ -244,14 +247,14 @@ void tricubicKernel<T : __BuiltinFloatingPointType>(int64_t idx, int64_t n, int6
         return;
     }
 
-    T* grad_output = (T*)pcs.grad_output;
-    T* grad_grid = (T*)pcs.output;
+    Elements<T> grad_output = Elements<T>(pcs.grad_output, 0);
+    Elements<T> grad_grid = Elements<T>(pcs.output, 0);
     T gx = T(0);
     T gy = T(0);
     T gz = T(0);
     for (int c = 0; c < g.c; c++)
     {
-        T* plane = input + (n * g.c + c) * inputs;
+        Elements<T> plane = input.offset((n * g.c + c) * inputs);
         T go = grad_output[(n * g.c + c) * outputs + o];
         for (int k = 0; k < 4; k++)
         {
@@ -276,7 +279,7 @@ void tricubicKernel<T : __BuiltinFloatingPointType>(int64_t idx, int64_t n, int6
 }
 
 // in the CPU's corner order
-void computeTaps<T : __BuiltinFloatingPointType>(T coord[3], Geometry g, out int position[16], out T weight[16])
+void computeTaps<T : IReal>(T coord[3], Geometry g, out int position[16], out T weight[16])
 {
     [ForceUnroll] for (int k = 0; k < 16; k++) { position[k] = -1; weight[k] = T(0); }
     int in_w = g.in[2];
@@ -288,8 +291,8 @@ void computeTaps<T : __BuiltinFloatingPointType>(T coord[3], Geometry g, out int
         T unused;
         T ix = unnormalize<T>(coord[2], in_w, unused);
         T iy = unnormalize<T>(coord[1], in_h, unused);
-        T x0 = floor(ix);
-        T y0 = floor(iy);
+        T x0 = T.ext_floor(ix);
+        T y0 = T.ext_floor(iy);
         T cx[4];
         T cy[4];
         cubicCoefficients<T>(ix - x0, cx);
@@ -324,9 +327,9 @@ void computeTaps<T : __BuiltinFloatingPointType>(T coord[3], Geometry g, out int
         return;
     }
 
-    T x0 = floor(ix);
-    T y0 = floor(iy);
-    T z0 = floor(iz);
+    T x0 = T.ext_floor(ix);
+    T y0 = T.ext_floor(iy);
+    T z0 = T.ext_floor(iz);
     T dx[2] = { x0 + T(1) - ix, ix - x0 };
     T dy[2] = { y0 + T(1) - iy, iy - y0 };
     T dz[2] = { z0 + T(1) - iz, iz - z0 };
@@ -350,7 +353,7 @@ void computeTaps<T : __BuiltinFloatingPointType>(T coord[3], Geometry g, out int
 }
 
 // summed in output order, as the CPU
-void inputGradKernel<T : __BuiltinFloatingPointType>(uint64_t idx, Geometry g, GridSamplePushConstants pcs)
+void inputGradKernel<T : IReal>(uint64_t idx, Geometry g, GridSamplePushConstants pcs)
 {
     int64_t outputs = int64_t(g.out[0]) * g.out[1] * g.out[2];
     int64_t inputs = int64_t(g.in[0]) * g.in[1] * g.in[2];
@@ -361,18 +364,18 @@ void inputGradKernel<T : __BuiltinFloatingPointType>(uint64_t idx, Geometry g, G
 
     int64_t* order = (int64_t*)pcs.taps;
     int64_t* starts = (int64_t*)pcs.starts;
-    T* weights = (T*)pcs.weights;
-    T* grad_output = (T*)pcs.grad_output + (n * g.c + c) * outputs;
+    Elements<T> weights = Elements<T>(pcs.weights, 0);
+    Elements<T> grad_output = Elements<T>(pcs.grad_output, (n * g.c + c) * outputs);
     T acc = T(0);
     for (int64_t j = starts[n * inputs + i]; j < starts[n * inputs + i + 1]; j++)
     {
         int64_t e = order[j];
         acc += weights[e] * grad_output[(e / taps) % outputs];
     }
-    ((T*)pcs.output)[idx] = acc;
+    T.store(pcs.output, idx, acc);
 }
 
-void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushConstants pcs)
+void gridSampleKernel<T : IReal>(uint3 gi, GridSamplePushConstants pcs)
 {
     uint64_t idx = uint64_t(flat_thread(gi, WG_x));
     if (idx >= pcs.count) return;
@@ -389,7 +392,7 @@ void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushCo
     int64_t o = int64_t(idx) % outputs;
 
     int64_t dims = int64_t(int(DIMS));
-    T* grid = (T*)pcs.grid;
+    Elements<T> grid = Elements<T>(pcs.grid, 0);
     T coord[3];
     coord[0] = T(0);
     [ForceUnroll] for (int a = 0; a < 3; a++)
@@ -410,7 +413,7 @@ void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushCo
     if (MODE == 1)
     {
         int64_t* tap_out = (int64_t*)pcs.taps;
-        T* weight_out = (T*)pcs.weights;
+        Elements<T> weight_out = Elements<T>(pcs.weights, 0);
         for (int k = 0; k < taps; k++)
         {
             tap_out[int64_t(idx) * int64_t(taps) + int64_t(k)] = int64_t(position[k]);
@@ -419,13 +422,13 @@ void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushCo
         return;
     }
 
-    T* input = (T*)pcs.input;
+    Elements<T> input = Elements<T>(pcs.input, 0);
     if (MODE == 0)
     {
-        T* output = (T*)pcs.output;
+        Elements<T> output = Elements<T>(pcs.output, 0);
         for (int c = 0; c < g.c; c++)
         {
-            T* plane = input + (n * g.c + c) * inputs;
+            Elements<T> plane = input.offset((n * g.c + c) * inputs);
             T acc = T(0);
             if (INTERPOLATION == 2)
             {
@@ -433,13 +436,13 @@ void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushCo
                 T unused;
                 T iy = unnormalize<T>(coord[1], g.in[1], unused);
                 T cy[4];
-                cubicCoefficients<T>(iy - floor(iy), cy);
+                cubicCoefficients<T>(iy - T.ext_floor(iy), cy);
                 for (int j = 0; j < 4; j++)
                 {
                     T row = T(0);
                     T ix = unnormalize<T>(coord[2], g.in[2], unused);
                     T cx[4];
-                    cubicCoefficients<T>(ix - floor(ix), cx);
+                    cubicCoefficients<T>(ix - T.ext_floor(ix), cx);
                     for (int i = 0; i < 4; i++)
                     {
                         int p = position[j * 4 + i];
@@ -462,8 +465,8 @@ void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushCo
         return;
     }
 
-    T* grad_output = (T*)pcs.grad_output;
-    T* grad_grid = (T*)pcs.output;
+    Elements<T> grad_output = Elements<T>(pcs.grad_output, 0);
+    Elements<T> grad_grid = Elements<T>(pcs.output, 0);
     T multiplier[3];
     T unused;
     T ix;
@@ -486,9 +489,9 @@ void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushCo
     T gz = T(0);
     if (INTERPOLATION != 1)
     {
-        T x0 = floor(ix);
-        T y0 = floor(iy);
-        T z0 = floor(iz);
+        T x0 = T.ext_floor(ix);
+        T y0 = T.ext_floor(iy);
+        T z0 = T.ext_floor(iz);
         T cx[4];
         T cy[4];
         T dcx[4];
@@ -502,7 +505,7 @@ void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushCo
         }
         for (int c = 0; c < g.c; c++)
         {
-            T* plane = input + (n * g.c + c) * inputs;
+            Elements<T> plane = input.offset((n * g.c + c) * inputs);
             T go = grad_output[(n * g.c + c) * outputs + o];
             if (INTERPOLATION == 2)
             {
@@ -553,7 +556,7 @@ void gridSampleKernel<T : __BuiltinFloatingPointType>(uint3 gi, GridSamplePushCo
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void grid_sample_main<T : __BuiltinFloatingPointType>(
+void grid_sample_main<T : IReal>(
     uint3 gi : SV_DispatchThreadID,
     uniform GridSamplePushConstants pcs)
 {

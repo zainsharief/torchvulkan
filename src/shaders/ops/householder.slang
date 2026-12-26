@@ -1,5 +1,7 @@
 module householder;
 
+import core.real;
+
 [[vk::constant_id(0)]] public const uint MODE = 0;
 [[vk::constant_id(1)]] public const uint LEFT = 1;
 [[vk::constant_id(2)]] public const uint TRANSPOSE = 0;
@@ -18,13 +20,13 @@ public struct HouseholderPushConstants
 }
 
 // LAPACK's dgeqr2
-void geqrf<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushConstants pcs)
+void geqrf<T : IReal>(uint b, uint lane, HouseholderPushConstants pcs)
 {
     int m = int(pcs.m);
     int n = int(pcs.n);
     int k = int(pcs.k);
-    T* a = (T*)pcs.a + int64_t(b) * m * n;
-    T* tau = (T*)pcs.tau + int64_t(b) * k;
+    Elements<T> a = Elements<T>(pcs.a, int64_t(b) * m * n);
+    Elements<T> tau = Elements<T>(pcs.tau, int64_t(b) * k);
 
     for (int j = 0; j < k; j++)
     {
@@ -33,11 +35,11 @@ void geqrf<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushCon
             T alpha = a[j * n + j];
             T xnorm = T(0);
             for (int i = j + 1; i < m; i++) xnorm += a[i * n + j] * a[i * n + j];
-            xnorm = sqrt(xnorm);
+            xnorm = T.ext_sqrt(xnorm);
             T t = T(0);
             if (xnorm != T(0))
             {
-                T norm = sqrt(alpha * alpha + xnorm * xnorm);
+                T norm = T.ext_sqrt(alpha * alpha + xnorm * xnorm);
                 T beta = (alpha >= T(0)) ? -norm : norm;
                 // tau is stored before a[j][j] is overwritten: MoltenVK's translation can re-read alpha at its use
                 t = (beta - alpha) / beta;
@@ -71,13 +73,13 @@ void geqrf<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushCon
 }
 
 // LAPACK's dorg2r
-void orgqr<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushConstants pcs)
+void orgqr<T : IReal>(uint b, uint lane, HouseholderPushConstants pcs)
 {
     int m = int(pcs.m);
     int n = int(pcs.n);
     int k = int(pcs.k);
-    T* a = (T*)pcs.a + int64_t(b) * m * n;
-    T* tau = (T*)pcs.tau + int64_t(b) * k;
+    Elements<T> a = Elements<T>(pcs.a, int64_t(b) * m * n);
+    Elements<T> tau = Elements<T>(pcs.tau, int64_t(b) * k);
 
     for (int idx = int(lane); idx < m * (n - k); idx += int(WG_x))
     {
@@ -115,16 +117,16 @@ void orgqr<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushCon
 }
 
 // LAPACK's dorm2r
-void ormqr<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushConstants pcs)
+void ormqr<T : IReal>(uint b, uint lane, HouseholderPushConstants pcs)
 {
     int n = int(pcs.n);
     int k = int(pcs.k);
     int cm = int(pcs.cm);
     int cn = int(pcs.cn);
     int rows = (LEFT != 0) ? cm : cn;
-    T* a = (T*)pcs.a + int64_t(b) * pcs.m * n;
-    T* tau = (T*)pcs.tau + int64_t(b) * k;
-    T* c = (T*)pcs.c + int64_t(b) * cm * cn;
+    Elements<T> a = Elements<T>(pcs.a, int64_t(b) * pcs.m * n);
+    Elements<T> tau = Elements<T>(pcs.tau, int64_t(b) * k);
+    Elements<T> c = Elements<T>(pcs.c, int64_t(b) * cm * cn);
 
     // Q C applies H(k) first and Q^T C applies H(1) first; from the right the order flips
     bool forward = (LEFT != 0) == (TRANSPOSE != 0);
@@ -159,7 +161,7 @@ void ormqr<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushCon
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void householder_main<T : __BuiltinFloatingPointType>(
+void householder_main<T : IReal>(
     uint3 group : SV_GroupID,
     uint3 thread : SV_GroupThreadID,
     uniform HouseholderPushConstants pcs)

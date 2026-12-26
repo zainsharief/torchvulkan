@@ -158,6 +158,29 @@ void dispatch_lu_shader(const at::Tensor& a, const at::Tensor& pivots)
     });
 }
 
+void dispatch_pivot_permutation_shader(const at::Tensor& pivots, const at::Tensor& out)
+{
+    DeviceContext* device = get_device_context(out);
+    uint32_t workgroupSizeX = get_dtype_workgroup_size(at::kLong, 1, device);
+    uint64_t count = static_cast<uint64_t>(out.numel());
+
+    kernels::PivotPermutation::Spec spec{
+        .WG_x = workgroupSizeX,
+    };
+
+    Bindings io;
+    kernels::PivotPermutation::Push push{
+        .pivots = io.read(pivots),
+        .out = io.write(out),
+        .count = count,
+        .k = static_cast<uint32_t>(pivots.size(1)),
+        .m = static_cast<uint32_t>(out.size(1)),
+    };
+
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::PIVOT_PERMUTATION, at::kLong}, device->default_subgroup_size, spec, push, io,
+        get_group_count(count, workgroupSizeX), 1, 1);
+}
+
 void dispatch_triangular_solve_shader(const at::Tensor& a, const at::Tensor& x, bool upper, bool unit)
 {
     uint64_t count = static_cast<uint64_t>(x.size(0) * x.size(2));
@@ -182,6 +205,29 @@ void dispatch_triangular_solve_shader(const at::Tensor& a, const at::Tensor& x, 
 
     dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::TRIANGULAR_SOLVE, x.scalar_type()}, device->default_subgroup_size, spec, push, io,
         get_group_count(count, workgroupSizeX), 1, 1);
+}
+
+// emulated float64 factors and solves in blocks: the updates between them are matmuls, whose fixed-point kernel is many
+// times faster than the softfloat these kernels run on
+const int64_t LINALG_BLOCK = 32;
+
+// each caller's cutoff, in blocks, is where blocking measured faster
+bool blocks_linalg(const at::Tensor& a, int64_t n, int64_t cutoff)
+{
+    return n > cutoff * LINALG_BLOCK && a.scalar_type() == at::kDouble &&
+        get_device_context(a)->dtype_mode[static_cast<size_t>(at::kDouble)] == torchvulkan::DtypeMode::EMULATED;
+}
+
+// rows [i, i + m) and columns [j, j + n) of each matrix
+at::Tensor block_of(const at::Tensor& a, int64_t i, int64_t m, int64_t j, int64_t n) { return a.narrow(1, i, m).narrow(2, j, n); }
+
+// a copy the kernels can work in: contiguous() can return a itself
+at::Tensor packed(const at::Tensor& a) { return a.clone(at::MemoryFormat::Contiguous); }
+
+// c -= a b
+void subtract_product(const at::Tensor& c, const at::Tensor& a, const at::Tensor& b)
+{
+    if (c.numel() > 0) c.copy_(at::baddbmm(c, a, b, 1, -1));
 }
 
 void dispatch_householder_shader(HouseholderMode mode, const at::Tensor& a, const at::Tensor& tau, const at::Tensor& c, bool left, bool transpose)
@@ -313,6 +359,41 @@ void dispatch_eig_shader(const at::Tensor& h, const at::Tensor& v, const at::Ten
     });
 }
 
+void blocked_triangular_solve(const at::Tensor& a, const at::Tensor& x, bool upper, bool unit)
+{
+    int64_t n = a.size(1);
+    for (int64_t done = 0; done < n; done += LINALG_BLOCK) {
+        int64_t size = std::min(LINALG_BLOCK, n - done), rest = n - done - size;
+        int64_t j = upper ? rest : done;
+        at::Tensor solved = packed(x.narrow(1, j, size));
+        dispatch_triangular_solve_shader(packed(block_of(a, j, size, j, size)), solved, upper, unit);
+        x.narrow(1, j, size).copy_(solved);
+        int64_t next = upper ? 0 : j + size;
+        subtract_product(x.narrow(1, next, rest), block_of(a, next, rest, j, size), solved);
+    }
+}
+
+// LAPACK's dpotrf, right-looking
+void blocked_cholesky(const at::Tensor& a, const at::Tensor& info)
+{
+    int64_t n = a.size(1);
+    for (int64_t j = 0; j < n; j += LINALG_BLOCK) {
+        int64_t size = std::min(LINALG_BLOCK, n - j), rest = n - j - size;
+        at::Tensor diagonal = packed(block_of(a, j, size, j, size));
+        at::Tensor failed = at::zeros_like(info);
+        dispatch_cholesky_shader(diagonal, failed);
+        info.copy_(at::where(at::logical_and(at::eq(info, 0), at::ne(failed, 0)), at::add(failed, j), info));
+        block_of(a, j, size, j, size).copy_(diagonal);
+        if (rest == 0) return;
+        // L21 = A21 L11^-T, solved as its transpose
+        at::Tensor below = packed(block_of(a, j + size, rest, j, size).mT());
+        dispatch_triangular_solve_shader(diagonal, below, /*upper=*/false, /*unit=*/false);
+        block_of(a, j + size, rest, j, size).copy_(below.mT());
+        block_of(a, j, size, j + size, rest).zero_();
+        subtract_product(block_of(a, j + size, rest, j + size, rest), below.mT(), below);
+    }
+}
+
 std::tuple<at::Tensor, at::Tensor> broadcast_batches(const at::Tensor& A, const at::Tensor& B)
 {
     std::vector<int64_t> batch = at::infer_size(A.sizes().slice(0, A.dim() - 2), B.sizes().slice(0, B.dim() - 2));
@@ -352,7 +433,8 @@ at::Tensor solve_triangular_left(const at::Tensor& A, const at::Tensor& B, bool 
     std::vector<int64_t> out_shape = b.sizes().vec();
     at::Tensor a_batched = batched_copy(a, dtype);
     at::Tensor x = batched_copy(b, dtype);
-    dispatch_triangular_solve_shader(a_batched, x, upper, unit);
+    if (blocks_linalg(a_batched, a_batched.size(1), 1)) blocked_triangular_solve(a_batched, x, upper, unit);
+    else dispatch_triangular_solve_shader(a_batched, x, upper, unit);
     return x.view(out_shape).to(B.scalar_type());
 }
 
@@ -363,17 +445,32 @@ at::Tensor permutation_from_pivots(const at::Tensor& pivots, int64_t m)
     int64_t k = pivots.size(-1);
     int64_t batches = 1;
     for (int64_t s : batch) batches *= s;
-    at::Tensor perm = at::arange(m, pivots.options().dtype(at::kLong)).repeat({batches, 1});
-    at::Tensor piv = at::sub(pivots.reshape({batches, k}).to(at::kLong), 1);
-    for (int64_t i = 0; i < k; i++) {
-        at::Tensor j = piv.narrow(1, i, 1);
-        at::Tensor at_i = perm.narrow(1, i, 1).clone();
-        at::Tensor at_j = at::gather(perm, 1, j);
-        perm.narrow(1, i, 1).copy_(at_j);
-        perm.scatter_(1, j, at_i);
-    }
     batch.push_back(m);
+    at::Tensor perm = at::empty({batches, m}, pivots.options().dtype(at::kLong));
+    if (k == 0) return at::arange(m, perm.options()).expand(batch).contiguous();
+    if (perm.numel() > 0) dispatch_pivot_permutation_shader(pivots.to(at::kInt).reshape({batches, k}).contiguous(), perm);
     return perm.view(batch);
+}
+
+// LAPACK's dgetrf, right-looking
+void blocked_lu(const at::Tensor& a, const at::Tensor& pivots)
+{
+    int64_t m = a.size(1), n = a.size(2), k = std::min(m, n);
+    for (int64_t j = 0; j < k; j += LINALG_BLOCK) {
+        int64_t size = std::min(LINALG_BLOCK, k - j), below = m - j - size, right = n - j - size;
+        at::Tensor panel = packed(block_of(a, j, m - j, j, size));
+        at::Tensor swaps = at::empty({a.size(0), size}, pivots.options());
+        dispatch_lu_shader(panel, swaps);
+        pivots.narrow(1, j, size).copy_(at::add(swaps, j));
+        at::Tensor rows = a.narrow(1, j, m - j);
+        rows.copy_(at::gather(rows, 1, permutation_from_pivots(swaps, m - j).unsqueeze(2).expand(rows.sizes())));
+        block_of(a, j, m - j, j, size).copy_(panel);
+        if (right == 0) continue;
+        at::Tensor u = packed(block_of(a, j, size, j + size, right));
+        dispatch_triangular_solve_shader(packed(panel.narrow(1, 0, size)), u, /*upper=*/false, /*unit=*/true);
+        block_of(a, j, size, j + size, right).copy_(u);
+        subtract_product(block_of(a, j + size, below, j + size, right), panel.narrow(1, size, below), u);
+    }
 }
 
 // LU one column per step on the real and imaginary planes (real input uses the real one), with LAPACK's getrf pivoting
@@ -434,7 +531,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> lu_factor_impl(const at::Tensor& 
     at::Tensor pivots = at::empty({lu.size(0), k}, A.options().dtype(at::kInt));
     at::Tensor info = at::zeros({lu.size(0)}, A.options().dtype(at::kInt));
     if (lu.numel() > 0) {
-        dispatch_lu_shader(lu, pivots);
+        if (blocks_linalg(lu, k, 4)) blocked_lu(lu, pivots);
+        else dispatch_lu_shader(lu, pivots);
         // LAPACK's info is the first zero pivot
         at::Tensor zero = at::eq(at::diagonal(lu, 0, -2, -1), 0);
         at::Tensor first = at::add(at::argmax(zero.to(at::kInt), -1), 1);
@@ -661,7 +759,10 @@ std::tuple<at::Tensor, at::Tensor> cholesky_impl(const at::Tensor& A, bool upper
     std::vector<int64_t> batch = batch_shape(A);
     at::Tensor l = batched_copy(A, dtype);
     at::Tensor info = at::zeros({l.size(0)}, A.options().dtype(at::kInt));
-    if (l.numel() > 0) dispatch_cholesky_shader(l, info);
+    if (l.numel() > 0) {
+        if (blocks_linalg(l, l.size(1), 2)) blocked_cholesky(l, info);
+        else dispatch_cholesky_shader(l, info);
+    }
     at::Tensor L = l.view(A.sizes()).to(A.scalar_type());
     if (upper) L = L.mT().contiguous();
     return std::make_tuple(L, info.view(batch));
@@ -789,6 +890,47 @@ at::Tensor complex_householder_product(const at::Tensor& reflectors, const at::T
     return q;
 }
 
+// c = H c, or H^T c, for the block of reflectors H = I - V T V^T. T^-1 is the strict upper triangle of V^T V with 1 / tau on
+// the diagonal; a reflector with tau = 0 is the identity, so its v is zeroed
+void apply_block_reflector(const at::Tensor& reflectors, const at::Tensor& tau, const at::Tensor& c, bool transpose)
+{
+    int64_t m = reflectors.size(1), size = reflectors.size(2);
+    at::Tensor used = at::ne(tau, 0);
+    at::Tensor v = at::add(at::tril(reflectors, -1), at::eye(m, size, reflectors.options()));
+    v = at::mul(v, used.unsqueeze(1));
+    at::Tensor diagonal = at::where(used, at::reciprocal(tau), at::ones_like(tau));
+    at::Tensor inverse = at::add(at::triu(at::matmul(v.mT(), v), 1), at::diag_embed(diagonal));
+    at::Tensor w = packed(at::matmul(v.mT(), c));
+    dispatch_triangular_solve_shader(packed(transpose ? inverse.mT() : inverse), w, /*upper=*/!transpose, /*unit=*/false);
+    subtract_product(c, v, w);
+}
+
+// Q c, or Q^T c
+void blocked_apply_reflectors(const at::Tensor& a, const at::Tensor& tau, const at::Tensor& c, bool transpose)
+{
+    int64_t m = a.size(1), k = tau.size(1), blocks = (k + LINALG_BLOCK - 1) / LINALG_BLOCK;
+    for (int64_t step = 0; step < blocks; step++) {
+        int64_t j = (transpose ? step : blocks - 1 - step) * LINALG_BLOCK;
+        int64_t size = std::min(LINALG_BLOCK, k - j);
+        apply_block_reflector(block_of(a, j, m - j, j, size), tau.narrow(1, j, size), c.narrow(1, j, m - j), transpose);
+    }
+}
+
+// LAPACK's dgeqrf
+void blocked_geqrf(const at::Tensor& a, const at::Tensor& tau)
+{
+    int64_t m = a.size(1), n = a.size(2), k = tau.size(1);
+    for (int64_t j = 0; j < k; j += LINALG_BLOCK) {
+        int64_t size = std::min(LINALG_BLOCK, k - j), right = n - j - size;
+        at::Tensor panel = packed(block_of(a, j, m - j, j, size));
+        at::Tensor t = at::zeros({a.size(0), size}, tau.options());
+        dispatch_householder_shader(HouseholderMode::GEQRF, panel, t, at::Tensor(), true, false);
+        block_of(a, j, m - j, j, size).copy_(panel);
+        tau.narrow(1, j, size).copy_(t);
+        if (right > 0) apply_block_reflector(panel, t, block_of(a, j, m - j, j + size, right), /*transpose=*/true);
+    }
+}
+
 std::tuple<at::Tensor, at::Tensor> geqrf_impl(const at::Tensor& A)
 {
     TORCH_CHECK(A.dim() >= 2, "torch.geqrf: input must have at least 2 dimensions.");
@@ -798,7 +940,10 @@ std::tuple<at::Tensor, at::Tensor> geqrf_impl(const at::Tensor& A)
     std::vector<int64_t> batch = batch_shape(A);
     at::Tensor qr = batched_copy(A, dtype);
     at::Tensor tau = at::zeros({qr.size(0), k}, qr.options());
-    if (qr.numel() > 0 && k > 0) dispatch_householder_shader(HouseholderMode::GEQRF, qr, tau, at::Tensor(), true, false);
+    if (qr.numel() > 0 && k > 0) {
+        if (blocks_linalg(qr, k, 8)) blocked_geqrf(qr, tau);
+        else dispatch_householder_shader(HouseholderMode::GEQRF, qr, tau, at::Tensor(), true, false);
+    }
     std::vector<int64_t> tau_shape = batch;
     tau_shape.push_back(k);
     return std::make_tuple(qr.view(A.sizes()).to(A.scalar_type()), tau.view(tau_shape).to(A.scalar_type()));
@@ -822,7 +967,13 @@ at::Tensor orgqr_impl(const at::Tensor& input, const at::Tensor& tau)
     at::Tensor q = batched_copy(input, dtype);
     at::Tensor t = tau.to(dtype).reshape({q.size(0), tau.size(-1)}).contiguous();
     if (t.size(1) == 0) return at::eye(input.size(-2), input.size(-1), input.options()).expand(input.sizes()).contiguous();
-    if (q.numel() > 0) dispatch_householder_shader(HouseholderMode::ORGQR, q, t, at::Tensor(), true, false);
+    if (q.numel() > 0 && blocks_linalg(q, t.size(1), 2)) {
+        at::Tensor product = at::eye(q.size(1), q.size(2), q.options()).expand(q.sizes()).contiguous();
+        blocked_apply_reflectors(q, t, product, /*transpose=*/false);
+        q = product;
+    } else if (q.numel() > 0) {
+        dispatch_householder_shader(HouseholderMode::ORGQR, q, t, at::Tensor(), true, false);
+    }
     return q.view(input.sizes()).to(input.scalar_type());
 }
 
@@ -872,7 +1023,11 @@ at::Tensor ormqr_vulkan(const at::Tensor& input, const at::Tensor& tau, const at
     at::Tensor a = batched_copy(input.expand(with_matrix(batch_shape(other), input.size(-2), input.size(-1))), dtype);
     at::Tensor t = tau.to(dtype).unsqueeze(-2).expand(with_matrix(batch_shape(other), 1, tau.size(-1))).reshape({batches, tau.size(-1)}).contiguous();
     at::Tensor c = batched_copy(other, dtype);
-    if (c.numel() > 0 && t.size(1) > 0) dispatch_householder_shader(HouseholderMode::ORMQR, a, t, c, left, transpose);
+    if (c.numel() > 0 && t.size(1) > 0) {
+        // C Q = (Q^T C^T)^T
+        if (blocks_linalg(a, t.size(1), 2)) blocked_apply_reflectors(a, t, left ? c : c.mT(), left == transpose);
+        else dispatch_householder_shader(HouseholderMode::ORMQR, a, t, c, left, transpose);
+    }
     return column_major(c.view(other.sizes()).to(other.scalar_type()));
 }
 

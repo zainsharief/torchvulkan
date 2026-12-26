@@ -1,7 +1,7 @@
 module resample;
 
 import core.indexing;
-import core.dtype;
+import core.real;
 
 [[vk::constant_id(0)]] public const uint MODE = 0;
 [[vk::constant_id(1)]] public const uint BACKWARD = 0;
@@ -22,39 +22,41 @@ public struct ResamplePushConstants<T : ITorchVulkan>
 }
 
 // a whole-valued T is exact in float32 at index sizes, which bridges the generic conversion to int
-int truncToInt<T : __BuiltinFloatingPointType>(T x) { return int(trunc(x).toFloat()); }
-int floorToInt<T : __BuiltinFloatingPointType>(T x) { return int(floor(x).toFloat()); }
+int truncToInt<T : IReal>(T x) { return int(T.ext_trunc(x).toF32()); }
+int floorToInt<T : IReal>(T x) { return int(T.ext_floor(x).toF32()); }
 
 // trunc(x + 0.5) with the half added exactly, as the CPU's double arithmetic does
-int truncHalfUp<T : __BuiltinFloatingPointType>(T x)
+int truncHalfUp<T : IReal>(T x)
 {
     if (x < T(0)) return truncToInt<T>(x + T(0.5));
-    T whole = trunc(x);
+    T whole = T.ext_trunc(x);
     return truncToInt<T>(whole) + ((x - whole >= T(0.5)) ? 1 : 0);
 }
 
 // (d + 0.5) * scale rounded once, as the CPU's double: the sum's rounding error is carried through a fused multiply-add
-T halfShiftedProduct<T : __BuiltinFloatingPointType>(T d, T scale)
+T halfShiftedProduct<T : IReal>(T d, T scale)
 {
-    if (sizeof(T) == 8) return (d + T(0.5)) * scale;
-    T hi = d + T(0.5);
-    T lo = (abs(d) >= T(0.5)) ? (T(0.5) - (hi - d)) : (d - (hi - T(0.5)));
-    return fma(hi, scale, lo * scale);
+    if (T.isFloat64()) return (d + T(0.5)) * scale;
+    float x = d.toF32();
+    float s = scale.toF32();
+    float hi = x + 0.5;
+    float lo = (abs(x) >= 0.5) ? (0.5 - (hi - x)) : (x - (hi - 0.5));
+    return T(fma(hi, s, lo * s));
 }
 
-T cubicConvolution1<T : __BuiltinFloatingPointType>(T x, T a) { return ((a + T(2)) * x - (a + T(3))) * x * x + T(1); }
-T cubicConvolution2<T : __BuiltinFloatingPointType>(T x, T a) { return ((a * x - T(5) * a) * x + T(8) * a) * x - T(4) * a; }
+T cubicConvolution1<T : IReal>(T x, T a) { return ((a + T(2)) * x - (a + T(3))) * x * x + T(1); }
+T cubicConvolution2<T : IReal>(T x, T a) { return ((a * x - T(5) * a) * x + T(8) * a) * x - T(4) * a; }
 
-T sourceIndex<T : __BuiltinFloatingPointType>(T scale, int o, bool cubic)
+T sourceIndex<T : IReal>(T scale, int o, bool cubic)
 {
     if (ALIGN_CORNERS != 0) return scale * T(o);
     T src = scale * (T(o) + T(0.5)) - T(0.5);
     return (!cubic && src < T(0)) ? T(0) : src;
 }
 
-T aaFilter<T : __BuiltinFloatingPointType>(T x)
+T aaFilter<T : IReal>(T x)
 {
-    x = abs(x);
+    x = T.ext_abs(x);
     if (MODE == 4) return x < T(1) ? T(1) - x : T(0);
     if (MODE == 6)
     {
@@ -62,14 +64,14 @@ T aaFilter<T : __BuiltinFloatingPointType>(T x)
         if (x >= T(3)) return T(0);
         if (x == T(0)) return T(1);
         T px = T(3.14159265358979) * x;
-        return T(3) * sin(px) * sin(px / T(3)) / (px * px);
+        return T(3) * T.realSin(px) * T.realSin(px / T(3)) / (px * px);
     }
     if (x < T(1)) return cubicConvolution1<T>(x, T(-0.5));
     if (x < T(2)) return cubicConvolution2<T>(x, T(-0.5));
     return T(0);
 }
 
-struct Taps<T : __BuiltinFloatingPointType>
+struct Taps<T : IReal>
 {
     int count;
     int first;
@@ -116,7 +118,7 @@ struct Taps<T : __BuiltinFloatingPointType>
     int highest() { return index(count - 1); }
 }
 
-Taps<T> computeTaps<T : __BuiltinFloatingPointType>(int o, int in_length, int out_length, T scale, T support)
+Taps<T> computeTaps<T : IReal>(int o, int in_length, int out_length, T scale, T support)
 {
     Taps<T> taps;
     taps.in_length = in_length;
@@ -143,7 +145,7 @@ Taps<T> computeTaps<T : __BuiltinFloatingPointType>(int o, int in_length, int ou
         {
             T real = sourceIndex<T>(scale, o, false);
             taps.first = min(floorToInt<T>(real), in_length - 1);
-            taps.t = min(max(real - T(taps.first), T(0)), T(1));
+            taps.t = T.realMin(T.realMax(real - T(taps.first), T(0)), T(1));
         }
     }
     else if (MODE == 3)
@@ -151,7 +153,7 @@ Taps<T> computeTaps<T : __BuiltinFloatingPointType>(int o, int in_length, int ou
         T real = sourceIndex<T>(scale, o, true);
         taps.count = 4;
         taps.first = min(floorToInt<T>(real), in_length - 1);
-        taps.t = min(max(real - T(taps.first), T(0)), T(1));
+        taps.t = T.realMin(T.realMax(real - T(taps.first), T(0)), T(1));
     }
     else
     {
@@ -164,15 +166,15 @@ Taps<T> computeTaps<T : __BuiltinFloatingPointType>(int o, int in_length, int ou
     return taps;
 }
 
-void resampleKernel<T : __BuiltinFloatingPointType & ITorchVulkan>(uint3 gi, ResamplePushConstants<T> pcs)
+void resampleKernel<T : IReal>(uint3 gi, ResamplePushConstants<T> pcs)
 {
     uint64_t idx = uint64_t(flat_thread(gi, WG_x));
     if (idx >= pcs.count) return;
     T scale = T.fromPushScalar(pcs.scale);
     T support = T.fromPushScalar(pcs.support);
 
-    T* input = (T*)pcs.input;
-    T* output = (T*)pcs.output;
+    Elements<T> input = Elements<T>(pcs.input, 0);
+    Elements<T> output = Elements<T>(pcs.output, 0);
     int in_length = int(pcs.in_length);
     int out_length = int(pcs.out_length);
     uint64_t inner = uint64_t(pcs.inner);
@@ -229,7 +231,7 @@ void resampleKernel<T : __BuiltinFloatingPointType & ITorchVulkan>(uint3 gi, Res
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void resample_main<T : __BuiltinFloatingPointType & ITorchVulkan>(
+void resample_main<T : IReal>(
     uint3 gi : SV_DispatchThreadID,
     uniform ResamplePushConstants<T> pcs)
 {

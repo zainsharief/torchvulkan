@@ -115,7 +115,7 @@ public struct BernoulliTensorOp<T : IRandomDtype> : IRandomOp<T>
     public static T sample(inout RandomStream<T.Real> stream, RandomPushConstants pcs, uint element)
     {
         typealias R = T.Real;
-        R p = ((R*)pcs.probs)[element];
+        R p = R.load(pcs.probs, element);
         return castValue<R, T>(stream.uniform() < p ? R(1) : R(0));
     }
 }

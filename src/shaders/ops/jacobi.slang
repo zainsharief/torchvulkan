@@ -1,5 +1,7 @@
 module jacobi;
 
+import core.real;
+
 [[vk::constant_id(0)]] public const uint MODE = 0;
 [[vk::constant_id(1)]] public const uint WG_x = 0;
 [[vk::constant_id(2)]] public const uint COMPLEX = 0;
@@ -16,7 +18,7 @@ public struct JacobiPushConstants
     public uint pairs;
 }
 
-T epsilon<T : __BuiltinFloatingPointType>() { return (sizeof(T) == 8) ? T(2.220446049250313e-16) : T(1.1920928955078125e-07); }
+T epsilon<T : IReal>() { return T.isFloat64() ? T(2.220446049250313e-16) : T(1.1920928955078125e-07); }
 
 void roundPair(int round, int i, int players, out int p, out int q)
 {
@@ -28,7 +30,7 @@ void roundPair(int round, int i, int players, out int p, out int q)
 }
 
 // (cos, sin) of the phase of x^H y, which a complex rotation divides out of y
-bool computeRotation<T : __BuiltinFloatingPointType>(T* a, int m, int n, int p, int q, out T c, out T s, out T phase_re, out T phase_im)
+bool computeRotation<T : IReal>(Elements<T> a, int m, int n, int p, int q, out T c, out T s, out T phase_re, out T phase_im)
 {
     c = T(1);
     s = T(0);
@@ -53,8 +55,8 @@ bool computeRotation<T : __BuiltinFloatingPointType>(T* a, int m, int n, int p, 
             dot_re += xr * yr + xm * ym;
             dot_im += xr * ym - xm * yr;
         }
-        apq = sqrt(dot_re * dot_re + dot_im * dot_im);
-        if (apq == T(0) || apq <= epsilon<T>() * sqrt(app * aqq)) return false;
+        apq = T.ext_sqrt(dot_re * dot_re + dot_im * dot_im);
+        if (apq == T(0) || apq <= epsilon<T>() * T.ext_sqrt(app * aqq)) return false;
         phase_re = dot_re / apq;
         phase_im = dot_im / apq;
     }
@@ -71,23 +73,23 @@ bool computeRotation<T : __BuiltinFloatingPointType>(T* a, int m, int n, int p, 
             aqq += y * y;
             apq += x * y;
         }
-        if (apq == T(0) || abs(apq) <= epsilon<T>() * sqrt(app * aqq)) return false;
+        if (apq == T(0) || T.ext_abs(apq) <= epsilon<T>() * T.ext_sqrt(app * aqq)) return false;
     }
     else
     {
         app = a[p * n + p];
         aqq = a[q * n + q];
         apq = a[p * n + q];
-        if (apq == T(0) || abs(apq) <= epsilon<T>() * sqrt(abs(app) * abs(aqq)) * T(0.5)) return false;
+        if (apq == T(0) || T.ext_abs(apq) <= epsilon<T>() * T.ext_sqrt(T.ext_abs(app) * T.ext_abs(aqq)) * T(0.5)) return false;
     }
     T zeta = (aqq - app) / (T(2) * apq);
-    T t = ((zeta >= T(0)) ? T(1) : T(-1)) / (abs(zeta) + sqrt(T(1) + zeta * zeta));
-    c = T(1) / sqrt(T(1) + t * t);
+    T t = ((zeta >= T(0)) ? T(1) : T(-1)) / (T.ext_abs(zeta) + T.ext_sqrt(T(1) + zeta * zeta));
+    c = T(1) / T.ext_sqrt(T(1) + t * t);
     s = c * t;
     return true;
 }
 
-void applyRotations<T : __BuiltinFloatingPointType>(T* data, T* rotations, uint lane, int pairs, int round, int players, int length, int line_stride,
+void applyRotations<T : IReal>(Elements<T> data, Elements<T> rotations, uint lane, int pairs, int round, int players, int length, int line_stride,
     int element_stride, int n)
 {
     int items = pairs * length;
@@ -155,7 +157,7 @@ void applyRotations<T : __BuiltinFloatingPointType>(T* data, T* rotations, uint 
     }
 }
 
-void jacobiKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, JacobiPushConstants pcs)
+void jacobiKernel<T : IReal>(uint b, uint lane, JacobiPushConstants pcs)
 {
     static groupshared int rotated;
     int m = int(pcs.m);
@@ -163,9 +165,9 @@ void jacobiKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, JacobiPushC
     int pairs = int(pcs.pairs);
     int players = pairs * 2;
     int width = (COMPLEX != 0) ? 2 : 1;
-    T* a = (T*)pcs.a + int64_t(b) * m * n * width;
-    T* v = (T*)pcs.v + int64_t(b) * n * n * width;
-    T* rotations = (T*)pcs.rotations + int64_t(b) * pairs * 4;
+    Elements<T> a = Elements<T>(pcs.a, int64_t(b) * m * n * width);
+    Elements<T> v = Elements<T>(pcs.v, int64_t(b) * n * n * width);
+    Elements<T> rotations = Elements<T>(pcs.rotations, int64_t(b) * pairs * 4);
 
     for (int idx = int(lane); idx < n * n * width; idx += int(WG_x)) v[idx] = (idx / width / n == idx / width % n && idx % width == 0) ? T(1) : T(0);
     AllMemoryBarrierWithGroupSync();
@@ -213,7 +215,7 @@ void jacobiKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, JacobiPushC
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void jacobi_main<T : __BuiltinFloatingPointType>(
+void jacobi_main<T : IReal>(
     uint3 group : SV_GroupID,
     uint3 thread : SV_GroupThreadID,
     uniform JacobiPushConstants pcs)
