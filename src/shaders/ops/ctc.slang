@@ -1,6 +1,7 @@
 module ctc;
 
 import core.indexing;
+import core.dtype;
 
 [[vk::constant_id(0)]] public const uint MODE = 0;
 [[vk::constant_id(1)]] public const uint WG_x = 0;
@@ -34,14 +35,11 @@ int64_t targetPrime(CtcPushConstants pcs, int64_t b, int s)
 
 T negInf<T : __BuiltinFloatingPointType>() { return T(-1) / T(0); }
 
-T expOf<T : __BuiltinFloatingPointType>(T x) { if (sizeof(T) == 8) return T(exp(x.toFloat())); return exp(x); }
-T logOf<T : __BuiltinFloatingPointType>(T x) { if (sizeof(T) == 8) return T(log(x.toFloat())); return log(x); }
-
 T logSumExp3<T : __BuiltinFloatingPointType>(T a, T b, T c)
 {
     T m = max(max(a, b), c);
     if (m == negInf<T>()) m = T(0);
-    return logOf<T>(expOf<T>(a - m) + expOf<T>(b - m) + expOf<T>(c - m)) + m;
+    return T.ext_log(T.ext_exp(a - m) + T.ext_exp(b - m) + T.ext_exp(c - m)) + m;
 }
 
 T logProb<T : __BuiltinFloatingPointType>(CtcPushConstants pcs, int t, int64_t b, int64_t label)
@@ -102,7 +100,7 @@ void alphaKernel<T : __BuiltinFloatingPointType>(uint b_index, uint lane, CtcPus
     T l2 = last[2 * target_length - 1];
     T m = max(l1, l2);
     if (m == negInf<T>()) m = T(0);
-    nll[b] = -(logOf<T>(expOf<T>(l1 - m) + expOf<T>(l2 - m)) + m);
+    nll[b] = -(T.ext_log(T.ext_exp(l1 - m) + T.ext_exp(l2 - m)) + m);
 }
 
 void betaKernel<T : __BuiltinFloatingPointType>(uint b_index, uint lane, CtcPushConstants pcs)
@@ -182,13 +180,13 @@ void gradKernel<T : __BuiltinFloatingPointType>(uint64_t idx, CtcPushConstants p
             else
             {
                 T m = max(lcab, term);
-                lcab = logOf<T>(expOf<T>(lcab - m) + expOf<T>(term - m)) + m;
+                lcab = T.ext_log(T.ext_exp(lcab - m) + T.ext_exp(term - m)) + m;
             }
         }
     }
     T lp = logProb<T>(pcs, t, b, c);
     T gr = ((T*)pcs.grad_out)[b];
-    grad[idx] = (expOf<T>(lp) - expOf<T>(lcab + nll - lp)) * gr;
+    grad[idx] = (T.ext_exp(lp) - T.ext_exp(lcab + nll - lp)) * gr;
 }
 
 [shader("compute")]
