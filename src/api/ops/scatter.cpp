@@ -146,10 +146,11 @@ at::Tensor scatter_into(const at::Tensor& self, const at::Tensor& keys, const at
     }
     // a 16-byte element (complex128) copies as its two 8-byte halves: keys 2k and 2k + 1
     if (is_copy(mode) && c10::elementSize(dtype) == 16) {
-        at::Tensor halves = self.contiguous().reshape({-1}).view(at::kLong);
+        auto as_halves = [](const at::Tensor& t) { return at::view_as_real(t.contiguous().reshape({-1})).view(at::kLong).reshape({-1}); };
+        at::Tensor halves = as_halves(self);
         at::Tensor k = keys.reshape({-1}).to(at::kLong);
         at::Tensor pair_keys = at::stack({at::mul(k, 2), at::add(at::mul(k, 2), 1)}, 1).reshape({-1});
-        at::Tensor pair_values = src.to(dtype).contiguous().reshape({-1}).view(at::kLong);
+        at::Tensor pair_values = as_halves(src.to(dtype));
         at::Tensor result = scatter_into(halves, pair_keys, pair_values, mode, include_self, in_place && self.is_contiguous());
         if (in_place && self.is_contiguous()) return self;
         return result.view(dtype).view(self.sizes());

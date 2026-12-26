@@ -16,7 +16,7 @@ import core.indexing;
 public static const int NORM_SMEM_SIZE = 256;
 public static const uint PARAM_COLUMNS = 32;
 
-public struct NormPushConstants
+public struct NormPushConstants<T : ITorchVulkan>
 {
     public uint64_t x;
     public uint64_t dy;
@@ -29,11 +29,11 @@ public struct NormPushConstants
     public uint64_t running_var;
     public uint64_t grad_weight;
     public uint64_t grad_bias;
+    public T.Accum.PushScalar eps;
+    public T.Accum.PushScalar momentum;
     public uint outer;
     public uint channels;
     public uint inner;
-    public float eps;
-    public float momentum;
 }
 
 // statistics of float16 and bfloat16 are float32 (STATS_ACCUM), the others the input's dtype
@@ -62,7 +62,7 @@ T.Accum blockSum<T : ITorchVulkan>(T.Accum v, uint lane, __ref T.Accum smem[NORM
     return smem[0];
 }
 
-uint batchIndex(uint i, uint c, NormPushConstants pcs)
+uint batchIndex<T : ITorchVulkan>(uint i, uint c, NormPushConstants<T> pcs)
 {
     uint count = pcs.outer * pcs.inner;
     i = min(i, count - 1);
@@ -70,13 +70,13 @@ uint batchIndex(uint i, uint c, NormPushConstants pcs)
     return (n * pcs.channels + c) * pcs.inner + (i - n * pcs.inner);
 }
 
-void batchForward<T : ITorchVulkan>(uint c, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+void batchForward<T : ITorchVulkan>(uint c, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants<T> pcs)
 {
     typealias A = T.Accum;
     if (c >= pcs.channels) return;
 
     uint count = pcs.outer * pcs.inner;
-    A eps = A.castFromF32(pcs.eps);
+    A eps = A.fromPushScalar(pcs.eps);
 
     A mean, invstd;
     if (TRAINING == 1)
@@ -101,7 +101,7 @@ void batchForward<T : ITorchVulkan>(uint c, uint lane, __ref T.Accum smem[NORM_S
             storeStat<T>(pcs.rstd, c, invstd);
             if (UPDATE_RUNNING == 1)
             {
-                A m = A.castFromF32(pcs.momentum);
+                A m = A.fromPushScalar(pcs.momentum);
                 A keep = A.ext_one() - m;
                 A unbiased = var * n / (n - A.ext_one());
                 T.store(pcs.running_mean, c, T.fromAccum(keep * T.load(pcs.running_mean, c).toAccum() + m * mean));
@@ -127,7 +127,7 @@ void batchForward<T : ITorchVulkan>(uint c, uint lane, __ref T.Accum smem[NORM_S
     }
 }
 
-void batchBackward<T : ITorchVulkan>(uint c, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+void batchBackward<T : ITorchVulkan>(uint c, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants<T> pcs)
 {
     typealias A = T.Accum;
     if (c >= pcs.channels) return;
@@ -144,7 +144,7 @@ void batchBackward<T : ITorchVulkan>(uint c, uint lane, __ref T.Accum smem[NORM_
     else
     {
         mean = T.load(pcs.running_mean, c).toAccum();
-        invstd = A.ext_rsqrt(T.load(pcs.running_var, c).toAccum() + A.castFromF32(pcs.eps));
+        invstd = A.ext_rsqrt(T.load(pcs.running_var, c).toAccum() + A.fromPushScalar(pcs.eps));
     }
 
     A sum_dy = A.ext_zero();
@@ -184,7 +184,7 @@ void batchBackward<T : ITorchVulkan>(uint c, uint lane, __ref T.Accum smem[NORM_
     }
 }
 
-void rowForward<T : ITorchVulkan>(uint row, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+void rowForward<T : ITorchVulkan>(uint row, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants<T> pcs)
 {
     typealias A = T.Accum;
     if (row >= pcs.outer) return;
@@ -206,7 +206,7 @@ void rowForward<T : ITorchVulkan>(uint row, uint lane, __ref T.Accum smem[NORM_S
         A d = T.load(pcs.x, uint64_t(row) * size + min(j, size - 1)).toAccum() - mean;
         sq = sq + d * d;
     }
-    A rstd = A.ext_rsqrt(blockSum<T>(sq, lane, smem) / n + A.castFromF32(pcs.eps));
+    A rstd = A.ext_rsqrt(blockSum<T>(sq, lane, smem) / n + A.fromPushScalar(pcs.eps));
 
     if (lane == 0)
     {
@@ -224,7 +224,7 @@ void rowForward<T : ITorchVulkan>(uint row, uint lane, __ref T.Accum smem[NORM_S
     }
 }
 
-void rowBackwardInput<T : ITorchVulkan>(uint row, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+void rowBackwardInput<T : ITorchVulkan>(uint row, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants<T> pcs)
 {
     typealias A = T.Accum;
     if (row >= pcs.outer) return;
@@ -260,7 +260,7 @@ void rowBackwardInput<T : ITorchVulkan>(uint row, uint lane, __ref T.Accum smem[
     }
 }
 
-void rowBackwardParams<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+void rowBackwardParams<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants<T> pcs)
 {
     typealias A = T.Accum;
     uint size = pcs.channels;
@@ -303,7 +303,7 @@ void rowBackwardParams<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum sm
     }
 }
 
-public void dispatchNorm<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants pcs)
+public void dispatchNorm<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum smem[NORM_SMEM_SIZE], NormPushConstants<T> pcs)
 {
     switch (MODE)
     {
@@ -321,7 +321,7 @@ public void dispatchNorm<T : ITorchVulkan>(uint group, uint lane, __ref T.Accum 
 void norm_main<T : ITorchVulkan>(
     uint3 group_id : SV_GroupID,
     uint3 group_thread_id : SV_GroupThreadID,
-    uniform NormPushConstants pcs)
+    uniform NormPushConstants<T> pcs)
 {
     static groupshared T.Accum smem[NORM_SMEM_SIZE];
     dispatchNorm<T>(flat_group(group_id), group_thread_id.x, smem, pcs);

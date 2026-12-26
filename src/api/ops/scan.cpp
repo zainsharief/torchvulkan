@@ -15,6 +15,30 @@ namespace {
 
 enum class ScanOp { SUM = 0, PROD = 1, LOGADDEXP = 2 };
 
+// logaddexp's phase isn't reduced modulo 2 pi, so it depends on the grouping: the turns the CPU's left to right scan
+// has. Each step adds an angle to the running value's phase, or to the element's own where that one is larger
+at::Tensor sequential_phase(const torchvulkan::ComplexParts& x, const torchvulkan::ComplexParts& z, int64_t d)
+{
+    int64_t n = x.re.size(d);
+    std::vector<int64_t> pad_shape = z.re.sizes().vec();
+    pad_shape[d] = 1;
+    at::Tensor previous_re = at::cat({at::full(pad_shape, -std::numeric_limits<double>::infinity(), z.re.options()), z.re.narrow(d, 0, n - 1)}, d);
+    at::Tensor previous_im = at::cat({at::zeros(pad_shape, z.im.options()), z.im.narrow(d, 0, n - 1)}, d);
+    at::Tensor restart = at::ge(x.re, previous_re);
+    at::Tensor sign = at::where(restart, at::full({}, -1.0, x.re.options()), at::full({}, 1.0, x.re.options()));
+    at::Tensor step =
+        torchvulkan::complex_log1p(torchvulkan::complex_exp({at::neg(at::abs(at::sub(x.re, previous_re))), at::mul(sign, at::sub(x.im, previous_im))})).im;
+    step = at::where(at::isfinite(step), step, at::zeros_like(step));
+    at::Tensor total = at::cumsum(step, d);
+    std::vector<int64_t> position_shape(x.re.dim(), 1);
+    position_shape[d] = n;
+    at::Tensor position = at::arange(n, x.re.options().dtype(at::kLong)).view(position_shape).expand(x.re.sizes());
+    at::Tensor start = std::get<0>(at::cummax(at::where(restart, position, at::zeros_like(position)), d));
+    at::Tensor phase = at::add(at::gather(at::add(at::sub(x.im, total), step), d, start), total);
+    at::Tensor turns = at::round(at::div(at::sub(phase, z.im), 2 * M_PI));
+    return at::where(at::isfinite(turns), at::add(z.im, at::mul(turns, 2 * M_PI)), z.im);
+}
+
 // complex scans (ops/complex.cpp): a sum scans the (real, imag) pairs; a product or logcumsumexp combines
 // pairwise in log2(n) Hillis-Steele rounds
 at::Tensor complex_cumscan(const at::Tensor& x, int64_t d, ScanOp op)
@@ -31,6 +55,7 @@ at::Tensor complex_cumscan(const at::Tensor& x, int64_t d, ScanOp op)
             at::cat({at::zeros(pad_shape, z.im.options()), z.im.narrow(d, 0, n - offset)}, d)};
         z = op == ScanOp::PROD ? torchvulkan::complex_mul(z, shifted) : torchvulkan::complex_logaddexp(shifted, z);
     }
+    if (op == ScanOp::LOGADDEXP) z.im = sequential_phase(torchvulkan::complex_parts(x), z, d);
     return torchvulkan::complex_from(z, x.scalar_type());
 }
 

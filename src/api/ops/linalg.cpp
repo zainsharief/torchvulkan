@@ -57,6 +57,14 @@ at::ScalarType linalg_dtype(const at::Tensor& t, const char* name)
     return (t.scalar_type() == at::kDouble && can_dispatch(get_device_context(t), torchvulkan::Kernel::LU, at::kDouble)) ? at::kDouble : at::kFloat;
 }
 
+// linalg_dtype, with the complex types
+at::ScalarType ldl_dtype(const at::Tensor& t, const char* name)
+{
+    if (!t.is_complex()) return linalg_dtype(t, name);
+    return (t.scalar_type() == at::kComplexDouble && can_dispatch(get_device_context(t), torchvulkan::Kernel::LU, at::kDouble)) ? at::kComplexDouble
+                                                                                                                                : at::kComplexFloat;
+}
+
 void check_square(const at::Tensor& A, const char* name)
 {
     TORCH_CHECK(A.dim() >= 2, name, ": The input tensor A must have at least 2 dimensions.");
@@ -219,7 +227,7 @@ void dispatch_householder_shader(HouseholderMode mode, const at::Tensor& a, cons
     });
 }
 
-// a complex a and v (SVD only) go to the shader as (re, im) pairs
+// a complex a and v go to the shader as (re, im) pairs
 void dispatch_jacobi_shader(JacobiMode mode, const at::Tensor& a, const at::Tensor& v)
 {
     int64_t n = a.size(2);
@@ -908,7 +916,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> svd_impl(const at::Tensor& A, boo
 {
     TORCH_CHECK(A.dim() >= 2, "linalg.svd: The input tensor A must have at least 2 dimensions.");
     bool complex = A.is_complex();
-    at::ScalarType dtype = complex ? complex_compute_dtype(A.scalar_type()) : linalg_dtype(A, "linalg.svd");
+    at::ScalarType dtype = ldl_dtype(A, "linalg.svd");
     int64_t m = A.size(-2), n = A.size(-1), k = std::min(m, n);
     std::vector<int64_t> batch = batch_shape(A);
     // a wide matrix through its (conjugate) transpose, A^H = V S U^H
@@ -987,48 +995,24 @@ std::tuple<at::Tensor&, at::Tensor&> linalg_eigh_out_vulkan(const at::Tensor& A,
 {
     check_square(A, "linalg.eigh");
     TORCH_CHECK(uplo == "L" || uplo == "U" || uplo == "l" || uplo == "u", "Expected UPLO argument to be 'L' or 'U', but got ", uplo);
-    at::ScalarType dtype = A.is_complex() ? at::kFloat : linalg_dtype(A, "linalg.eigh");  // complex goes through its real embedding
+    at::ScalarType dtype = ldl_dtype(A, "linalg.eigh");
     int64_t n = A.size(-1);
     std::vector<int64_t> batch = batch_shape(A);
     bool lower = uplo == "L" || uplo == "l";
-    if (A.is_complex()) {
-        // the Hermitian matrix's real embedding is symmetric with every eigenvalue twice: every other eigenpair, its
-        // vector [x; y] read as x + iy
-        int64_t m = A.size(-1);
-        at::ScalarType dtype = A.scalar_type() == at::kComplexHalf ? at::kComplexFloat : A.scalar_type();
-        at::Tensor h = lower ? at::add(at::tril(A), at::tril(A, -1).mH()) : at::add(at::triu(A), at::triu(A, 1).mH());
-        torchvulkan::ComplexParts hp = torchvulkan::complex_parts(h.resolve_conj().to(dtype));
-        hp.im = at::sub(hp.im, at::diag_embed(at::diagonal(hp.im, 0, -2, -1)));  // a Hermitian diagonal is real (LAPACK ignores its imaginary part)
-        auto [w, vectors] = at::linalg_eigh(real_embedding(hp));
-        eigenvalues.copy_(w.slice(-1, 0, 2 * m, 2).to(c10::toRealValueType(A.scalar_type())));
-        if (compute_v) {
-            at::Tensor v = vectors.slice(-1, 0, 2 * m, 2);
-            eigenvectors.copy_(torchvulkan::complex_from({v.narrow(-2, 0, m), v.narrow(-2, m, m)}, dtype).to(A.scalar_type()));
-        } else {
-            eigenvectors.copy_(at::empty({0}, A.options()));
-        }
-        return std::forward_as_tuple(eigenvalues, eigenvectors);
-    }
-    at::Tensor symmetric = lower ? at::add(at::tril(A), at::tril(A, -1).mT()) : at::add(at::triu(A), at::triu(A, 1).mT());
+    at::Tensor symmetric = lower ? at::add(at::tril(A), at::tril(A, -1).mH()) : at::add(at::triu(A), at::triu(A, 1).mH());
 
     at::Tensor a = batched_copy(symmetric, dtype);
+    if (a.is_complex()) at::view_as_real(at::diagonal(a, 0, -2, -1)).select(-1, 1).zero_(); // as LAPACK, which ignores the diagonal's imaginary part
     at::Tensor v = at::empty({a.size(0), n, n}, a.options());
     if (a.numel() > 0) dispatch_jacobi_shader(JacobiMode::EIGH, a, v);
-    at::Tensor values = at::diagonal(a, 0, -2, -1);
+    at::Tensor values = at::real(at::diagonal(a, 0, -2, -1));
     auto [sorted, order] = at::sort(values, /*stable=*/true, -1, /*descending=*/false);
     std::vector<int64_t> value_shape = batch;
     value_shape.push_back(n);
-    eigenvalues.copy_(sorted.view(value_shape).to(A.scalar_type()));
+    eigenvalues.copy_(sorted.view(value_shape).to(c10::toRealValueType(A.scalar_type())));
     if (compute_v) eigenvectors.copy_(at::gather(v, 2, order.unsqueeze(1).expand({a.size(0), n, n})).view(A.sizes()).to(A.scalar_type()));
     else eigenvectors.copy_(at::empty({0}, A.options()));
     return std::forward_as_tuple(eigenvalues, eigenvectors);
-}
-
-// LAPACK's sytrf/hetrf take float, double and their complex types
-at::ScalarType ldl_dtype(const at::Tensor& t, const char* name)
-{
-    if (!t.is_complex()) return linalg_dtype(t, name);
-    return (t.scalar_type() == at::kComplexDouble && can_dispatch(get_device_context(t), torchvulkan::Kernel::LU, at::kDouble)) ? at::kComplexDouble : at::kComplexFloat;
 }
 
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> linalg_ldl_factor_ex_out_vulkan(
