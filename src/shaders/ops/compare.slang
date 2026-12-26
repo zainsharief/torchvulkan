@@ -58,10 +58,9 @@ public void baseCompareKernel<T : ITorchVulkan, B : ITorchVulkan, Op : ICompareO
     if (IS_CONTIG != 0)
     {
         if (idx * VEC_SIZE >= numel) return;
+        uint count = uint(min(uint64_t(VEC_SIZE), numel - idx * VEC_SIZE));
 
-
-        T va[VEC_SIZE];
-        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) va[k] = T.load(address_a, idx * VEC_SIZE + k);
+        T va[VEC_SIZE] = loadVec<T, VEC_SIZE>(address_a, idx * VEC_SIZE, count);
 
         T vb[VEC_SIZE];
         [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) vb[k] = scalar_value;
@@ -69,14 +68,12 @@ public void baseCompareKernel<T : ITorchVulkan, B : ITorchVulkan, Op : ICompareO
         // the second operand has no address when it is a scalar, so it is only read when it exists
         if (USE_SCALAR == 0)
         {
-            [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) vb[k] = T.load(address_b, idx * VEC_SIZE + k);
+            vb = loadVec<T, VEC_SIZE>(address_b, idx * VEC_SIZE, count);
         }
 
         B res[VEC_SIZE];
         [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) res[k] = B.castFromI64(Op.eval(va[k], vb[k]) ? 1 : 0);
 
-        uint64_t remainder = numel - (idx * VEC_SIZE);
-        uint count = (remainder >= VEC_SIZE) ? VEC_SIZE : uint(remainder);
         B.storeVec<VEC_SIZE>(address_out, idx * VEC_SIZE, res, count);
 
         return;

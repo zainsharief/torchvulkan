@@ -35,16 +35,13 @@ public void baseUnaryKernel<T : ITorchVulkan, Op : IUnaryOp<T>, let VEC_SIZE : i
     if (IS_CONTIG != 0)
     {
         if (idx * VEC_SIZE >= numel) return;
+        uint count = uint(min(uint64_t(VEC_SIZE), numel - idx * VEC_SIZE));
 
-
-        T v[VEC_SIZE];
-        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) v[k] = T.load(address_in, idx * VEC_SIZE + k);
+        T v[VEC_SIZE] = loadVec<T, VEC_SIZE>(address_in, idx * VEC_SIZE, count);
 
         T res[VEC_SIZE];
         [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) res[k] = Op.eval(v[k]);
 
-        uint64_t remainder = numel - (idx * VEC_SIZE);
-        uint count = (remainder >= VEC_SIZE) ? VEC_SIZE : uint(remainder);
         T.storeVec<VEC_SIZE>(address_out, idx * VEC_SIZE, res, count);
 
         return;

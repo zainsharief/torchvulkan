@@ -216,16 +216,17 @@ public struct RoundDecimalsOp<T : ITorchVulkan> : IBinaryOp<T>
     }
 }
 
-T.Accum operandValue<T : ITorchVulkan>(uint source, uint64_t address, uint64_t index, T.Accum scalar)
+V normalizeBool<V : ITorchVulkan>(V v)
 {
-    T.Accum v = loadOperand<T>(source, address, index, scalar);
-    if (IS_BOOL != 0) v = T.Accum.ext_nonzero(v) ? T.Accum.ext_one() : T.Accum.ext_zero();
-    return v;
+    if (IS_BOOL == 0) return v;
+    return V.ext_nonzero(v) ? V.ext_one() : V.ext_zero();
 }
 
 // OP is BinaryOp in binary.cpp
 T evaluate<T : ITorchVulkan>(T.Accum a, T.Accum b, Params<T.Accum> p)
 {
+    a = normalizeBool(a);
+    b = normalizeBool(b);
     T.Accum r = a;
     switch (OP)
     {
@@ -255,8 +256,7 @@ T evaluate<T : ITorchVulkan>(T.Accum a, T.Accum b, Params<T.Accum> p)
     case 23: r = RoundDecimalsOp<T>.eval(a, b, p); break;
     default: break;
     }
-    if (IS_BOOL != 0) r = T.Accum.ext_nonzero(r) ? T.Accum.ext_one() : T.Accum.ext_zero();
-    return T.fromAccum(r);
+    return T.fromAccum(normalizeBool(r));
 }
 
 [shader("compute")]
@@ -279,14 +279,10 @@ void binary_main<T : ITorchVulkan, let VEC_SIZE : int>(
         if (first >= pcs.numel) return;
         uint count = uint(min(uint64_t(VEC_SIZE), pcs.numel - first));
 
+        T.Accum a[VEC_SIZE] = loadOperandVec<T, VEC_SIZE>(A_SOURCE, pcs.tensor_a, first, count, scalar_a);
+        T.Accum b[VEC_SIZE] = loadOperandVec<T, VEC_SIZE>(B_SOURCE, pcs.tensor_b, first, count, scalar_b);
         T res[VEC_SIZE];
-        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++)
-        {
-            uint64_t i = first + min(uint(k), count - 1);
-            T.Accum a = operandValue<T>(A_SOURCE, pcs.tensor_a, i, scalar_a);
-            T.Accum b = operandValue<T>(B_SOURCE, pcs.tensor_b, i, scalar_b);
-            res[k] = evaluate<T>(a, b, p);
-        }
+        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) res[k] = evaluate<T>(a[k], b[k], p);
         T.storeVec<VEC_SIZE>(pcs.tensor_out, first, res, count);
         return;
     }
@@ -310,7 +306,7 @@ void binary_main<T : ITorchVulkan, let VEC_SIZE : int>(
         idx_out += coord * strides_out[i];
     }
 
-    T.Accum a = operandValue<T>(A_SOURCE, pcs.tensor_a, idx_a, scalar_a);
-    T.Accum b = operandValue<T>(B_SOURCE, pcs.tensor_b, idx_b, scalar_b);
+    T.Accum a = loadOperand<T>(A_SOURCE, pcs.tensor_a, idx_a, scalar_a);
+    T.Accum b = loadOperand<T>(B_SOURCE, pcs.tensor_b, idx_b, scalar_b);
     T.store(pcs.tensor_out, idx_out, evaluate<T>(a, b, p));
 }
