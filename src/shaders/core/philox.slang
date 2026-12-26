@@ -14,8 +14,7 @@ The counter is (call, offset, thread), so every call in every thread gets its ow
 value. The host takes a new offset for each launch.
 
 A kernel samples in its output dtype's T.Real: double for float64, float otherwise.
-Transcendentals go through R.ext_log etc., which compute float64 in float32 as the
-other kernels do.
+Transcendentals go through R.ext_log etc., as SPIR-V has no 64-bit ones.
 */
 
 public struct Philox
