@@ -528,7 +528,6 @@ at::Tensor dispatch_matmul_coop_shader(
     DeviceContext* device = get_device_context(self_);
     const auto& limits = device->properties.limits;
     c10::ScalarType promoted_type = at::result_type(self_, other_);
-    if (at::isComplexType(promoted_type)) return complex_matmul(self_, other_, bias_, alpha, beta, promoted_type);
     if (!can_dispatch(device, torchvulkan::Kernel::MATMUL_COOP, promoted_type)) return simd_fallback();
 
     c10::ScalarType accumulate_type = reduce_accumulate_dtype(promoted_type);
@@ -673,6 +672,8 @@ at::Tensor dispatch_matmul_shader(
         TORCH_CHECK(at::is_expandable_to(bias.sizes(), out_shape), "addmm: the input's shape ", bias.sizes(), " can't expand to the output's ",
             at::IntArrayRef(out_shape));
     }
+    at::ScalarType promoted_type = at::result_type(self, other);
+    if (at::isComplexType(promoted_type)) return apply_matmul_activation(complex_matmul(self, other, bias, alpha, beta, promoted_type), activation);
     DeviceContext* device = get_device_context(self);
     if (device->support_coopmat) return dispatch_matmul_coop_shader(self, other, bias, alpha, beta, activation, cpu_fallback);
     return dispatch_matmul_simd_shader(self, other, bias, alpha, beta, activation, cpu_fallback);
