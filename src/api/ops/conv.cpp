@@ -500,6 +500,7 @@ TuneDispatch conv_simd_dispatch(const ConvPass& c, int64_t item0, int64_t items)
         .HAS_BIAS = c.bias.defined(),
         .TILE_M = launch.tile_m,
         .DIRECT = launch.direct,
+        .B_KMAJOR = 0,
     };
     Bindings io;
     auto push = conv_push<kernels::ConvSimd::Push>(io, c, item0, items);
