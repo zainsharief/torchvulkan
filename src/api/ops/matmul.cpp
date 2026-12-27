@@ -516,8 +516,8 @@ uint64_t matmul_shared_bytes(const CoopOperands& ops, const CoopTiling& t, uint6
 }
 
 // bk is 0 when the config's depth isn't a multiple of block_k or nothing fits
-CoopTiling matmul_tiling(const DeviceContext* device, const CoopOperands& ops, const TuneConfig& config, uint32_t block, uint32_t block_k,
-    uint32_t max_bk, uint32_t pad, at::ScalarType dtype, at::ScalarType accumulate)
+CoopTiling matmul_tiling(const DeviceContext* device, const CoopOperands& ops, const TuneConfig& config, uint32_t block, uint32_t block_k, uint32_t max_bk,
+    uint32_t pad, at::ScalarType dtype, at::ScalarType accumulate)
 {
     uint32_t m = config["tile_m"], n = config["tile_n"];
     CoopTiling t{block, m / 10, n / 10, m % 10, n % 10, max_bk, config["subgroup"], config["kernel"] == COOP_STAGED_KERNEL};
