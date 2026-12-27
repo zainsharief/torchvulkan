@@ -245,10 +245,7 @@ AttentionTiling attention_tiling(const TuneConfig& c, AttentionMode mode)
 }
 
 // the rows (keys in the dK and dV pass) a workgroup covers
-uint32_t owned_rows(AttentionMode mode, const AttentionTiling& t)
-{
-    return mode == AttentionMode::BACKWARD_KV && t.kernel != COOP_KERNEL ? t.bc : t.br;
-}
+uint32_t owned_rows(AttentionMode mode, const AttentionTiling& t) { return mode == AttentionMode::BACKWARD_KV && t.kernel != COOP_KERNEL ? t.bc : t.br; }
 
 int64_t split_keys(const Attention& a, const AttentionTiling& t) { return round_up(ceil_div(a.S, t.splits), t.bc); }
 
