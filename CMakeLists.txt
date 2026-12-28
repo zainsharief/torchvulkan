@@ -39,7 +39,10 @@ target_compile_features(torchvulkan_lib PRIVATE cxx_std_20)
 
 # CI turns warnings into errors; designated initializers leave defaulted fields out on purpose
 option(TORCHVULKAN_WERROR "Treat compiler warnings in torchvulkan's sources as errors" OFF)
-if(NOT MSVC)
+if(MSVC)
+    # fmt, which Kineto's headers include, requires it
+    target_compile_options(torchvulkan_lib PRIVATE /utf-8)
+else()
     target_compile_options(torchvulkan_lib PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
     if(TORCHVULKAN_WERROR)
         target_compile_options(torchvulkan_lib PRIVATE -Werror)
