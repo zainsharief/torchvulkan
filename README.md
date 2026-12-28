@@ -54,12 +54,9 @@ python benchmark/benchmark.py all
 
 ## Examples
 
-
-| Example | Model | Data |
-| --- | --- | --- |
-| [`examples/mlp.py`](examples/mlp.py) | A multi-layer perceptron with GELU and dropout, trained with AdamW. | MNIST |
-| [`examples/llm.py`](examples/llm.py) | A small modern decoder-only transformer: RMSNorm, rotary embeddings, grouped-query attention, a SwiGLU MLP and tied embeddings. | Its own source code |
-| [`examples/resnet.py`](examples/resnet.py) | A ResNet with residual blocks, batch norm and global average pooling, trained with SGD and a one-cycle schedule. | CIFAR-10 |
+- [`examples/mlp.py`](examples/mlp.py): an MLP on MNIST
+- [`examples/llm.py`](examples/llm.py): a small transformer on its own source code
+- [`examples/conv.py`](examples/conv.py): a ResNet on CIFAR-10
 
 ## Python API
 
@@ -95,14 +92,13 @@ torchvulkan.__version__               # package version
 
 ## PyTorch integrations
 
-| Feature | Support |
-| --- | --- |
-| `torch.accelerator` | Devices, streams and memory statistics |
-| `torch.autocast`, `torch.amp.GradScaler` | `float16`, `bfloat16` and `float32` |
-| `torch.profiler` | GPU time and memory of each op, and Chrome traces. Dispatches run one at a time while profiling |
-| `torch.compile` | `backend="aot_eager"`; Inductor isn't supported yet |
-| `torch.distributed` | Not supported yet |
-| `torch.ao.quantization` | Not supported yet |
+- [x] `torch.accelerator`
+- [x] `torch.autocast` and `torch.amp.GradScaler`
+- [x] `torch.profiler`
+- [x] `torch.compile` with `backend="aot_eager"`
+- [ ] `torch.compile` with Inductor
+- [ ] `torch.distributed`
+- [ ] `torch.ao.quantization`
 
 ## Environment variables
 
