@@ -52,6 +52,7 @@ enum OpType {
 
 struct OpInfo {
     OpType type = OpType::COMPUTE;
+    const char* name = "copy";
 
     // compute
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -123,6 +124,9 @@ private:
     VkQueryPool timestampPool = VK_NULL_HANDLE;
     uint32_t timestampValidBits = 0;
 
+    VkQueryPool timestampQueries();
+    double readTimestamps(uint32_t runs);
+
     OpInfo* buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
         uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX = 0);
     // that the builders match the variant's reflected layout; each layout a call site builds is checked once
@@ -145,6 +149,5 @@ private:
     VkShaderModule allocateShaderModule(uint32_t binary);
     
     VkPipeline createPipeline(uint32_t binary, VkShaderModule shaderModule, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase);
-    void displayPipelineStatistics(VkPipeline pipeline);
     void clearCache();
 };

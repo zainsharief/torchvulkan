@@ -2,10 +2,9 @@
 #include "generated/shader_registry.h"
 #include "allocator.h"
 #include <c10/core/impl/COW.h>
-#include "vulkan_context.h"
+#include "profiler.h"
 #include <algorithm>
 #include <cstring>
-#include <iostream>
 
 namespace {
 
@@ -115,7 +114,9 @@ void VulkanShaderManager::submit()
     pending_bytes = 0;
 
     // if this throws the GPU may still be using the staging buffers, so they are leaked rather than reused
-    dispatcher.dispatch(batch);
+    const bool profiled = Profiler::active() && supportsTimestamps();
+    dispatcher.dispatch(batch, profiled ? timestampQueries() : VK_NULL_HANDLE);
+    if (profiled) Profiler::record(*batch.back(), device->index, readTimestamps(1));
 
     for (VulkanBuffer* buffer : release) device->cache.deleteBuffer(buffer);
     device->trimToBudget();
@@ -140,6 +141,7 @@ OpInfo* VulkanShaderManager::buildComputeOp(ShaderKey key, uint32_t subgroupSize
 
     OpInfo* info = new OpInfo();
     info->type = OpType::COMPUTE;
+    info->name = torchvulkan::SHADER_BINARIES[binary].name;
     info->pipeline = submit.pipeline;
     info->pipelineLayout = submit.pipelineLayout;
     info->groupX = groupX;
@@ -202,16 +204,9 @@ double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, c
         metadata_buffer->flush();
     }
 
-    if (timestampPool == VK_NULL_HANDLE)
-    {
-        VkQueryPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-        poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        poolInfo.queryCount = 2;
-        VK_CHECK(device->device_table.vkCreateQueryPool(device->device, &poolInfo, nullptr, &timestampPool));
-    }
-
+    VkQueryPool pool = timestampQueries();
     VkCommandBuffer cmd = device->cache.allocateCommandBuffer();
-    device->device_table.vkCmdResetQueryPool(cmd, timestampPool, 0, 2);
+    device->device_table.vkCmdResetQueryPool(cmd, pool, 0, 2);
 
     VkMemoryBarrier2 before{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     before.srcStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -237,13 +232,13 @@ double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, c
     betweenDep.memoryBarrierCount = 1;
     betweenDep.pMemoryBarriers = &between;
 
-    device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, 0);
+    device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
     for (uint32_t run = 0; run < runs; run++)
     {
         if (run > 0) device->device_table.vkCmdPipelineBarrier2(cmd, &betweenDep);
         device->device_table.vkCmdDispatch(cmd, op.groupX, op.groupY, op.groupZ);
     }
-    device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, 1);
+    device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 1);
 
     VkMemoryBarrier2 after{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     after.srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -276,7 +271,24 @@ double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, c
     device->cache.deleteCommandBuffer(cmd);
     device->cache.deleteFence(fence);
     metadata_offset = 0;
+    return readTimestamps(runs);
+}
 
+VkQueryPool VulkanShaderManager::timestampQueries()
+{
+    // assume active mutex
+    if (timestampPool == VK_NULL_HANDLE) {
+        VkQueryPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        poolInfo.queryCount = 2;
+        VK_CHECK(device->device_table.vkCreateQueryPool(device->device, &poolInfo, nullptr, &timestampPool));
+    }
+    return timestampPool;
+}
+
+double VulkanShaderManager::readTimestamps(uint32_t runs)
+{
+    // assume active mutex
     uint64_t ticks[2] = {0, 0};
     VK_CHECK(device->device_table.vkGetQueryPoolResults(device->device, timestampPool, 0, 2, sizeof(ticks), ticks, sizeof(uint64_t),
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
@@ -300,7 +312,7 @@ void VulkanShaderManager::flushIfPending()
 {
     // assume active mutex
     bool too_many_bytes = pending_bytes > MIN_PENDING_BYTES_FLUSH_THRESHOLD && pending_bytes > device->memoryBudget() / 4;
-    if (too_many_bytes || operations.size() >= MAX_PENDING_OPS) submit();
+    if (too_many_bytes || operations.size() >= MAX_PENDING_OPS || Profiler::active()) submit();
 }
 
 void VulkanShaderManager::dispatchCopy(
@@ -484,8 +496,6 @@ VkPipeline VulkanShaderManager::createPipeline(uint32_t binary, VkShaderModule s
     }
 
     VkPipelineCreateFlags flags = dispatchBase ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0;
-    const bool capturePipelineStatistics = device->support_pipeline_statistics && VulkanContext::Instance().profilingEnabled();
-    if (capturePipelineStatistics) flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 
     VkComputePipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -500,45 +510,7 @@ VkPipeline VulkanShaderManager::createPipeline(uint32_t binary, VkShaderModule s
     );
     device->cache.markPipelineCacheDirty();
 
-    if (capturePipelineStatistics) displayPipelineStatistics(pipeline);
     return pipeline;
-}
-
-void VulkanShaderManager::displayPipelineStatistics(VkPipeline pipeline)
-{
-    VkPipelineExecutableInfoKHR pipelineExecInfo{};
-    pipelineExecInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
-    pipelineExecInfo.pipeline = pipeline;
-    pipelineExecInfo.executableIndex = 0;
-
-    uint32_t statisticCount = 0;
-    VK_CHECK(device->device_table.vkGetPipelineExecutableStatisticsKHR(device->device, &pipelineExecInfo, &statisticCount, nullptr));
-
-    if (statisticCount == 0) {
-        std::cerr << "torchvulkan: no pipeline statistics available." << std::endl;
-        return;
-    }
-
-    std::vector<VkPipelineExecutableStatisticKHR> statistics(statisticCount);
-    for (auto& stat : statistics) {
-        stat.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
-        stat.pNext = nullptr;
-    }
-    VK_CHECK(device->device_table.vkGetPipelineExecutableStatisticsKHR(device->device, &pipelineExecInfo, &statisticCount, statistics.data()));
-
-    for (const auto& stat : statistics)
-    {
-        std::cerr << "Metric: " << stat.name << " (" << stat.description << ") = ";
-        switch (stat.format) {
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: std::cerr << (stat.value.b32 ? "true" : "false"); break;
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: std::cerr << stat.value.i64; break;
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: std::cerr << stat.value.u64; break;
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR: std::cerr << stat.value.f64; break;
-            default: std::cerr << "Unknown format"; break;
-        }
-        std::cerr << " | ";
-    }
-    std::cerr << "\n";
 }
 
 void VulkanShaderManager::clearCache()

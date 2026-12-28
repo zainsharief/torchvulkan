@@ -10,7 +10,8 @@ class DAGDispatcher
 {
 public:
     explicit DAGDispatcher(DeviceContext* device) : device(device) {}
-    void dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations);
+    // span: a pool of two timestamp queries to write before the batch's first op and after its last
+    void dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations, VkQueryPool span = VK_NULL_HANDLE);
 
 private:
     DeviceContext* device = nullptr;

@@ -54,12 +54,9 @@ python benchmark/benchmark.py all
 
 ## Examples
 
-
-| Example | Model | Data |
-| --- | --- | --- |
-| [`examples/mlp.py`](examples/mlp.py) | A multi-layer perceptron with GELU and dropout, trained with AdamW. | MNIST |
-| [`examples/llm.py`](examples/llm.py) | A small modern decoder-only transformer: RMSNorm, rotary embeddings, grouped-query attention, a SwiGLU MLP and tied embeddings. | Its own source code |
-| [`examples/resnet.py`](examples/resnet.py) | A ResNet with residual blocks, batch norm and global average pooling, trained with SGD and a one-cycle schedule. | CIFAR-10 |
+- [`examples/mlp.py`](examples/mlp.py): an MLP on MNIST
+- [`examples/llm.py`](examples/llm.py): a small transformer on its own source code
+- [`examples/conv.py`](examples/conv.py): a ResNet on CIFAR-10
 
 ## Python API
 
@@ -93,6 +90,16 @@ torchvulkan.is_bf16_supported()       # -> bool: bfloat16 runs on the GPU
 torchvulkan.__version__               # package version
 ```
 
+## PyTorch integrations
+
+- [x] `torch.accelerator`
+- [x] `torch.autocast` and `torch.amp.GradScaler`
+- [x] `torch.profiler`
+- [x] `torch.compile` with `backend="aot_eager"`
+- [ ] `torch.compile` with Inductor
+- [ ] `torch.distributed`
+- [ ] `torch.ao.quantization`
+
 ## Environment variables
 
 | Variable | Description |
@@ -106,13 +113,10 @@ torchvulkan.__version__               # package version
 | `TORCHVULKAN_SYSTEM_VULKAN=1` | macOS: use the system Vulkan loader instead of the bundled MoltenVK |
 | `TORCHVULKAN_AMD_LLPC=0` | Windows, AMD: use the driver's default shader compiler instead of LLPC |
 | `TORCHVULKAN_VALIDATION=1` | Enable the Khronos validation layer (`sync` adds synchronization validation) |
-| `TORCHVULKAN_PROFILE=1` | Print driver statistics for each compiled pipeline |
 | `TORCHVULKAN_EMULATE=1` | Force emulated dtypes, for testing |
 
 ## Limitations
 
-- `torch.compile` works with `backend="aot_eager"` but not Inductor
-- No `torch.distributed` backend
 - `float64` needs device support; `polygamma`, `igamma` and most Bessel functions and polynomials in `torch.special` are computed in `float32`
 
 ## Building from source

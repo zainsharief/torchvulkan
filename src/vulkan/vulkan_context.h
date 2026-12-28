@@ -25,7 +25,6 @@ public:
     uint32_t getDeviceCount() { return static_cast<uint32_t>(devices.size()); }
 
     bool isStrict() { return isStrict_; }
-    bool profilingEnabled() { return enableProfiling_; }
     static uint64_t ValidationErrorCount();
     static bool IsInBadFork();
     static bool IsShutDown();
@@ -49,7 +48,6 @@ private:
     // minimum Vulkan version
     static constexpr uint32_t apiVersion = VK_API_VERSION_1_3;
     bool isStrict_ = false;
-    bool enableProfiling_ = false;
     VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
 
     // each device creates a new currentDeviceIndex
