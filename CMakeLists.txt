@@ -26,7 +26,7 @@ set_target_properties(torchvulkan_lib PROPERTIES OUTPUT_NAME "_C")
 find_library(TORCH_PYTHON_LIBRARY torch_python PATHS "${TORCH_INSTALL_PREFIX}/lib" REQUIRED)
 target_link_libraries(torchvulkan_lib PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIBRARY} Python3::Module ${CMAKE_DL_LIBS})
 target_include_directories(torchvulkan_lib PRIVATE src/ ${CMAKE_BINARY_DIR})
-target_include_directories(torchvulkan_lib SYSTEM PRIVATE extern/vma extern/volk ${Vulkan_INCLUDE_DIRS})
+target_include_directories(torchvulkan_lib SYSTEM PRIVATE extern/vma extern/volk ${Vulkan_INCLUDE_DIRS} "${TORCH_INSTALL_PREFIX}/include/kineto")
 
 target_compile_definitions(torchvulkan_lib PRIVATE VK_NO_PROTOTYPES TORCH_EXTENSION_NAME=_C)
 

@@ -93,6 +93,17 @@ torchvulkan.is_bf16_supported()       # -> bool: bfloat16 runs on the GPU
 torchvulkan.__version__               # package version
 ```
 
+## PyTorch integrations
+
+| Feature | Support |
+| --- | --- |
+| `torch.accelerator` | Devices, streams and memory statistics |
+| `torch.autocast`, `torch.amp.GradScaler` | `float16`, `bfloat16` and `float32` |
+| `torch.profiler` | GPU time and memory of each op, and Chrome traces. Dispatches run one at a time while profiling |
+| `torch.compile` | `backend="aot_eager"`; Inductor isn't supported yet |
+| `torch.distributed` | Not supported yet |
+| `torch.ao.quantization` | Not supported yet |
+
 ## Environment variables
 
 | Variable | Description |
@@ -106,13 +117,10 @@ torchvulkan.__version__               # package version
 | `TORCHVULKAN_SYSTEM_VULKAN=1` | macOS: use the system Vulkan loader instead of the bundled MoltenVK |
 | `TORCHVULKAN_AMD_LLPC=0` | Windows, AMD: use the driver's default shader compiler instead of LLPC |
 | `TORCHVULKAN_VALIDATION=1` | Enable the Khronos validation layer (`sync` adds synchronization validation) |
-| `TORCHVULKAN_PROFILE=1` | Print driver statistics for each compiled pipeline |
 | `TORCHVULKAN_EMULATE=1` | Force emulated dtypes, for testing |
 
 ## Limitations
 
-- `torch.compile` works with `backend="aot_eager"` but not Inductor
-- No `torch.distributed` backend
 - `float64` needs device support; `polygamma`, `igamma` and most Bessel functions and polynomials in `torch.special` are computed in `float32`
 
 ## Building from source

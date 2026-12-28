@@ -63,7 +63,7 @@ void DAGDispatcher::recordHostBarrier(VkCommandBuffer cmd)
     device->device_table.vkCmdPipelineBarrier2(cmd, &dep);
 }
 
-void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations)
+void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operations, VkQueryPool span)
 {
     // all elements in the vector depend on the key
     std::unordered_map<const OpInfo*, std::vector<const OpInfo*>> dependents;
@@ -114,6 +114,10 @@ void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operati
     }
 
     VkCommandBuffer cmd = device->cache.allocateCommandBuffer();
+    if (span != VK_NULL_HANDLE) {
+        device->device_table.vkCmdResetQueryPool(cmd, span, 0, 2);
+        device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, span, 0);
+    }
 
     std::vector<const OpInfo*> ready;
     for (const auto& op : operations)
@@ -146,6 +150,7 @@ void DAGDispatcher::dispatch(const std::vector<std::unique_ptr<OpInfo>>& operati
         ready = std::move(next_wave);
     }
 
+    if (span != VK_NULL_HANDLE) device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, span, 1);
     recordHostBarrier(cmd);
     VK_CHECK(device->device_table.vkEndCommandBuffer(cmd));
 
