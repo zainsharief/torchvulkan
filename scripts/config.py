@@ -173,8 +173,14 @@ KERNELS = [
     Kernel('ternary', 'ops/ternary.slang', [
         Entry('ternary_main', ALL_DTYPES),
     ]),
+    Kernel('foreach', 'ops/foreach.slang', [
+        Entry('foreach_main', FLOATS + EMULATED_FLOATS),
+    ]),
     Kernel('reduce', 'ops/reduce.slang', [
         Entry('reduce_main', ALL_DTYPES),
+    ]),
+    Kernel('reduce_rows', 'ops/reduce.slang', [
+        Entry('reduce_rows_main', [F32, F16, BF16], ('vec',)),
     ]),
     Kernel('reduce_subgroup', 'ops/reduce_subgroup.slang', [
         Entry('reduce_subgroup_main', [F32, F16]),
@@ -228,6 +234,9 @@ KERNELS = [
     ]),
     Kernel('sort', 'ops/sort.slang', [
         Entry('sort_main', ALL_DTYPES),
+    ]),
+    Kernel('sort_blocks', 'ops/sort.slang', [
+        Entry('sort_blocks_main', ALL_DTYPES),
     ]),
     Kernel('scatter', 'ops/scatter.slang', [
         Entry('scatter_main', ALL_DTYPES),

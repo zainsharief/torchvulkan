@@ -23,12 +23,15 @@
 #include <ATen/ops/floor_native.h>
 #include <ATen/ops/frac_native.h>
 #include <ATen/ops/gelu_native.h>
+#include <ATen/ops/hardsigmoid_native.h>
+#include <ATen/ops/hardswish_native.h>
 #include <ATen/ops/i0_native.h>
 #include <ATen/ops/lgamma_native.h>
 #include <ATen/ops/log10_native.h>
 #include <ATen/ops/log1p_native.h>
 #include <ATen/ops/log2_native.h>
 #include <ATen/ops/log_native.h>
+#include <ATen/ops/mish_native.h>
 #include <ATen/ops/neg_native.h>
 #include <ATen/ops/reciprocal_native.h>
 #include <ATen/ops/relu_native.h>
@@ -109,7 +112,10 @@ enum class UnaryOp : uint32_t {
     I1E = 46,
     GELU = 47,
     GELU_TANH = 48,
-    SILU = 49
+    SILU = 49,
+    HARDSIGMOID = 50,
+    HARDSWISH = 51,
+    MISH = 52
 };
 
 // OP in complex_arc.slang
@@ -332,6 +338,9 @@ void gelu_kernel(at::TensorIteratorBase& iter, at::native::GeluType approximate)
 torchvulkan::ComplexParts complex_silu(const torchvulkan::ComplexParts& z) { return torchvulkan::complex_mul(z, complex_sigmoid(z)); }
 
 void silu_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::SILU, Dtypes::FLOATING, complex_silu, at::native::silu_stub); }
+void hardsigmoid_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::HARDSIGMOID, Dtypes::FLOATING, nullptr, at::native::hardsigmoid_stub); }
+void hardswish_kernel(at::TensorIterator& iter) { unary_kernel(iter, UnaryOp::HARDSWISH, Dtypes::FLOATING, nullptr, at::native::hardswish_stub); }
+void mish_kernel(at::TensorIteratorBase& iter) { unary_kernel(iter, UnaryOp::MISH, Dtypes::FLOATING, nullptr, at::native::mish_stub); }
 
 // torch's is per backend
 struct GeluOut : at::meta::structured_gelu {
@@ -384,6 +393,8 @@ using I0eOp = Structured<at::native::structured_special_i0e_out>;
 using I1eOp = Structured<at::native::structured_special_i1e_out>;
 using GeluOp = Structured<GeluOut>;
 using SiluOp = Structured<at::native::structured_silu_out>;
+using HardsigmoidOp = Structured<at::native::structured_hardsigmoid_out>;
+using MishOp = Structured<at::native::structured_mish_out>;
 
 } // namespace
 
@@ -434,6 +445,9 @@ REGISTER_PRIVATEUSE1_DISPATCH(special_i0e_stub, &::i0e_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(special_i1e_stub, &::i1e_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(GeluKernel, &::gelu_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(silu_stub, &::silu_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(hardsigmoid_stub, &::hardsigmoid_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(hardswish_stub, &::hardswish_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(mish_stub, &::mish_kernel)
 } // namespace at::native
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
@@ -446,6 +460,15 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("silu", &SiluOp::functional);
     m.impl("silu.out", &SiluOp::out);
     m.impl("silu_", &SiluOp::inplace);
+    m.impl("hardsigmoid", &HardsigmoidOp::functional);
+    m.impl("hardsigmoid.out", &HardsigmoidOp::out);
+    m.impl("hardsigmoid_", &HardsigmoidOp::inplace);
+    m.impl("hardswish", &at::native::hardswish);
+    m.impl("hardswish.out", &at::native::hardswish_out);
+    m.impl("hardswish_", &at::native::hardswish_);
+    m.impl("mish", &MishOp::functional);
+    m.impl("mish.out", &MishOp::out);
+    m.impl("mish_", &MishOp::inplace);
     m.impl("exp", &ExpOp::functional);
     m.impl("exp.out", &ExpOp::out);
     m.impl("exp_", &ExpOp::inplace);

@@ -323,6 +323,14 @@ public:
         return *this;
     }
 
+    // one array of 8-byte values (device addresses, float64 bits): push these before 4-byte arrays to keep them aligned
+    MetadataBuilder& push_array(const uint64_t* values, uint32_t count)
+    {
+        beginArray();
+        append(values, count * sizeof(uint64_t));
+        return *this;
+    }
+
     Metadata build() 
     { 
         current_size = (current_size + 7) & ~size_t(7); // the address tensor holds 8 byte entries

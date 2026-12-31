@@ -7,6 +7,9 @@
 
 namespace torchvulkan {
 
+// ops/foreach.cpp
+bool foreach_unscale_vulkan_(at::TensorList self, at::Tensor& found_inf, const at::Tensor& inv_scale);
+
 struct ComplexParts {
     at::Tensor re;
     at::Tensor im;

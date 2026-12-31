@@ -59,3 +59,13 @@ public struct I1Op<T : ITorchVulkan> : IUnaryOp<T> { public static T eval(T a) {
 public struct GeluOp<T : ITorchVulkan> : IUnaryOp<T> { public static T eval(T a) { return T.fromAccum(T.Accum.ext_gelu(a.toAccum())); } }
 public struct GeluTanhOp<T : ITorchVulkan> : IUnaryOp<T> { public static T eval(T a) { return T.fromAccum(T.Accum.ext_gelu_tanh(a.toAccum())); } }
 public struct SiluOp<T : ITorchVulkan> : IUnaryOp<T> { public static T eval(T a) { T.Accum x = a.toAccum(); return T.fromAccum(T.Accum.ext_mul(x, T.Accum.ext_sigmoid(x))); } }
+
+public A hardsigmoid<A : ITorchVulkan>(A x)
+{
+    A six = A.castFromF32(6.0);
+    return A.ext_div(A.ext_min(A.ext_max(A.ext_add(x, A.castFromF32(3.0)), A.ext_zero()), six), six);
+}
+
+public struct HardsigmoidOp<T : ITorchVulkan> : IUnaryOp<T> { public static T eval(T a) { return T.fromAccum(hardsigmoid(a.toAccum())); } }
+public struct HardswishOp<T : ITorchVulkan> : IUnaryOp<T> { public static T eval(T a) { T.Accum x = a.toAccum(); return T.fromAccum(T.Accum.ext_mul(x, hardsigmoid(x))); } }
+public struct MishOp<T : ITorchVulkan> : IUnaryOp<T> { public static T eval(T a) { T.Accum x = a.toAccum(); return T.fromAccum(T.Accum.ext_mul(x, T.Accum.ext_tanh(T.Accum.ext_log1p(T.Accum.ext_exp(x))))); } }

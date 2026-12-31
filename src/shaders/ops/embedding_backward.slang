@@ -12,7 +12,7 @@ public struct EmbeddingBackwardPushConstants
     public uint64_t permutation;
     public uint64_t grad_weight;
     public int64_t padding_idx;
-    public uint64_t numel_out;
+    public int64_t rows;
     public uint n;
     public uint d;
     public uint scale_by_frequency;
@@ -21,37 +21,28 @@ public struct EmbeddingBackwardPushConstants
 public void embeddingBackwardKernel<T : ITorchVulkan>(uint3 gi, EmbeddingBackwardPushConstants pcs)
 {
     uint idx = flat_thread(gi, WG_x);
-    if (idx >= pcs.numel_out) return;
+    uint first = idx / pcs.d;
+    uint col = idx % pcs.d;
+    if (first >= pcs.n) return;
 
     int64_t* sorted_indices = (int64_t*)pcs.sorted_indices;
     int64_t* permutation = (int64_t*)pcs.permutation;
 
-    int64_t row = int64_t(idx / pcs.d);
-    uint col = idx % pcs.d;
+    // the first occurrence of a row sums them all, into a weight zeroed beforehand
+    int64_t row = sorted_indices[first];
+    if (first > 0 && sorted_indices[max(first, 1u) - 1] == row) return;
+    if (row == pcs.padding_idx || row < 0 || row >= pcs.rows) return;
 
     T.Accum acc = T.ext_zero().toAccum();
-    if (row != pcs.padding_idx)
+    uint i = first;
+    for (; i < pcs.n && sorted_indices[min(i, pcs.n - 1)] == row; i++)
     {
-        uint lo = 0;
-        uint hi = pcs.n;
-        while (lo < hi)
-        {
-            uint mid = (lo + hi) / 2;
-            if (sorted_indices[mid] < row) lo = mid + 1;
-            else hi = mid;
-        }
-
-        uint i = lo;
-        for (; i < pcs.n && sorted_indices[i] == row; i++)
-        {
-            uint64_t source = uint64_t(permutation[i]) * pcs.d + col;
-            acc = T.Accum.ext_add(acc, T.load(pcs.grad, source).toAccum());
-        }
-
-        if (pcs.scale_by_frequency == 1 && i > lo) acc = T.Accum.ext_div(acc, T.Accum.castFromI64(int64_t(i - lo)));
+        uint64_t source = uint64_t(permutation[i]) * pcs.d + col;
+        acc = T.Accum.ext_add(acc, T.load(pcs.grad, source).toAccum());
     }
 
-    T.store(pcs.grad_weight, idx, T.fromAccum(acc));
+    if (pcs.scale_by_frequency == 1) acc = T.Accum.ext_div(acc, T.Accum.castFromI64(int64_t(i - first)));
+    T.store(pcs.grad_weight, uint64_t(row) * pcs.d + col, T.fromAccum(acc));
 }
 
 [shader("compute")]

@@ -34,29 +34,96 @@ enum class ReduceOp {
     PROD = 3
 };
 
+// must match reduce.slang
+constexpr uint32_t ROW_WORKGROUP = 256;
+
+bool reduces_rows(const at::Tensor& self, int64_t dim)
+{
+    at::ScalarType dtype = self.scalar_type();
+    DeviceContext* device = get_device_context(self);
+    return (dtype == at::kFloat || dtype == at::kHalf || dtype == at::kBFloat16) && self.stride(dim) == 1 && self.size(dim) > 1 &&
+        can_dispatch(device, torchvulkan::Kernel::REDUCE_ROWS, dtype) && fits_workgroup_size(device, ROW_WORKGROUP, device->default_subgroup_size);
+}
+
+void dispatch_reduce_rows_shader(const at::Tensor& self, const at::Tensor& out, int64_t dim, ReduceOp operation, bool accumulate)
+{
+    DeviceContext* device = get_device_context(self);
+    at::ScalarType dtype = self.scalar_type();
+    const uint32_t vec = get_dtype_vec_size(dtype);
+    const int64_t reduce_size = self.size(dim);
+    const int64_t numel_out = out.numel();
+
+    // a few long rows are split into chunks to fill the device
+    const int64_t min_chunk = 8192;
+    int64_t split = 1;
+    if (numel_out < ROW_WORKGROUP && reduce_size >= 2 * min_chunk) split = std::min(ceil_div(ROW_WORKGROUP, numel_out), reduce_size / min_chunk);
+    const int64_t chunk = round_up(ceil_div(reduce_size, split), vec);
+    split = ceil_div(reduce_size, chunk); // every chunk non-empty
+
+    uint32_t row_threads = 1;
+    while (row_threads < ROW_WORKGROUP && row_threads * vec * 4 < chunk) row_threads *= 2;
+
+    bool aligned = get_tensor_address(self) % (vec * self.element_size()) == 0;
+    for (int64_t d = 0; d < self.dim(); d++) aligned = aligned && (d == dim || self.size(d) == 1 || self.stride(d) % vec == 0);
+
+    at::Tensor partial = split == 1 ? out : at::empty({numel_out, split}, out.options());
+
+    kernels::ReduceRows::Spec spec{
+        .OP_TYPE = operation,
+        .NDIM = self.dim(),
+        .ACCUM = accumulate,
+        .ROW_THREADS = row_threads,
+        .ROW_ALIGNED = aligned,
+    };
+
+    MetadataBuilder metadataBuilder = get_shape_metadata(out.sizes(), {self.strides()});
+    Metadata metadata = metadataBuilder.build();
+
+    Bindings io;
+    kernels::ReduceRows::Push push{
+        .tensor_in = io.read(self),
+        .tensor_out = io.write(partial),
+        .metadata = &metadata,
+        .numel_out = numel_out,
+        .reduce_stride = self.stride(dim),
+        .reduce_size = reduce_size,
+        .split = split,
+        .chunk = chunk,
+    };
+
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::REDUCE_ROWS, dtype}, device->default_subgroup_size, spec, push, io,
+        get_group_count(numel_out * split, ROW_WORKGROUP / row_threads));
+
+    if (split > 1) dispatch_reduce_rows_shader(partial, out.view({numel_out, 1}), 1, operation, false);
+}
+
+// accumulate: sum a half or bfloat16 tensor into float32
 at::Tensor dispatch_reduce_shader(
-    const at::Tensor& self,
-    int64_t dim,
-    bool keepdim,
-    ReduceOp operation,
-    double empty_value,
-    bool has_subgroup)
+    const at::Tensor& self, int64_t dim, bool keepdim, ReduceOp operation, double empty_value, bool has_subgroup, bool accumulate = false)
 {
     int64_t ndim = self.dim();
-    if (ndim == 0) return self.clone();
+    if (ndim == 0) return accumulate ? self.to(at::kFloat) : self.clone();
 
     dim = c10::maybe_wrap_dim(dim, ndim);
+    const bool rows = reduces_rows(self, dim);
+    if (accumulate && !rows && self.stride(dim) == 1) {
+        return dispatch_reduce_shader(self.to(at::kFloat), dim, keepdim, operation, empty_value, has_subgroup);
+    }
     TORCH_CHECK(ndim <= MAX_DIMS, "torchvulkan [ERROR]: Tensor rank (", ndim, ") exceeds the maximum supported (", MAX_DIMS, ").");
 
     std::vector<int64_t> out_sizes(self.sizes().begin(), self.sizes().end());
     int64_t reduce_size = out_sizes[dim];
     out_sizes[dim] = 1;
 
-    at::Tensor out = at::empty(out_sizes, self.options());
+    at::Tensor out = at::empty(out_sizes, self.options().dtype(accumulate ? at::kFloat : self.scalar_type()));
     uint64_t numel_out = out.numel();
     if (numel_out == 0) return keepdim ? out : out.squeeze(dim);
     if (reduce_size == 0) {
         out.fill_(empty_value);
+        return keepdim ? out : out.squeeze(dim);
+    }
+    if (rows) {
+        dispatch_reduce_rows_shader(self, out, dim, operation, accumulate);
         return keepdim ? out : out.squeeze(dim);
     }
 
@@ -68,19 +135,18 @@ at::Tensor dispatch_reduce_shader(
         c10::elementSize(stype) <= 4 &&
         (!dtype_needs_extended || device->support_subgroup_extended_types);
 
-    bool use_subgroup =
-        has_subgroup &&
-        device->support_subgroup_arithmetic &&
-        device->default_subgroup_size > 0 &&
-        dtype_supported_subgroup &&
-        reduce_size >= static_cast<int64_t>(device->default_subgroup_size) &&
+    // the subgroup kernel's lanes walk the reduced dim, so only a contiguous one coalesces
+    bool use_subgroup = !accumulate && self.stride(dim) == 1 && has_subgroup && device->support_subgroup_arithmetic && device->default_subgroup_size > 0 &&
+        dtype_supported_subgroup && reduce_size >= static_cast<int64_t>(device->default_subgroup_size) &&
         numel_out <= static_cast<uint64_t>(device->properties.limits.maxComputeWorkGroupCount[0]);
 
     uint32_t workgroupSizeX = use_subgroup ? device->default_subgroup_size : get_dtype_workgroup_size(stype, 1, device);
 
-    static constexpr uint64_t TARGET_ITEMS = 1u << 14;
-    static constexpr uint64_t MIN_CHUNK = 1024;
-    
+    // a strided reduction's loads coalesce across threads, so each can take a shorter run
+    const bool strided = !use_subgroup && self.stride(dim) != 1;
+    const uint64_t TARGET_ITEMS = strided ? 1u << 16 : 1u << 14;
+    const uint64_t MIN_CHUNK = strided ? 128 : 1024;
+
     uint64_t split = 1;
     if (numel_out < TARGET_ITEMS && static_cast<uint64_t>(reduce_size) >= 2 * MIN_CHUNK) {
         split = std::min<uint64_t>((TARGET_ITEMS + numel_out - 1) / numel_out, static_cast<uint64_t>(reduce_size) / MIN_CHUNK);
@@ -88,16 +154,13 @@ at::Tensor dispatch_reduce_shader(
     uint32_t chunk = static_cast<uint32_t>((reduce_size + split - 1) / split);
     split = (reduce_size + chunk - 1) / chunk; // every chunk non-empty
 
-    at::Tensor partial = split == 1 ? out : at::empty({static_cast<int64_t>(numel_out), static_cast<int64_t>(split)}, self.options());
+    // must match baseReduceKernel in reduce.slang
+    at::Tensor partial = split == 1 ? out
+        : strided                   ? at::empty({static_cast<int64_t>(split), static_cast<int64_t>(numel_out)}, out.options())
+                                    : at::empty({static_cast<int64_t>(numel_out), static_cast<int64_t>(split)}, out.options());
 
     torchvulkan::Kernel kernel = use_subgroup ? torchvulkan::Kernel::REDUCE_SUBGROUP : torchvulkan::Kernel::REDUCE;
     int32_t ndim32 = static_cast<int32_t>(ndim);
-
-    kernels::Reduce::Spec spec{
-        .OP_TYPE = operation,
-        .NDIM = ndim32,
-        .WG_x = workgroupSizeX,
-    };
 
     MetadataBuilder metadataBuilder = get_shape_metadata(out_sizes, {self.strides()});
     Metadata metadata = metadataBuilder.build();
@@ -117,10 +180,25 @@ at::Tensor dispatch_reduce_shader(
     uint64_t work_items = numel_out * split;
     uint32_t groupX = use_subgroup ? static_cast<uint32_t>(work_items) : get_group_count(work_items, workgroupSizeX);
 
-    dispatch_kernel(device, ShaderKey{kernel, stype}, device->default_subgroup_size, spec, push, io, groupX);
+    if (use_subgroup) {
+        kernels::ReduceSubgroup::Spec spec{
+            .OP_TYPE = operation,
+            .NDIM = ndim32,
+            .WG_x = workgroupSizeX,
+        };
+        dispatch_kernel(device, ShaderKey{kernel, stype}, device->default_subgroup_size, spec, push, io, groupX);
+    } else {
+        kernels::Reduce::Spec spec{
+            .OP_TYPE = operation,
+            .NDIM = ndim32,
+            .WG_x = workgroupSizeX,
+            .ACCUM = accumulate,
+        };
+        dispatch_kernel(device, ShaderKey{kernel, stype}, device->default_subgroup_size, spec, push, io, groupX);
+    }
 
     if (split > 1) {
-        at::Tensor folded = dispatch_reduce_shader(partial, 1, false, operation, empty_value, has_subgroup);
+        at::Tensor folded = dispatch_reduce_shader(partial, strided ? 0 : 1, false, operation, empty_value, has_subgroup);
         out = folded.view(out_sizes);
     }
     return keepdim ? out : out.squeeze(dim);
@@ -211,12 +289,7 @@ std::optional<at::Tensor> complex_reduce(const at::Tensor& self, at::OptionalInt
 }
 
 at::Tensor reduce_dims_vulkan(
-    const at::Tensor& self,
-    at::OptionalIntArrayRef dims,
-    bool keepdim,
-    ReduceOp operation,
-    double empty_value,
-    bool has_subgroup)
+    const at::Tensor& self, at::OptionalIntArrayRef dims, bool keepdim, ReduceOp operation, double empty_value, bool has_subgroup, bool accumulate = false)
 {
     // torch's dim checks: at most 64 dims, none repeated
     if (dims.has_value() && dims->size() > 0) at::dim_list_to_bitset(*dims, self.dim());
@@ -257,27 +330,30 @@ at::Tensor reduce_dims_vulkan(
         for (int64_t d = 0; d < self.dim(); d++) dim_list.push_back(d);
     }
 
-    if (dim_list.empty()) return self.clone();
+    if (dim_list.empty()) return accumulate ? self.to(at::kFloat) : self.clone();
 
     // reduce highest dims first so earlier indices stay valid when keepdim=false
     std::sort(dim_list.begin(), dim_list.end(), std::greater<int64_t>());
 
     at::Tensor result = self;
     for (int64_t d : dim_list) {
-        result = dispatch_reduce_shader(result, d, keepdim, operation, empty_value, has_subgroup);
+        result = dispatch_reduce_shader(result, d, keepdim, operation, empty_value, has_subgroup, accumulate && result.scalar_type() != at::kFloat);
     }
     return unview(result);  // the shader's output reshaped (a full reduction's [1] as []) is still a new tensor
 }
 
-// the sum in its accumulation dtype (float32 for half and bfloat16), before it's cast to the output dtype
+// in the accumulation dtype of out_dtype
 at::Tensor sum_accumulated(
     const at::Tensor& self,
     at::OptionalIntArrayRef dim,
     bool keepdim,
     at::ScalarType out_dtype)
 {
-    at::Tensor acc = self.to(reduce_accumulate_dtype(out_dtype));
-    return reduce_dims_vulkan(acc, dim, keepdim, ReduceOp::SUM, 0.0, true);
+    at::ScalarType acc_dtype = reduce_accumulate_dtype(out_dtype);
+    bool fused = acc_dtype == at::kFloat && (self.scalar_type() == at::kHalf || self.scalar_type() == at::kBFloat16) && self.is_privateuseone() &&
+        self.dim() <= MAX_DIMS && can_dispatch(get_device_context(self), torchvulkan::Kernel::REDUCE, self.scalar_type()) && fits_32bit_indexing({self});
+    at::Tensor acc = fused ? self : self.to(acc_dtype);
+    return reduce_dims_vulkan(acc, dim, keepdim, ReduceOp::SUM, 0.0, true, fused);
 }
 
 at::Tensor sum_dim_vulkan(
@@ -463,25 +539,44 @@ at::Tensor argreduce(
     ShaderKey shader_key{torchvulkan::Kernel::ARG_REDUCE, x.scalar_type()};
     int32_t ndim32 = static_cast<int32_t>(ndim);
 
-    kernels::ArgReduce::Spec spec{
-        .OP_TYPE = op,
-        .NDIM = ndim32,
-        .WG_x = workgroupSizeX,
-    };
-
     MetadataBuilder metadataBuilder = get_shape_metadata(out_sizes, {x.strides()});
     Metadata metadata = metadataBuilder.build();
 
-    Bindings io;
-    kernels::ArgReduce::Push push{
-        .tensor_in = io.read(x),
-        .tensor_out = io.write(idx),
-        .metadata = &metadata,
-        .num_lines = static_cast<uint64_t>(num_lines),
-        .reduce_stride = static_cast<uint32_t>(x.stride(d)),
-        .reduce_size = static_cast<uint32_t>(reduce_size),
+    auto dispatch = [&](const at::Tensor& candidates, const at::Tensor& out, int64_t size, int64_t split, int64_t chunk) {
+        kernels::ArgReduce::Spec spec{
+            .OP_TYPE = op,
+            .NDIM = ndim32,
+            .WG_x = workgroupSizeX,
+            .CANDIDATES = candidates.defined(),
+        };
+        Bindings io;
+        kernels::ArgReduce::Push push{
+            .tensor_in = io.read(x),
+            .tensor_out = io.write(out),
+            .metadata = &metadata,
+            .candidates = io.read(candidates),
+            .num_lines = static_cast<uint64_t>(num_lines),
+            .reduce_stride = static_cast<uint32_t>(x.stride(d)),
+            .reduce_size = static_cast<uint32_t>(size),
+            .split = static_cast<uint32_t>(split),
+            .chunk = static_cast<uint32_t>(chunk),
+        };
+        dispatch_kernel(
+            device, shader_key, device->default_subgroup_size, spec, push, io, get_group_count(static_cast<uint64_t>(num_lines * split), workgroupSizeX));
     };
-    dispatch_kernel(device, shader_key, device->default_subgroup_size, spec, push, io, get_group_count(static_cast<uint64_t>(num_lines), workgroupSizeX));
+
+    // too few lines to fill a GPU: long ones go in about sqrt(n) chunks, then the chunks' winners
+    constexpr int64_t few_lines = 1 << 14;
+    constexpr int64_t long_line = 512;
+    if (num_lines < few_lines && reduce_size >= long_line) {
+        int64_t chunk = int64_t(1) << (log2_ceil(reduce_size) / 2);
+        int64_t split = ceil_div(reduce_size, chunk);
+        at::Tensor candidates = at::empty({split, num_lines}, idx.options());
+        dispatch(at::Tensor(), candidates, reduce_size, split, chunk);
+        dispatch(candidates, idx, split, 1, split);
+    } else {
+        dispatch(at::Tensor(), idx, reduce_size, 1, reduce_size);
+    }
 
     return keepdim ? idx : idx.squeeze(d);
 }
