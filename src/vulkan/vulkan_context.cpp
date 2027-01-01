@@ -504,6 +504,8 @@ void VulkanContext::createDeviceWithExtensions()
         if (hasExt(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME)) chainQuery(supportedBfloat16);
         VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE supportedMixedDot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE};
         if (hasExt(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME)) chainQuery(supportedMixedDot);
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT supportedAtomicFloat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+        if (hasExt(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME)) chainQuery(supportedAtomicFloat);
 
         // query which ones are supported
         vkGetPhysicalDeviceFeatures2(device->physicalDevice, &supportedFeatures2);
@@ -554,6 +556,7 @@ void VulkanContext::createDeviceWithExtensions()
         VkPhysicalDeviceShaderBfloat16FeaturesKHR enableBfloat16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR enableCoopMatrices{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
         VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE enableMixedDot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE};
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT enableAtomicFloat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
 
         if (supportedBfloat16.shaderBFloat16Type && enable11.storageBuffer16BitAccess)
         {
@@ -610,6 +613,15 @@ void VulkanContext::createDeviceWithExtensions()
             enableMixedDot.pNext = enable12.pNext;
             enable12.pNext = &enableMixedDot;
             deviceExtensions.push_back(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
+        }
+
+        // index_add_main adds into float32 through buffer addresses, at device scope
+        if (hasExt(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) && supportedAtomicFloat.shaderBufferFloat32AtomicAdd && enable12.vulkanMemoryModelDeviceScope) {
+            device->support_float32_atomic_add = true;
+            enableAtomicFloat.shaderBufferFloat32AtomicAdd = VK_TRUE;
+            enableAtomicFloat.pNext = enable12.pNext;
+            enable12.pNext = &enableAtomicFloat;
+            deviceExtensions.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
         }
 
         // creating the device
