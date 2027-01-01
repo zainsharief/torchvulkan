@@ -25,7 +25,7 @@ VkResult VulkanBuffer::createBuffer(size_t size, MemoryUsage usage)
     {
         case MemoryUsage::DEVICE_ONLY:
             allocInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-            allocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+            if (owner_->vram_heaps.size() == 1) allocInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
             break;
 
         case MemoryUsage::HOST_TO_DEVICE:

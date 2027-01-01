@@ -14,12 +14,36 @@ void DeviceContext::flush()
     shader_manager->flush();
 }
 
-size_t DeviceContext::memoryBudget()
+// the sum over vram_heaps
+VmaBudget DeviceContext::vramBudget()
 {
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(allocator, budgets);
+    VmaBudget total{};
+    for (uint32_t heap : vram_heaps) {
+        total.budget += budgets[heap].budget;
+        total.usage += budgets[heap].usage;
+        total.statistics.blockBytes += budgets[heap].statistics.blockBytes;
+    }
+    return total;
+}
+
+// a buffer can't span heaps, so it may not fit even when their free memory adds up to enough
+size_t DeviceContext::largestHeapRoom()
+{
+    const VkPhysicalDeviceMemoryProperties* props = nullptr;
+    vmaGetMemoryProperties(allocator, &props);
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(allocator, budgets);
+    size_t room = 0;
+    for (uint32_t heap : vram_heaps) room = std::max<size_t>(room, props->memoryHeaps[heap].size - budgets[heap].statistics.blockBytes);
+    return room;
+}
+
+size_t DeviceContext::memoryBudget()
+{
     double limit = support_memory_budget ? VRAM_USAGE_LIMIT : 1.0;
-    uint64_t budget = std::min<uint64_t>(budgets[vram_heap_index].budget, resident_limit.load());
+    uint64_t budget = std::min<uint64_t>(vramBudget().budget, resident_limit.load());
     return static_cast<size_t>(budget * limit);
 }
 
@@ -34,17 +58,11 @@ void DeviceContext::refreshBudget()
 // have reached says only that we are over it by an unknown amount
 bool DeviceContext::budgetExhausted()
 {
-    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
-    vmaGetHeapBudgets(allocator, budgets);
-    return support_memory_budget && budgets[vram_heap_index].budget <= budgets[vram_heap_index].usage;
+    VmaBudget vram = vramBudget();
+    return support_memory_budget && vram.budget <= vram.usage;
 }
 
-size_t DeviceContext::allocatedBlockBytes()
-{
-    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
-    vmaGetHeapBudgets(allocator, budgets);
-    return budgets[vram_heap_index].statistics.blockBytes;
-}
+size_t DeviceContext::allocatedBlockBytes() { return vramBudget().statistics.blockBytes; }
 
 void DeviceContext::waitForFreedMemory(size_t budget, size_t block_bytes, bool exhausted)
 {
@@ -94,7 +112,7 @@ bool DeviceContext::releaseCachedBuffers(size_t size, MemoryUsage usage)
     bool exhausted = budgetExhausted();
 
     bool freed = false;
-    while (exhausted || size > budget || memoryUsage() > budget - size) {
+    while (exhausted || size > budget || memoryUsage() > budget - size || size > largestHeapRoom()) {
         if (!cache.releaseOldestBuffer(usage)) break; // pool empty
         freed = true;
     }
@@ -140,18 +158,15 @@ TuningScratch::~TuningScratch()
 
 bool TuningScratch::active() { return tuning_depth > 0; }
 
-size_t DeviceContext::memoryUsage()
-{
-    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
-    vmaGetHeapBudgets(allocator, budgets);
-    return budgets[vram_heap_index].usage;
-}
+size_t DeviceContext::memoryUsage() { return vramBudget().usage; }
 
 size_t DeviceContext::memoryTotal()
 {
     const VkPhysicalDeviceMemoryProperties* props = nullptr;
     vmaGetMemoryProperties(allocator, &props);
-    return props->memoryHeaps[vram_heap_index].size;
+    size_t total = 0;
+    for (uint32_t heap : vram_heaps) total += props->memoryHeaps[heap].size;
+    return total;
 }
 
 size_t DeviceContext::memoryFree()
