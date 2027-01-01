@@ -18,18 +18,31 @@ struct BiasEpilogue<T : ITorchVulkan> : IMatmulEpilogue<T.Accum>
     }
 }
 
-struct ColumnLoader<T : ITorchVulkan, B : IColumnGather<T>> : IMatmulLoader<T.Accum>
+struct ColumnLoader<T : ITorchVulkan, B : IColumnGather<T>> : IRunLoader<T.Accum> where T.Accum : __BuiltinArithmeticType
 {
     B b;
+    uint64_t source;
 
     T.Accum load(uint batch, uint row, uint col) { return b.load(b.column(col), b.row(row)).toAccum(); }
+    vector<T.Accum, 4> loadRun(uint batch, uint row, uint col) { return loadAccumRun<T>(source, b.index(b.column(col), b.row(row))); }
 }
 
-struct RowLoader<T : ITorchVulkan, A : IColumnGather<T>> : IMatmulLoader<T.Accum>
+struct RowLoader<T : ITorchVulkan, A : IColumnGather<T>> : IRunLoader<T.Accum> where T.Accum : __BuiltinArithmeticType
 {
     A a;
+    uint64_t source;
 
     T.Accum load(uint batch, uint row, uint col) { return a.load(a.column(row), a.row(col)).toAccum(); }
+    vector<T.Accum, 4> loadRun(uint batch, uint row, uint col) { return loadAccumRun<T>(source, a.index(a.column(row), a.row(col))); }
+}
+
+struct WeightLoader<T : ITorchVulkan, A : IWeightLoader<T>> : IRunLoader<T.Accum> where T.Accum : __BuiltinArithmeticType
+{
+    A a;
+    uint64_t source;
+
+    T.Accum load(uint batch, uint row, uint col) { return a.load(batch, row, col); }
+    vector<T.Accum, 4> loadRun(uint batch, uint row, uint col) { return loadAccumRun<T>(source, a.index(batch, row, col)); }
 }
 
 public static const int DIRECT_ROWS = 8;
@@ -57,7 +70,7 @@ void directDot<T : __BuiltinArithmeticType, A : IMatmulLoader<T>, B : IMatmulLoa
 }
 
 void runGemm<T : __BuiltinArithmeticType, let VEC : int,
-    A : IMatmulLoader<T>, B : IMatmulLoader<T>, E : IMatmulEpilogue<T>, S : IMatmulStore<T>>(
+    A : IRunLoader<T>, B : IRunLoader<T>, E : IMatmulEpilogue<T>, S : IMatmulStore<T>>(
     uint3 li, uint3 wg, __ref vector<T, 4> smemA[TILE_K * (TILE_M / 4 + 1)], __ref vector<T, VEC> smemB[TILE_K * (TILE_N / VEC)],
     A a, B b, E epilogue, S out, uint M, uint N, uint K)
 {
@@ -102,36 +115,39 @@ void conv_simd_main<T : ITorchVulkan, let VEC : int>(
     if (MODE == 0)
     {
         WeightRows<T> a = { pcs.weight, g };
+        WeightLoader<T, WeightRows<T>> weights = { a, pcs.weight };
         ForwardColumns<T> b = { pcs.x, g, group };
         GroupedStore<T> out = { pcs.y, g.groups, g.cy, g.outputs };
         uint M = g.cy, N = count, K = g.cx * TAPS;
-        ColumnLoader<T, ForwardColumns<T>> columns = { b };
+        ColumnLoader<T, ForwardColumns<T>> columns = { b, pcs.x };
         BiasEpilogue<T> bias = { pcs.bias, g.cy, group };
-        runGemm<Acc, VEC, WeightRows<T>, ColumnLoader<T, ForwardColumns<T>>, BiasEpilogue<T>, GroupedStore<T>>(
-            li, wg, smemA, smemB, a, columns, bias, out, M, N, K);
+        runGemm<Acc, VEC, WeightLoader<T, WeightRows<T>>, ColumnLoader<T, ForwardColumns<T>>, BiasEpilogue<T>, GroupedStore<T>>(
+            li, wg, smemA, smemB, weights, columns, bias, out, M, N, K);
     }
     else if (MODE == 1 && SUBPIXEL == 1)
     {
         Phase phase = loadPhase(outer, g, ti);
         WeightPhaseColumns<T> a = { pcs.weight, g, group };
+        WeightLoader<T, WeightPhaseColumns<T>> weights = { a, pcs.weight };
         PhaseColumns<T> b = { pcs.y, g, phase, group };
         PhaseStore<T> out = { pcs.x, g, phase, group };
         uint M = g.cx, N = pcs.n * phase.positions, K = g.cy * phase.taps;
-        ColumnLoader<T, PhaseColumns<T>> columns = { b };
+        ColumnLoader<T, PhaseColumns<T>> columns = { b, pcs.y };
         BiasEpilogue<T> bias = { pcs.bias, g.cx, group };
-        runGemm<Acc, VEC, WeightPhaseColumns<T>, ColumnLoader<T, PhaseColumns<T>>, BiasEpilogue<T>, PhaseStore<T>>(
-            li, wg, smemA, smemB, a, columns, bias, out, M, N, K);
+        runGemm<Acc, VEC, WeightLoader<T, WeightPhaseColumns<T>>, ColumnLoader<T, PhaseColumns<T>>, BiasEpilogue<T>, PhaseStore<T>>(
+            li, wg, smemA, smemB, weights, columns, bias, out, M, N, K);
     }
     else if (MODE == 1)
     {
         WeightColumns<T> a = { pcs.weight, g };
+        WeightLoader<T, WeightColumns<T>> weights = { a, pcs.weight };
         GradInputColumns<T> b = { pcs.y, g, group };
         GroupedStore<T> out = { pcs.x, g.groups, g.cx, g.inputs };
         uint M = g.cx, N = pcs.n * g.inputs.d, K = g.cy * TAPS;
-        ColumnLoader<T, GradInputColumns<T>> columns = { b };
+        ColumnLoader<T, GradInputColumns<T>> columns = { b, pcs.y };
         BiasEpilogue<T> bias = { pcs.bias, g.cx, group };
-        runGemm<Acc, VEC, WeightColumns<T>, ColumnLoader<T, GradInputColumns<T>>, BiasEpilogue<T>, GroupedStore<T>>(
-            li, wg, smemA, smemB, a, columns, bias, out, M, N, K);
+        runGemm<Acc, VEC, WeightLoader<T, WeightColumns<T>>, ColumnLoader<T, GradInputColumns<T>>, BiasEpilogue<T>, GroupedStore<T>>(
+            li, wg, smemA, smemB, weights, columns, bias, out, M, N, K);
     }
     else
     {
@@ -140,8 +156,8 @@ void conv_simd_main<T : ITorchVulkan, let VEC : int>(
         GradWeightColumns<T> b = { pcs.x, g, group, first, count };
         BlockStore<T> out = { pcs.weight, g.cy, g.cx * TAPS };
         uint M = g.cy, N = g.cx * TAPS, K = pcs.chunk;
-        RowLoader<T, OutputRows<T>> rows = { a };
-        ColumnLoader<T, GradWeightColumns<T>> columns = { b };
+        RowLoader<T, OutputRows<T>> rows = { a, pcs.y };
+        ColumnLoader<T, GradWeightColumns<T>> columns = { b, pcs.x };
         BiasEpilogue<T> bias = { pcs.bias, g.cy, group };
         runGemm<Acc, VEC, RowLoader<T, OutputRows<T>>, ColumnLoader<T, GradWeightColumns<T>>, BiasEpilogue<T>, BlockStore<T>>(
             li, wg, smemA, smemB, rows, columns, bias, out, M, N, K);

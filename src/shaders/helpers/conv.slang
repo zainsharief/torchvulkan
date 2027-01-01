@@ -23,6 +23,8 @@ __exported import helpers.gemm;
 [[vk::constant_id(CONV_SPEC + 15)]] public const uint SUBPIXEL = 0;
 
 public static const uint TAPS = KERNEL_D * KERNEL_H * KERNEL_W;
+// a 1x1 convolution, whose positions are the same in the input and the output
+public static const bool POINTWISE = TAPS == 1 && UNIT_STRIDE == 1 && PADDED == 0;
 
 public static const uint MAX_PHASE_TAPS = 64;
 public groupshared uint phaseTap[MAX_PHASE_TAPS];
@@ -190,6 +192,11 @@ public int3 tapOffset(uint tap)
     return int3(d * DILATION_D, h * DILATION_H, w * DILATION_W);
 }
 
+public interface IWeightLoader<T : ITorchVulkan> : IMatmulLoader<T.Accum>
+{
+    uint index(uint batch, uint row, uint col);
+}
+
 public interface IColumnGather<T : ITorchVulkan>
 {
     associatedtype Column;
@@ -197,9 +204,10 @@ public interface IColumnGather<T : ITorchVulkan>
     Column column(uint col);
     Row row(uint row);
     T load(Column column, Row row);
+    uint index(Column column, Row row);
 }
 
-public struct WeightRows<T : ITorchVulkan> : IMatmulLoader<T.Accum>
+public struct WeightRows<T : ITorchVulkan> : IWeightLoader<T>
 {
     public uint64_t weight;
     public Geometry g;
@@ -208,18 +216,22 @@ public struct WeightRows<T : ITorchVulkan> : IMatmulLoader<T.Accum>
     {
         return ((T*)weight)[(group * g.cy + row) * g.cx * TAPS + col].toAccum();
     }
+
+    public uint index(uint group, uint row, uint col) { return (group * g.cy + row) * g.cx * TAPS + col; }
 }
 
-public struct WeightColumns<T : ITorchVulkan> : IMatmulLoader<T.Accum>
+// the grad input's weight is [groups][cx][taps][cy] (conv.cpp permutes it), its k tap-major
+public struct WeightColumns<T : ITorchVulkan> : IWeightLoader<T>
 {
     public uint64_t weight;
     public Geometry g;
 
     public T.Accum load(uint group, uint row, uint col)
     {
-        uint m = col / TAPS;
-        return ((T*)weight)[((group * g.cy + m) * g.cx + row) * TAPS + col - m * TAPS].toAccum();
+        return ((T*)weight)[(group * g.cx + row) * TAPS * g.cy + col].toAccum();
     }
+
+    public uint index(uint group, uint row, uint col) { return (group * g.cx + row) * TAPS * g.cy + col; }
 }
 
 public struct OutputLine
@@ -266,6 +278,8 @@ public struct OutputRows<T : ITorchVulkan> : IColumnGather<T>
         T v = ((T*)y)[p.base + line.offset];
         return p.valid ? v : T.ext_zero();
     }
+
+    public uint index(OutputLine line, OutputPosition p) { return p.base + line.offset; }
 }
 
 public struct UnfoldColumn
@@ -294,6 +308,12 @@ public struct ForwardColumns<T : ITorchVulkan> : IColumnGather<T>
     {
         uint item = g.outputs.div(col);
         UnfoldColumn c;
+        if (POINTWISE)
+        {
+            c.origin = int3(0);
+            c.base = (item * g.groups + group) * g.cx * g.inputs.d + col - item * g.inputs.d;
+            return c;
+        }
         c.origin = minusPadding(timesStride(g.outputSize.unflatten(col - item * g.outputs.d)));
         c.base = (item * g.groups + group) * g.cx * g.inputs.d + g.inputSize.flatten(c.origin);
         return c;
@@ -313,6 +333,8 @@ public struct ForwardColumns<T : ITorchVulkan> : IColumnGather<T>
         if (PADDED == 1 && any(uint3(column.origin + row.tap) >= uint3(g.inputSize.size))) return T.ext_zero();
         return ((T*)x)[column.base + row.offset];
     }
+
+    public uint index(UnfoldColumn column, TapRow row) { return column.base + row.offset; }
 }
 
 public struct GatherColumn
@@ -334,6 +356,12 @@ public struct GradInputColumns<T : ITorchVulkan> : IColumnGather<T>
     {
         uint item = g.inputs.div(col);
         GatherColumn c;
+        if (POINTWISE)
+        {
+            c.shifted = int3(0);
+            c.base = (item * g.groups + group) * g.cy * g.outputs.d + col - item * g.outputs.d;
+            return c;
+        }
         c.shifted = plusPadding(g.inputSize.unflatten(col - item * g.inputs.d));
         c.base = (item * g.groups + group) * g.cy * g.outputs.d;
         if (UNIT_STRIDE == 1) c.base += g.outputSize.flatten(c.shifted);
@@ -342,9 +370,10 @@ public struct GradInputColumns<T : ITorchVulkan> : IColumnGather<T>
 
     public TapRow row(uint row)
     {
-        uint m = row / TAPS;
+        uint tap = g.cyDiv.div(row);
+        uint m = row - tap * g.cy;
         TapRow r;
-        r.tap = tapOffset(row - m * TAPS);
+        r.tap = tapOffset(tap);
         r.channel = m;
         r.offset = m * g.outputs.d - g.outputSize.flatten(r.tap);
         return r;
@@ -352,6 +381,7 @@ public struct GradInputColumns<T : ITorchVulkan> : IColumnGather<T>
 
     public T load(GatherColumn column, TapRow row)
     {
+        if (POINTWISE) return ((T*)y)[column.base + row.offset];
         int3 o = column.shifted - row.tap;
         if (UNIT_STRIDE == 1)
         {
@@ -363,9 +393,11 @@ public struct GradInputColumns<T : ITorchVulkan> : IColumnGather<T>
         if (any(timesStride(q) != o) || any(q >= g.outputSize.size)) return T.ext_zero();
         return ((T*)y)[column.base + row.channel * g.outputs.d + g.outputSize.flatten(q)];
     }
+
+    public uint index(GatherColumn column, TapRow row) { return column.base + row.offset; }
 }
 
-public struct WeightPhaseColumns<T : ITorchVulkan> : IMatmulLoader<T.Accum>
+public struct WeightPhaseColumns<T : ITorchVulkan> : IWeightLoader<T>
 {
     public uint64_t weight;
     public Geometry g;
@@ -375,7 +407,13 @@ public struct WeightPhaseColumns<T : ITorchVulkan> : IMatmulLoader<T.Accum>
     {
         uint j = g.cyDiv.div(col);
         uint m = col - j * g.cy;
-        return ((T*)weight)[((group * g.cy + m) * g.cx + row) * TAPS + phaseTap[j]].toAccum();
+        return ((T*)weight)[((group * g.cx + row) * TAPS + phaseTap[j]) * g.cy + m].toAccum();
+    }
+
+    public uint index(uint batch, uint row, uint col)
+    {
+        uint j = g.cyDiv.div(col);
+        return ((group * g.cx + row) * TAPS + phaseTap[j]) * g.cy + col - j * g.cy;
     }
 }
 
@@ -418,6 +456,8 @@ public struct PhaseColumns<T : ITorchVulkan> : IColumnGather<T>
         if (any(uint3(column.at + row.tap) >= uint3(g.outputSize.size))) return T.ext_zero();
         return ((T*)y)[column.base + row.offset];
     }
+
+    public uint index(PhaseColumn column, TapRow row) { return column.base + row.offset; }
 }
 
 public struct PhaseStore<T : ITorchVulkan> : IMatmulStore<T.Accum>
@@ -473,9 +513,15 @@ public struct GradWeightColumns<T : ITorchVulkan> : IColumnGather<T>
         uint k = min(first + row, count - 1);
         uint item = g.outputs.div(k);
         PositionRow r;
+        r.valid = first + row < count;
+        if (POINTWISE)
+        {
+            r.origin = int3(0);
+            r.base = item * g.groups * g.cx * g.inputs.d + k - item * g.inputs.d;
+            return r;
+        }
         r.origin = minusPadding(timesStride(g.outputSize.unflatten(k - item * g.outputs.d)));
         r.base = item * g.groups * g.cx * g.inputs.d + g.inputSize.flatten(r.origin);
-        r.valid = first + row < count;
         return r;
     }
 
@@ -485,6 +531,8 @@ public struct GradWeightColumns<T : ITorchVulkan> : IColumnGather<T>
         if (PADDED == 1 && any(uint3(row.origin + column.tap) >= uint3(g.inputSize.size))) return T.ext_zero();
         return ((T*)x)[row.base + column.offset];
     }
+
+    public uint index(WeightColumn column, PositionRow row) { return row.base + column.offset; }
 }
 
 public struct GroupedStore<T : ITorchVulkan> : IMatmulStore<T.Accum>

@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <mutex>
@@ -91,6 +92,9 @@ public:
     double getTimestamp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
         uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t runs);
 
+    // the GPU time of every batch work submits, for timing a whole op rather than one dispatch; spans nest
+    double timeSpan(const std::function<void()>& work);
+
     // builds the pipeline without recording anything (thread-safe)
     void prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants);
 
@@ -123,6 +127,7 @@ private:
 
     VkQueryPool timestampPool = VK_NULL_HANDLE;
     uint32_t timestampValidBits = 0;
+    std::vector<double> spans_; // each open span's time so far
 
     VkQueryPool timestampQueries();
     double readTimestamps(uint32_t runs);

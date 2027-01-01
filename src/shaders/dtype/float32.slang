@@ -8,6 +8,11 @@ public extension float : ITorchVulkan
     {
         [ForceUnroll] for (int k = 0; k < N; k++) if (uint(k) < count) ((float*)address)[index + uint64_t(k)] = values[k];
     }
+    public override static void loadRun(uint64_t address, uint64_t index, out float run[4])
+    {
+        vector<float, 4> v = loadAligned<16>((vector<float, 4>*)(address + index * 4));
+        [ForceUnroll] for (int k = 0; k < 4; k++) run[k] = v[k];
+    }
 
     public typealias Accum = float;
     public float toAccum() { return this; }

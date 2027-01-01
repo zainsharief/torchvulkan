@@ -315,6 +315,9 @@ KERNELS = [
     Kernel('conv_simd', 'ops/conv_simd.slang', [
         Entry('conv_simd_main', FLOATS, ('vec',)),
     ]),
+    Kernel('conv_depthwise', 'ops/conv_depthwise.slang', [
+        Entry('conv_depthwise_main', FLOATS),
+    ]),
     Kernel('winograd_transform', 'ops/winograd_transform.slang', [
         Entry('winograd_transform_main', FLOATS),
     ]),

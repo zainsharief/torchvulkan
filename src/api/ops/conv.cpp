@@ -4,6 +4,7 @@
 #include <c10/util/accumulate.h>
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <tuple>
 #include <vector>
 #include "vulkan/vulkan_context.h"
@@ -484,6 +485,36 @@ int64_t conv_simd_items(const ConvPass& c)
     return c.items_per_dispatch(launch.direct ? CONV_WG * CONV_WG * CONV_DIRECT_COLUMNS : CONV_TILE_N);
 }
 
+// VEC_LOADS in helpers/gemm_simd.slang: the operands whose runs of 4 are all aligned, those of the feature maps within an item.
+// The one with taps applied is only aligned in a 1x1 convolution
+uint32_t conv_simd_vec_loads(const ConvPass& c)
+{
+    const ConvProblem& p = c.p;
+    auto aligned_runs = [](const at::Tensor& t, std::initializer_list<int64_t> sizes) {
+        return get_tensor_address(t) % (4 * t.element_size()) == 0 && std::all_of(sizes.begin(), sizes.end(), [](int64_t size) { return size % 4 == 0; });
+    };
+    int64_t inputs = c10::multiply_integers(p.in);
+    int64_t outputs = c10::multiply_integers(p.out);
+    bool pointwise = c.taps == 1 && conv_unit_stride(p.g) && !conv_padded(p.g);
+    bool runs_a = false;
+    bool runs_b = false;
+    switch (c.mode) {
+        case ConvMode::FORWARD:
+            runs_a = aligned_runs(c.weight, {p.cx * c.taps});
+            runs_b = pointwise && aligned_runs(c.x, {inputs});
+            break;
+        case ConvMode::GRAD_INPUT:
+            runs_a = aligned_runs(c.weight, {p.cy});
+            runs_b = pointwise && aligned_runs(c.y, {outputs});
+            break;
+        case ConvMode::GRAD_WEIGHT: // whole splits only: a short one zeroes the positions past its end one by one
+            runs_a = p.n * outputs == c.splits * c.chunk && aligned_runs(c.y, {outputs, c.chunk});
+            runs_b = runs_a && pointwise && aligned_runs(c.x, {inputs});
+            break;
+    }
+    return (runs_a ? 1u : 0u) | (runs_b ? 2u : 0u);
+}
+
 // the cooperative-matrix tuner times this too: emulated cooperative matrices can lose to it by far
 TuneDispatch conv_simd_dispatch(const ConvPass& c, int64_t item0, int64_t items)
 {
@@ -500,7 +531,9 @@ TuneDispatch conv_simd_dispatch(const ConvPass& c, int64_t item0, int64_t items)
         .HAS_BIAS = c.bias.defined(),
         .TILE_M = launch.tile_m,
         .DIRECT = launch.direct,
-        .B_KMAJOR = 0,
+        .B_KMAJOR = c.mode == ConvMode::GRAD_WEIGHT,
+        .VEC_LOADS = conv_simd_vec_loads(c),
+        .A_MMAJOR = false,
     };
     Bindings io;
     auto push = conv_push<kernels::ConvSimd::Push>(io, c, item0, items);
@@ -598,10 +631,65 @@ bool dispatch_conv_coop_shader(const ConvPass& c)
     return true;
 }
 
+const uint32_t DEPTHWISE_WG = 256; // WG_MAX in conv_depthwise.slang
+const int64_t DEPTHWISE_RUN = 8; // RUN_MAX in conv_depthwise.slang
+const int64_t DEPTHWISE_SPAN = 24; // SPAN_MAX in conv_depthwise.slang
+
+// neighbouring columns a thread computes together: as many as their taps' span allows, 1 to compute each on its own
+int64_t depthwise_run(ConvMode mode, const ConvGeometry& g)
+{
+    int64_t stride = g.stride.back();
+    int64_t reach = (g.kernel.back() - 1) * g.dilation.back();
+    // at least span() in conv_depthwise.slang
+    auto span = [&](int64_t run) { return mode == ConvMode::GRAD_INPUT ? reach / stride + (run + stride) / stride + 1 : (run - 1) * stride + reach + 1; };
+    int64_t run = DEPTHWISE_RUN;
+    while (run > 1 && (span(run) > DEPTHWISE_SPAN || (mode == ConvMode::GRAD_INPUT && run % stride != 0))) run /= 2;
+    return run;
+}
+
+bool depthwise_applies(ConvMode mode, const ConvProblem& p, const at::Tensor& x)
+{
+    if (p.cx != 1 || p.cy != 1) return false;
+    DeviceContext* device = get_device_context(x);
+    const auto& limits = device->properties.limits;
+    if (!can_dispatch(device, torchvulkan::Kernel::CONV_DEPTHWISE, x.scalar_type())) return false;
+    if (std::min(limits.maxComputeWorkGroupSize[0], limits.maxComputeWorkGroupInvocations) < DEPTHWISE_WG) return false;
+    if (mode != ConvMode::GRAD_WEIGHT) return true;
+    return c10::multiply_integers(p.g.kernel) <= DEPTHWISE_WG && (p.g.kernel.back() - 1) * p.g.dilation.back() < DEPTHWISE_SPAN &&
+        p.groups <= limits.maxComputeWorkGroupCount[1];
+}
+
+// the grad weight writes [splits, channels, taps] partial sums, each over `chunk` runs of the output rows
+void dispatch_conv_depthwise_shader(const ConvPass& c)
+{
+    int64_t run = depthwise_run(c.mode, c.p.g);
+    kernels::ConvDepthwise::Spec spec{
+        .geometry = conv_geometry_spec(c),
+        .WG_x = DEPTHWISE_WG,
+        .HAS_BIAS = c.bias.defined(),
+        .RUN = run,
+    };
+    Bindings io;
+    auto push = conv_push<kernels::ConvDepthwise::Push>(io, c, 0, c.p.n);
+
+    uint32_t groups_x = static_cast<uint32_t>(c.splits);
+    uint32_t groups_y = static_cast<uint32_t>(c.p.groups);
+    if (c.mode != ConvMode::GRAD_WEIGHT) {
+        const std::vector<int64_t>& size = c.mode == ConvMode::FORWARD ? c.p.out : c.p.in;
+        int64_t lines = c.p.n * c.p.groups * c10::multiply_integers(size) / size.back();
+        groups_x = get_group_count(lines * ceil_div(size.back(), run), DEPTHWISE_WG);
+        groups_y = 1;
+    }
+    dispatch_kernel(c.device, ShaderKey{torchvulkan::Kernel::CONV_DEPTHWISE, c.dtype}, c.device->default_subgroup_size, spec, push, io, groups_x, groups_y);
+}
+
 void dispatch_conv_shader(ConvMode mode, const ConvProblem& p, const at::Tensor& x, const at::Tensor& weight, const at::Tensor& y, const at::Tensor& bias,
     int64_t splits = 1, int64_t chunk = 0)
 {
-    ConvPass c(mode, p, x, weight, y, bias, splits, chunk);
+    // the grad input's taps come first along k, WeightColumns' order in helpers/conv.slang
+    at::Tensor w = mode == ConvMode::GRAD_INPUT ? weight.reshape({p.groups, p.cy, p.cx, -1}).permute({0, 2, 3, 1}).contiguous() : weight;
+    ConvPass c(mode, p, x, w, y, bias, splits, chunk);
+    if (depthwise_applies(mode, p, x)) return dispatch_conv_depthwise_shader(c);
     if (c.device->support_coopmat && dispatch_conv_coop_shader(c)) return;
 
     int64_t per_dispatch = conv_simd_items(c);
@@ -881,35 +969,113 @@ at::Tensor winograd_grad_weight(const ConvProblem& p, const at::Tensor& x, const
     return grad_weight;
 }
 
+at::Tensor strided_positions(const at::Tensor& x, const ConvGeometry& g)
+{
+    at::Tensor positions = x;
+    for (size_t d = 0; d < g.stride.size(); d++) positions = positions.slice(static_cast<int64_t>(2 + d), 0, c10::nullopt, g.stride[d]);
+    return positions;
+}
+
+// a 1x1 convolution is a GEMM over the strided positions. A transposed one's output padding can leave more of them than p.out
+bool pointwise(const ConvProblem& p)
+{
+    return p.groups == 1 && c10::multiply_integers(p.g.kernel) == 1 && !conv_padded(p.g) && window_counts(p.in, p.g) == p.out;
+}
+
+std::vector<int64_t> activation_sizes(int64_t n, int64_t channels, const std::vector<int64_t>& spatial)
+{
+    std::vector<int64_t> sizes = {n, channels};
+    sizes.insert(sizes.end(), spatial.begin(), spatial.end());
+    return sizes;
+}
+
+// `positions` holds the gradient at the strided positions; the others are zero
+at::Tensor scatter_positions(const at::Tensor& positions, const ConvProblem& p)
+{
+    if (conv_unit_stride(p.g)) return positions;
+    at::Tensor grad_input = at::zeros(activation_sizes(p.n, p.cx, p.in), positions.options());
+    strided_positions(grad_input, p.g).copy_(positions);
+    return grad_input;
+}
+
+at::Tensor pointwise_forward(const ConvProblem& p, const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias)
+{
+    at::Tensor w = weight.reshape({1, p.cy, p.cx}).expand({p.n, p.cy, p.cx});
+    at::Tensor columns = strided_positions(x, p.g).reshape({p.n, p.cx, -1});
+    at::Tensor y = bias.defined() ? at::baddbmm(bias.view({p.cy, 1}), w, columns) : at::bmm(w, columns);
+    return y.view(activation_sizes(p.n, p.cy, p.out));
+}
+
+at::Tensor pointwise_grad_input(const ConvProblem& p, const at::Tensor& y, const at::Tensor& weight)
+{
+    at::Tensor w = weight.reshape({1, p.cy, p.cx}).transpose(1, 2).expand({p.n, p.cx, p.cy});
+    at::Tensor product = at::bmm(w, y.reshape({p.n, p.cy, -1}));
+    return scatter_positions(product.view(activation_sizes(p.n, p.cx, p.out)), p);
+}
+
+using ConvRoute = std::function<at::Tensor()>;
+
+// the faster of two ways to run a pass, timed the first time each problem is seen
+at::Tensor run_faster(std::string_view pass, const ConvProblem& p, const at::Tensor& like, const ConvRoute& first, const ConvRoute& second)
+{
+    TuneKey key = TuneKey().add(pass, static_cast<uint64_t>(like.scalar_type())).add("n", p.n).add("groups", p.groups).add("cx", p.cx).add("cy", p.cy);
+    for (size_t d = 0; d < p.in.size(); d++) {
+        key.add("in", p.in[d]).add("out", p.out[d]).add("kernel", p.g.kernel[d]).add("stride", p.g.stride[d]);
+        key.add("padding", p.g.padding[d]).add("dilation", p.g.dilation[d]);
+    }
+    size_t route = get_device_context(like)->tuner->choose(key, {[&]() { return first().defined(); }, [&]() { return second().defined(); }});
+    if (route == 0) {
+        if (at::Tensor out = first(); out.defined()) return out;
+    }
+    return second();
+}
+
 at::Tensor implicit_forward(const ConvProblem& p, const at::Tensor& x, const at::Tensor& weight, const at::Tensor& bias)
 {
-    if (at::Tensor y = winograd_conv(p, x, weight, bias, false); y.defined()) return y;
-    std::vector<int64_t> shape = {p.n, p.groups * p.cy};
-    shape.insert(shape.end(), p.out.begin(), p.out.end());
-    at::Tensor y = at::empty(shape, x.options());
-    dispatch_conv_shader(ConvMode::FORWARD, p, x, weight, y, bias);
-    return y;
+    if (pointwise(p)) return pointwise_forward(p, x, weight, bias);
+    auto winograd = [&]() { return winograd_conv(p, x, weight, bias, false); };
+    auto implicit = [&]() {
+        at::Tensor y = at::empty(activation_sizes(p.n, p.groups * p.cy, p.out), x.options());
+        dispatch_conv_shader(ConvMode::FORWARD, p, x, weight, y, bias);
+        return y;
+    };
+    return winograd_applies(p, x, p.cx, p.cy, p.out) ? run_faster("winograd forward", p, x, winograd, implicit) : implicit();
 }
 
 at::Tensor implicit_grad_input(const ConvProblem& p, const at::Tensor& y, const at::Tensor& weight, const at::Tensor& bias)
 {
-    if (at::Tensor x = winograd_conv(p, y, weight, bias, true); x.defined()) return x;
-    std::vector<int64_t> shape = {p.n, p.groups * p.cx};
-    shape.insert(shape.end(), p.in.begin(), p.in.end());
-    at::Tensor x = at::empty(shape, y.options());
-    dispatch_conv_shader(ConvMode::GRAD_INPUT, p, x, weight, y, bias);
-    return x;
+    if (pointwise(p) && !bias.defined()) return pointwise_grad_input(p, y, weight);
+    auto winograd = [&]() { return winograd_conv(p, y, weight, bias, true); };
+    auto implicit = [&]() {
+        at::Tensor x = at::empty(activation_sizes(p.n, p.groups * p.cx, p.in), y.options());
+        dispatch_conv_shader(ConvMode::GRAD_INPUT, p, x, weight, y, bias);
+        return x;
+    };
+    return winograd_applies(p, y, p.cy, p.cx, p.in) ? run_faster("winograd grad input", p, y, winograd, implicit) : implicit();
 }
 
-at::Tensor implicit_grad_weight(const ConvProblem& p, const at::Tensor& x, const at::Tensor& y, c10::IntArrayRef weight_sizes)
+struct GradWeightSplits {
+    int64_t splits;
+    int64_t chunk;
+};
+
+GradWeightSplits depthwise_splits(const ConvProblem& p)
 {
-    if (at::Tensor w = winograd_grad_weight(p, x, y); w.defined()) return w.view(weight_sizes);
-    DeviceContext* device = get_device_context(x);
+    int64_t rows = p.n * c10::multiply_integers(p.out) / p.out.back();
+    int64_t runs = rows * ceil_div(p.out.back(), depthwise_run(ConvMode::GRAD_WEIGHT, p.g));
+    int64_t lanes = DEPTHWISE_WG / (c10::multiply_integers(p.g.kernel) / p.g.kernel.back());
+    int64_t splits = std::max<int64_t>(1, std::min(ceil_div(256, p.groups), runs / (8 * lanes)));
+    int64_t chunk = ceil_div(runs, splits);
+    return {ceil_div(runs, chunk), chunk};
+}
+
+GradWeightSplits gemm_splits(const ConvProblem& p, DeviceContext* device, at::ScalarType dtype)
+{
     const int64_t target_threads = 65536;
     const int64_t min_chunk = 256;
     int64_t taps = c10::multiply_integers(p.g.kernel);
     int64_t length = p.n * c10::multiply_integers(p.out);
-    ConvLaunch launch = conv_launch(device, x.scalar_type(), p.cy);
+    ConvLaunch launch = conv_launch(device, dtype, p.cy);
     auto [grid_x, grid_y] = conv_grid(launch, p.cy, p.cx * taps);
     int64_t threads = launch.direct ? p.cx * taps * grid_y * p.groups : grid_x * grid_y * CONV_WG * CONV_WG * p.groups;
     int64_t max_splits = std::max<int64_t>(1, device->properties.limits.maxComputeWorkGroupCount[2] / p.groups);
@@ -920,13 +1086,27 @@ at::Tensor implicit_grad_weight(const ConvProblem& p, const at::Tensor& x, const
     }
     splits = std::min(splits, max_splits);
     int64_t chunk = ceil_div(ceil_div(length, splits), CONV_TILE_K) * CONV_TILE_K;
-    splits = ceil_div(length, chunk);
+    return {ceil_div(length, chunk), chunk};
+}
 
-    at::Tensor partial = at::empty({splits, p.groups * p.cy, p.cx * taps}, x.options().dtype(reduce_accumulate_dtype(x.scalar_type())));
+at::Tensor split_grad_weight(const ConvProblem& p, const at::Tensor& x, const at::Tensor& y)
+{
+    bool depthwise = depthwise_applies(ConvMode::GRAD_WEIGHT, p, x);
+    auto [splits, chunk] = depthwise ? depthwise_splits(p) : gemm_splits(p, get_device_context(x), x.scalar_type());
+    at::Tensor partial =
+        at::empty({splits, p.groups * p.cy, p.cx * c10::multiply_integers(p.g.kernel)}, x.options().dtype(reduce_accumulate_dtype(x.scalar_type())));
     if (!fits_32bit_indexing({partial})) return at::Tensor();
     dispatch_conv_shader(ConvMode::GRAD_WEIGHT, p, x, partial, y, at::Tensor(), splits, chunk);
     at::Tensor summed = splits == 1 ? partial.squeeze(0) : at::sum(partial, 0);
-    return summed.to(x.scalar_type()).view(weight_sizes);
+    return summed.to(x.scalar_type());
+}
+
+at::Tensor implicit_grad_weight(const ConvProblem& p, const at::Tensor& x, const at::Tensor& y, c10::IntArrayRef weight_sizes)
+{
+    auto winograd = [&]() { return winograd_grad_weight(p, x, y); };
+    auto split = [&]() { return split_grad_weight(p, x, y); };
+    at::Tensor grad_weight = winograd_applies(p, x, p.cx, p.cy, p.out) ? run_faster("winograd grad weight", p, x, winograd, split) : split();
+    return grad_weight.defined() ? grad_weight.view(weight_sizes) : grad_weight;
 }
 
 ConvProblem forward_problem(
@@ -988,11 +1168,11 @@ at::Tensor convolution_vulkan(
         output_size = transposed_output_size(input, g, output_padding);
     }
 
+    at::Tensor b = bias.has_value() && bias->defined() ? bias->contiguous() : at::Tensor();
+    at::MemoryFormat format = conv_memory_format(input, weight);
     at::Tensor xc = input.contiguous();
     at::Tensor w = weight.contiguous();
-    at::Tensor b = bias.has_value() && bias->defined() ? bias->contiguous() : at::Tensor();
     ConvProblem p = transposed ? transposed_problem(xc, w, g, groups, output_size) : forward_problem(xc, w, g, groups);
-    at::MemoryFormat format = conv_memory_format(input, weight);
     if (implicit_gemm_supported(p, {xc, w, b})) {
         return (transposed ? implicit_grad_input(p, xc, w, b) : implicit_forward(p, xc, w, b)).contiguous(format);
     }
@@ -1020,16 +1200,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_vulkan(const
     at::Tensor grad_input, grad_weight, grad_bias;
     std::vector<int64_t> spatial(input.sizes().begin() + 2, input.sizes().end());
 
-    at::Tensor go = grad_output.contiguous();
-    at::Tensor in = input.contiguous();
-    at::Tensor w = weight.contiguous();
-    std::vector<int64_t> grad_spatial(go.sizes().begin() + 2, go.sizes().end());
-    ConvProblem p = transposed ? transposed_problem(in, w, g, groups, grad_spatial) : forward_problem(in, w, g, groups, grad_spatial);
-    const at::Tensor& x = transposed ? go : in;
-    const at::Tensor& y = transposed ? in : go;
-    if (implicit_gemm_supported(p, {x, w, y})) {
-        if (output_mask[0]) grad_input = transposed ? implicit_forward(p, go, w, at::Tensor()) : implicit_grad_input(p, go, w, at::Tensor());
-        if (output_mask[1]) grad_weight = implicit_grad_weight(p, x, y, weight.sizes());
+    std::vector<int64_t> grad_spatial(grad_output.sizes().begin() + 2, grad_output.sizes().end());
+    ConvProblem p = transposed ? transposed_problem(input, weight, g, groups, grad_spatial) : forward_problem(input, weight, g, groups, grad_spatial);
+    at::MemoryFormat format = conv_memory_format(input, weight);
+    if (output_mask[0] || output_mask[1]) {
+        at::Tensor go = grad_output.contiguous();
+        at::Tensor in = input.contiguous();
+        at::Tensor w = weight.contiguous();
+        const at::Tensor& x = transposed ? go : in;
+        const at::Tensor& y = transposed ? in : go;
+        if (implicit_gemm_supported(p, {x, w, y})) {
+            if (output_mask[0]) grad_input = transposed ? implicit_forward(p, go, w, at::Tensor()) : implicit_grad_input(p, go, w, at::Tensor());
+            if (output_mask[1]) grad_weight = implicit_grad_weight(p, x, y, weight.sizes());
+        }
     }
 
     if (output_mask[0] && !grad_input.defined()) {
@@ -1048,7 +1231,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_vulkan(const
         for (int64_t d = 0; d < dims; d++) reduce.push_back(2 + d);
         grad_bias = at::sum(grad_output, reduce);
     }
-    at::MemoryFormat format = conv_memory_format(input, weight);
     if (grad_input.defined()) grad_input = grad_input.contiguous(format);
     if (grad_weight.defined()) grad_weight = grad_weight.contiguous(format);
     return std::make_tuple(grad_input, grad_weight, grad_bias);

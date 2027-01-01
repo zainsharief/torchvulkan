@@ -115,8 +115,13 @@ void VulkanShaderManager::submit()
 
     // if this throws the GPU may still be using the staging buffers, so they are leaked rather than reused
     const bool profiled = Profiler::active() && supportsTimestamps();
-    dispatcher.dispatch(batch, profiled ? timestampQueries() : VK_NULL_HANDLE);
-    if (profiled) Profiler::record(*batch.back(), device->index, readTimestamps(1));
+    const bool timed = profiled || !spans_.empty();
+    dispatcher.dispatch(batch, timed ? timestampQueries() : VK_NULL_HANDLE);
+    if (timed) {
+        const double ns = readTimestamps(1);
+        for (double& span : spans_) span += ns;
+        if (profiled) Profiler::record(*batch.back(), device->index, ns);
+    }
 
     for (VulkanBuffer* buffer : release) device->cache.deleteBuffer(buffer);
     device->trimToBudget();
@@ -272,6 +277,27 @@ double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, c
     device->cache.deleteFence(fence);
     metadata_offset = 0;
     return readTimestamps(runs);
+}
+
+double VulkanShaderManager::timeSpan(const std::function<void()>& work)
+{
+    TORCH_CHECK(timestampValidBits > 0, "torchvulkan [ERROR]: the compute queue of '", device->properties.deviceName, "' does not support timestamps.");
+    std::unique_lock<std::mutex> lock(record_mutex_);
+    submit(); // work queued before the span isn't part of it
+    spans_.push_back(0.0);
+    lock.unlock();
+    try {
+        work();
+        lock.lock();
+        submit();
+    } catch (...) {
+        if (!lock.owns_lock()) lock.lock();
+        spans_.pop_back();
+        throw;
+    }
+    const double ns = spans_.back();
+    spans_.pop_back();
+    return ns;
 }
 
 VkQueryPool VulkanShaderManager::timestampQueries()

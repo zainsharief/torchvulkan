@@ -60,10 +60,7 @@ void matmul_simd_main<T : ITorchVulkan, let VEC : int>(
 // DOT2_GROUP_M row tiles per column tile, so a weight larger than the GPU's caches is read once per group instead of
 // once per row tile.
 
-// id 9: gemm_simd's ids run to 8 (conv_simd uses 6)
-[[vk::constant_id(9)]] const uint VEC_LOADS = 0;
-// A is M-major (a transposed A, as in a weight gradient grad_out^T @ x): loaded like an N-major B
-[[vk::constant_id(10)]] const uint A_MMAJOR = 0;
+// gemm_simd's ids run to 10 (conv_simd uses 6)
 [[vk::constant_id(11)]] const uint DOT2_GROUP_M = 1;
 
 static const int D2_TILE_N = 128;
