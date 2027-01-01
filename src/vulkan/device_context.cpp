@@ -121,10 +121,15 @@ namespace {
 thread_local int tuning_depth = 0;
 }
 
-TuningScratch::TuningScratch(DeviceContext* device) : device_(device) { tuning_depth++; }
+TuningScratch::TuningScratch(DeviceContext* device) : device_(device)
+{
+    tuning_depth++;
+    device->shader_manager->beginTuning();
+}
 
 TuningScratch::~TuningScratch()
 {
+    device_->shader_manager->endTuning();
     if (--tuning_depth > 0) return;
     try {
         device_->releaseTuningBuffers();
@@ -199,9 +204,7 @@ void DeviceContext::trackBuffer(VulkanBuffer* buffer)
         total_buffer_bytes.fetch_add(buffer->size());
     }
     std::lock_guard<std::mutex> lock(live_mutex);
-    buffer->live_next_ = live_head;
-    if (live_head != nullptr) live_head->live_prev_ = buffer;
-    live_head = buffer;
+    live_buffers.insert(buffer);
 }
 
 void DeviceContext::recordBufferFree(VulkanBuffer* buffer)
@@ -215,10 +218,7 @@ void DeviceContext::untrackBuffer(VulkanBuffer* buffer)
 {
     if (buffer->usage() == MemoryUsage::DEVICE_ONLY && !buffer->imported()) recordBufferFree(buffer);
     std::lock_guard<std::mutex> lock(live_mutex);
-    if (buffer->live_prev_ != nullptr) buffer->live_prev_->live_next_ = buffer->live_next_;
-    else live_head = buffer->live_next_;
-    if (buffer->live_next_ != nullptr) buffer->live_next_->live_prev_ = buffer->live_prev_;
-    buffer->live_prev_ = buffer->live_next_ = nullptr;
+    live_buffers.erase(buffer);
 }
 
 void DeviceContext::destroy()
@@ -236,14 +236,8 @@ void DeviceContext::destroy()
     // buffers still alive here belong to tensors Python never freed
     {
         std::lock_guard<std::mutex> lock(live_mutex);
-        for (VulkanBuffer* buffer = live_head; buffer != nullptr;) 
-        {
-            VulkanBuffer* next = buffer->live_next_;
-            buffer->live_prev_ = buffer->live_next_ = nullptr;
-            buffer->release();
-            buffer = next;
-        }
-        live_head = nullptr;
+        for (VulkanBuffer* buffer : live_buffers) buffer->release();
+        live_buffers.clear();
     }
 
     if (commandPool != VK_NULL_HANDLE) device_table.vkDestroyCommandPool(device, commandPool, nullptr);

@@ -211,6 +211,10 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
     }
 
     TuneConfig best = fastest(space, build);
+    if (!best.empty() && best.ns > 0) {
+        TuneDispatch winner = build(best);
+        device->shader_manager->prepare(winner.key, winner.subgroupSize, winner.spd, /* tuning = */ false);
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto [it, inserted] = results_.emplace(key, std::move(best));
@@ -341,7 +345,7 @@ void Autotuner::compile(const std::vector<TuneConfig>& configs, BuildDispatch bu
     auto work = [&]() {
         for (size_t i; (i = next++) < pipelines.size();) {
             try {
-                device->shader_manager->prepare(pipelines[i].key, pipelines[i].subgroup, pipelines[i].spd);
+                device->shader_manager->prepare(pipelines[i].key, pipelines[i].subgroup, pipelines[i].spd, /* tuning = */ true);
             } catch (...) {
                 // fails again when timed, and is skipped there
             }

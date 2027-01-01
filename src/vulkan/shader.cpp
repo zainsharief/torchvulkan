@@ -128,7 +128,7 @@ void VulkanShaderManager::submit()
 }
 
 OpInfo* VulkanShaderManager::buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
-    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX)
+    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX, bool tuning)
 {
     const VkPhysicalDeviceLimits& limits = device->properties.limits;
     if (baseX == 0 && groupX > limits.maxComputeWorkGroupCount[0] && groupY == 1 && groupZ == 1) {
@@ -142,7 +142,7 @@ OpInfo* VulkanShaderManager::buildComputeOp(ShaderKey key, uint32_t subgroupSize
     );
     uint32_t binary = resolveBinary(key);
     checkLayout(binary, specConstants, &pushConstants);
-    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants.build(), baseX > 0);
+    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants.build(), baseX > 0, tuning);
 
     OpInfo* info = new OpInfo();
     info->type = OpType::COMPUTE;
@@ -196,7 +196,7 @@ double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, c
 {
     TORCH_CHECK(timestampValidBits > 0, "torchvulkan [ERROR]: the compute queue of '", device->properties.deviceName, "' does not support timestamps.");
 
-    OpInfo* built = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ);
+    OpInfo* built = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ, /* baseX = */ 0, /* tuning = */ true);
     OpInfo op = *built;
     delete built;
 
@@ -386,7 +386,7 @@ uint32_t VulkanShaderManager::resolveBinary(ShaderKey key) const
     TORCH_CHECK(false, "torchvulkan [ERROR]: no ", kernel, " shader was compiled for ", key.dtype, " -> ", key.dtype2, " on this device.");
 }
 
-ShaderSubmitInfo VulkanShaderManager::allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase)
+ShaderSubmitInfo VulkanShaderManager::allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase, bool tuning)
 {
     auto& cache = dispatchBase ? dispatchBaseCache : shaderCache;
     VkShaderModule shaderModule;
@@ -394,7 +394,10 @@ ShaderSubmitInfo VulkanShaderManager::allocateShader(uint32_t binary, uint32_t s
         std::lock_guard<std::mutex> lock(cache_mutex_);
         auto& shaderMap = cache[binary][subgroupSize];
         auto it = shaderMap.find(spec.key);
-        if (it != shaderMap.end()) return it->second;
+        if (it != shaderMap.end()) {
+            it->second.tuning &= tuning;
+            return it->second;
+        }
         shaderModule = allocateShaderModule(binary);
     }
 
@@ -402,17 +405,37 @@ ShaderSubmitInfo VulkanShaderManager::allocateShader(uint32_t binary, uint32_t s
     VkPipeline pipeline = createPipeline(binary, shaderModule, subgroupSize, spec, dispatchBase);
 
     std::lock_guard<std::mutex> lock(cache_mutex_);
-    auto [it, inserted] = cache[binary][subgroupSize].try_emplace(std::string(spec.key), ShaderSubmitInfo{pipeline, pipelineLayout});
+    auto [it, inserted] = cache[binary][subgroupSize].try_emplace(std::string(spec.key), ShaderSubmitInfo{pipeline, pipelineLayout, tuning});
     // another thread built the same pipeline meanwhile: keep theirs
     if (!inserted) device->device_table.vkDestroyPipeline(device->device, pipeline, nullptr);
+    it->second.tuning &= tuning;
     return it->second;
 }
 
-void VulkanShaderManager::prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants)
+void VulkanShaderManager::beginTuning()
+{
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    tuning_scopes_++;
+}
+
+void VulkanShaderManager::endTuning()
+{
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    if (--tuning_scopes_ > 0) return;
+
+    auto destroyTuned = [&](const auto& entry) {
+        if (entry.second.tuning) device->device_table.vkDestroyPipeline(device->device, entry.second.pipeline, nullptr);
+        return entry.second.tuning;
+    };
+    for (auto& bySubgroup : shaderCache)
+        for (auto& [size, shaderMap] : bySubgroup) std::erase_if(shaderMap, destroyTuned);
+}
+
+void VulkanShaderManager::prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, bool tuning)
 {
     uint32_t binary = resolveBinary(key);
     checkLayout(binary, specConstants, nullptr);
-    allocateShader(binary, subgroupSize, specConstants.build());
+    allocateShader(binary, subgroupSize, specConstants.build(), /* dispatchBase = */ false, tuning);
 }
 
 void VulkanShaderManager::checkLayout(uint32_t binary, const SpecializationBuilder& spec, const PushConstantBuilder* pcs)

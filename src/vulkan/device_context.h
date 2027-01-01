@@ -7,6 +7,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 
 #include "vk_mem_alloc.h"
 #include "cache.h"
@@ -140,7 +141,7 @@ struct DeviceContext {
 
 private:
     std::mutex live_mutex;
-    VulkanBuffer* live_head = nullptr;
+    std::unordered_set<VulkanBuffer*> live_buffers;
     std::atomic<int64_t> budget_read_at{0}; // steady-clock ns
     std::atomic<uint64_t> resident_limit{UINT64_MAX};
     void refreshBudget();
