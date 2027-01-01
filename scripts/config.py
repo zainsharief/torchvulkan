@@ -123,6 +123,7 @@ class Kernel:
     module: str # path relative to src/shaders
     entries: list
     coop_dims: tuple = None # (spec constant id, placeholder) pairs that scripts/splice_coop_dims.py swaps into CoopMat dimensions
+    capabilities: str = None # SPIR-V capabilities beyond cooperative matrices and buffer addresses, joined with +
 
 
 @dataclass(frozen=True)
@@ -241,6 +242,9 @@ KERNELS = [
     Kernel('scatter', 'ops/scatter.slang', [
         Entry('scatter_main', ALL_DTYPES),
     ]),
+    Kernel('index_add', 'ops/index_add.slang', [
+        Entry('index_add_main', [F32, F16, BF16] + EMULATED_FLOATS),
+    ], capabilities='spvAtomicFloat32AddEXT'),
     Kernel('searchsorted', 'ops/searchsorted.slang', [
         Entry('searchsorted_main', ALL_DTYPES),
     ]),

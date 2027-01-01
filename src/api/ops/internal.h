@@ -59,6 +59,10 @@ std::optional<at::Tensor> softmax_shader(const at::Tensor& self, int64_t dim, bo
 std::optional<at::Tensor> softmax_backward_shader(
     const at::Tensor& grad_output, const at::Tensor& output, int64_t dim, at::ScalarType input_dtype, bool log);
 
+// ops/scatter.cpp
+bool can_index_add(const at::Tensor& self, int64_t keys);
+void dispatch_index_add_shader(const at::Tensor& out, const at::Tensor& src, const at::Tensor& index, int64_t rows, int64_t d, int64_t skip = -1);
+
 // ops/reduce.cpp
 at::Tensor sum_vulkan(const at::Tensor& self, c10::optional<at::ScalarType> dtype);
 

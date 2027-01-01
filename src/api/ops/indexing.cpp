@@ -9,6 +9,7 @@
 #include "vulkan/memory.h"
 #include "vulkan/vulkan_context.h"
 #include "api/ops/helpers.h"
+#include "api/ops/internal.h"
 #include "api/fallback.h"
 
 namespace {
@@ -328,6 +329,12 @@ at::Tensor embedding_dense_backward_vulkan(
     {
         TORCHVULKAN_FALLBACK("This embedding backward can't run on the Vulkan device. Falling back to CPU.");
         return at::embedding_dense_backward(grad_output.cpu(), indices.cpu(), num_weights_, padding_idx_, scale_grad_by_freq).to(grad_output.device());
+    }
+
+    if (!scale_grad_by_freq && torchvulkan::can_index_add(grad_weight, n)) {
+        at::Tensor sums = grad_weight.to(at::kFloat);
+        torchvulkan::dispatch_index_add_shader(sums, flat_grad, flat_idx.contiguous(), num_weights_, dim, padding_idx_);
+        return sums.to(grad_weight.scalar_type());
     }
 
     // sorting groups each row's occurrences, so one thread sums a row's run without atomics

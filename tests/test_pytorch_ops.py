@@ -114,7 +114,8 @@ CONV_OPS = ("nn.functional.conv1d", "nn.functional.conv2d", "nn.functional.conv3
 # low-precision ops whose CPU reference computes in the input dtype and is less accurate than the float32 the
 # GPU computes in (matrix_exp's half and bfloat16 powers overflow to nan), so they are compared against a float32
 # reference instead
-FLOAT32_REFERENCE_OPS = ("grid_sampler_2d", "grid_sampler_3d", "nn.functional.grid_sample", "matrix_exp")
+FLOAT32_REFERENCE_OPS = ("grid_sampler_2d", "grid_sampler_3d", "nn.functional.grid_sample", "matrix_exp",
+                         "_unsafe_masked_index_put_accumulate")
 
 # the CPU's low-precision transposed convolutions are far less accurate too, but a device without the dtype falls
 # back to them, so only one that runs the dtype is compared against float32
