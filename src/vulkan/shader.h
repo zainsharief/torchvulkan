@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <mutex>
@@ -32,6 +33,7 @@ struct ShaderKey {
 struct ShaderSubmitInfo {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+    bool tuning = false; // only the tuner has used it
 };
 
 struct SpecializationKeyHash {
@@ -91,8 +93,15 @@ public:
     double getTimestamp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
         uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t runs);
 
+    // the GPU time of every batch work submits, for timing a whole op rather than one dispatch; spans nest
+    double timeSpan(const std::function<void()>& work);
+
     // builds the pipeline without recording anything (thread-safe)
-    void prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants);
+    void prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, bool tuning);
+
+    // the pipelines only the tuner used are freed once no thread is tuning
+    void beginTuning();
+    void endTuning();
 
     bool supportsTimestamps() const { return timestampValidBits > 0; }
     uint32_t resolveBinary(ShaderKey key) const;
@@ -123,12 +132,13 @@ private:
 
     VkQueryPool timestampPool = VK_NULL_HANDLE;
     uint32_t timestampValidBits = 0;
+    std::vector<double> spans_; // each open span's time so far
 
     VkQueryPool timestampQueries();
     double readTimestamps(uint32_t runs);
 
     OpInfo* buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX = 0);
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX = 0, bool tuning = false);
     // that the builders match the variant's reflected layout; each layout a call site builds is checked once
     void checkLayout(uint32_t binary, const SpecializationBuilder& specConstants, const PushConstantBuilder* pushConstants);
     std::mutex layout_mutex_;
@@ -139,13 +149,14 @@ private:
     void flushIfPending();
 
     std::mutex cache_mutex_;
+    uint32_t tuning_scopes_ = 0;
     std::unordered_map<uint64_t, uint32_t> binaryIndex;
     std::vector<std::unordered_map<uint32_t, std::unordered_map<std::string, ShaderSubmitInfo, SpecializationKeyHash, std::equal_to<>>>> shaderCache;
     std::vector<std::unordered_map<uint32_t, std::unordered_map<std::string, ShaderSubmitInfo, SpecializationKeyHash, std::equal_to<>>>> dispatchBaseCache;
     std::vector<VkShaderModule> shaderModuleCache;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
 
-    ShaderSubmitInfo allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase = false);
+    ShaderSubmitInfo allocateShader(uint32_t binary, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase, bool tuning);
     VkShaderModule allocateShaderModule(uint32_t binary);
     
     VkPipeline createPipeline(uint32_t binary, VkShaderModule shaderModule, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase);

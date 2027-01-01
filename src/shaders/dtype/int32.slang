@@ -8,6 +8,11 @@ public extension int32_t : ITorchVulkan
     {
         [ForceUnroll] for (int k = 0; k < N; k++) if (uint(k) < count) ((int32_t*)address)[index + uint64_t(k)] = values[k];
     }
+    public override static void loadRun(uint64_t address, uint64_t index, out int32_t run[4])
+    {
+        vector<int32_t, 4> v = loadAligned<16>((vector<int32_t, 4>*)(address + index * 4));
+        [ForceUnroll] for (int k = 0; k < 4; k++) run[k] = v[k];
+    }
 
     public typealias Accum = int32_t;
     public int32_t toAccum() { return this; }

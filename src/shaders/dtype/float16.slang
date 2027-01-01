@@ -66,6 +66,11 @@ public extension half : ITorchVulkan
     {
         [ForceUnroll] for (int k = 0; k < N; k++) if (uint(k) < count) ((half*)address)[index + uint64_t(k)] = values[k];
     }
+    public override static void loadRun(uint64_t address, uint64_t index, out float run[4])
+    {
+        vector<half, 4> v = loadAligned<8>((vector<half, 4>*)(address + index * 2));
+        [ForceUnroll] for (int k = 0; k < 4; k++) run[k] = float(v[k]);
+    }
 
     // accumulate in float32
     public typealias Accum = float;

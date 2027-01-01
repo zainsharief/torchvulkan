@@ -134,6 +134,9 @@ Autotuner::Autotuner(DeviceContext* device)
       log_(env_number("TORCHVULKAN_TUNE_LOG", 0) != 0),
       threads_(std::clamp<unsigned>(std::thread::hardware_concurrency() / 2, 1u, 8u))
 {
+    TuneKey binaries;
+    for (size_t i = 0; i < torchvulkan::NUM_SHADER_BINARIES; i++) binaries.add("binary", torchvulkan::SHADER_BINARIES[i].hash);
+    routes_hash_ = binaries.id();
 }
 
 std::vector<TuneConfig> TuneSpace::configs() const
@@ -208,10 +211,73 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
     }
 
     TuneConfig best = fastest(space, build);
+    if (!best.empty() && best.ns > 0) {
+        TuneDispatch winner = build(best);
+        device->shader_manager->prepare(winner.key, winner.subgroupSize, winner.spd, /* tuning = */ false);
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto [it, inserted] = results_.emplace(key, std::move(best));
     if (inserted && !it->second.empty()) save(hash, tuned_id, it->second);
+    return it->second;
+}
+
+size_t Autotuner::choose(const TuneKey& key, const std::vector<std::function<bool()>>& routes)
+{
+    const uint64_t tuned_id = key.id();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = chosen_.find(tuned_id);
+        if (it != chosen_.end()) return it->second;
+        if (!loaded_) load();
+        auto stored = stored_.find({routes_hash_, tuned_id});
+        if (stored != stored_.end() && stored->second.values.size() == 1 && stored->second.values[0] < routes.size()) {
+            return chosen_.emplace(tuned_id, stored->second.values[0]).first->second;
+        }
+    }
+    if (routes.size() <= 1 || !device->shader_manager->supportsTimestamps()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return chosen_.emplace(tuned_id, 0).first->second;
+    }
+
+    TuningScratch scratch(device);
+    const auto start = std::chrono::steady_clock::now();
+
+    // the first run of each tunes its own kernels
+    std::vector<bool> runs(routes.size());
+    for (size_t i = 0; i < routes.size(); i++) runs[i] = routes[i]();
+    if (std::count(runs.begin(), runs.end(), true) <= 1) {
+        const size_t only = std::find(runs.begin(), runs.end(), true) - runs.begin();
+        std::lock_guard<std::mutex> lock(mutex_);
+        return chosen_.emplace(tuned_id, only < routes.size() ? only : 0).first->second;
+    }
+
+    // in rounds over the routes, so drift through the timing falls on each alike
+    std::vector<std::vector<double>> spans(routes.size());
+    double total = 0;
+    for (size_t round = 0; round < MAX_TIMING_SPANS && (round == 0 || total < FULL_TIMING_TARGET_NS); round++) {
+        for (size_t i = 0; i < routes.size(); i++) {
+            if (!runs[i]) continue;
+            spans[i].push_back(device->shader_manager->timeSpan([&]() { routes[i](); }));
+            total += spans[i].back();
+        }
+    }
+
+    TuneConfig best{.values = {0}, .ns = std::numeric_limits<double>::infinity()};
+    for (size_t i = 0; i < routes.size(); i++) {
+        if (spans[i].empty()) continue;
+        std::nth_element(spans[i].begin(), spans[i].begin() + spans[i].size() / 2, spans[i].end());
+        const double time = spans[i][spans[i].size() / 2];
+        if (log_) std::cerr << "torchvulkan tune: route " << i << " " << time / 1e6 << " ms\n";
+        if (time < best.ns) best = TuneConfig{.values = {static_cast<uint32_t>(i)}, .ns = time};
+    }
+    if (log_)
+        std::cerr << "torchvulkan tune: chose route " << best.values[0] << " after "
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s\n";
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto [it, inserted] = chosen_.emplace(tuned_id, best.values[0]);
+    if (inserted && std::isfinite(best.ns)) save(routes_hash_, tuned_id, best);
     return it->second;
 }
 
@@ -279,7 +345,7 @@ void Autotuner::compile(const std::vector<TuneConfig>& configs, BuildDispatch bu
     auto work = [&]() {
         for (size_t i; (i = next++) < pipelines.size();) {
             try {
-                device->shader_manager->prepare(pipelines[i].key, pipelines[i].subgroup, pipelines[i].spd);
+                device->shader_manager->prepare(pipelines[i].key, pipelines[i].subgroup, pipelines[i].spd, /* tuning = */ true);
             } catch (...) {
                 // fails again when timed, and is skipped there
             }

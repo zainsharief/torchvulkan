@@ -16,10 +16,16 @@ enum class NormMode : uint32_t {
     BATCH_BACKWARD = 1,
     ROW_FORWARD = 2,
     ROW_BACKWARD_INPUT = 3,
-    ROW_BACKWARD_PARAMS = 4
+    ROW_BACKWARD_PARAMS = 4,
+    COLUMN_FORWARD_STATS = 5,
+    COLUMN_FORWARD = 6,
+    COLUMN_BACKWARD_SUMS = 7,
+    COLUMN_BACKWARD = 8,
+    ROW_BACKWARD_PARAMS_SUM = 9
 };
 
-const uint32_t NORM_PARAM_COLUMNS = 32; // PARAM_COLUMNS in norm.slang
+// more of a row per lane puts more rows in flight than the GPU's caches hold
+const uint32_t ROW_LANE_BYTES = 32;
 
 struct NormArgs {
     at::Tensor x;
@@ -33,6 +39,7 @@ struct NormArgs {
     at::Tensor running_var;
     at::Tensor grad_weight;
     at::Tensor grad_bias;
+    at::Tensor partial;
     uint32_t outer = 0;
     uint32_t channels = 0;
     uint32_t inner = 1;
@@ -43,6 +50,9 @@ struct NormArgs {
     bool rms = false;
     bool stats_accum = false;
     uint32_t outputs = 0; // bit 0 grad_input, bit 1 grad_weight, bit 2 grad_bias
+    uint32_t columns = 32;
+    uint32_t chunks = 1;
+    uint32_t row_lanes = 1;
 };
 
 uint32_t norm_workgroup_size(const DeviceContext* device)
@@ -58,7 +68,8 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
 {
     DeviceContext* device = get_device_context(a.x);
     uint32_t workgroupSizeX = norm_workgroup_size(device);
-    bool forward = mode == NormMode::BATCH_FORWARD || mode == NormMode::ROW_FORWARD;
+    bool forward = mode == NormMode::BATCH_FORWARD || mode == NormMode::ROW_FORWARD || mode == NormMode::COLUMN_FORWARD;
+    bool partial_pass = mode == NormMode::COLUMN_FORWARD_STATS || mode == NormMode::COLUMN_BACKWARD_SUMS || mode == NormMode::ROW_BACKWARD_PARAMS;
 
     kernels::Norm::Spec spec{
         .MODE = mode,
@@ -70,7 +81,10 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
         .RMS = a.rms,
         .STATS_ACCUM = a.stats_accum,
         .OUTPUTS = a.outputs,
+        .COLUMNS = a.columns,
+        .ROW_LANES = a.row_lanes,
     };
+    at::ScalarType accum = reduce_accumulate_dtype(a.x.scalar_type());
     Bindings io;
     kernels::Norm::Push push{
         .x = io.read(a.x),
@@ -84,13 +98,53 @@ void dispatch_norm_shader(NormMode mode, const NormArgs& a, uint32_t groups)
         .running_var = a.update_running ? io.write(a.running_var) : io.read(a.running_var),
         .grad_weight = io.write(a.grad_weight),
         .grad_bias = io.write(a.grad_bias),
+        .partial = partial_pass ? io.write(a.partial) : io.read(a.partial),
+        .eps = PushScalar{a.eps, accum},
+        .momentum = PushScalar{a.momentum, accum},
         .outer = a.outer,
         .channels = a.channels,
         .inner = a.inner,
-        .eps = static_cast<float>(a.eps),
-        .momentum = static_cast<float>(a.momentum),
+        .chunks = a.chunks,
     };
     dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::NORM, a.x.scalar_type()}, device->default_subgroup_size, spec, push, io, groups);
+}
+
+std::optional<at::MemoryFormat> channels_innermost_format(const at::Tensor& input, int64_t inner)
+{
+    if (inner == 1 && input.is_contiguous()) return at::MemoryFormat::Contiguous;
+    if (input.is_contiguous()) return std::nullopt;
+    if (input.dim() == 4 && input.is_contiguous(at::MemoryFormat::ChannelsLast)) return at::MemoryFormat::ChannelsLast;
+    if (input.dim() == 5 && input.is_contiguous(at::MemoryFormat::ChannelsLast3d)) return at::MemoryFormat::ChannelsLast3d;
+    return std::nullopt;
+}
+
+// about `groups` workgroups, each lane walking at least 8 rows
+void plan_columns(NormArgs& args, int64_t groups)
+{
+    uint32_t workgroup = norm_workgroup_size(get_device_context(args.x));
+    args.columns = std::min(args.channels >= 64 ? 64u : 32u, workgroup);
+    int64_t col_groups = ceil_div(args.channels, args.columns);
+    int64_t rows = static_cast<int64_t>(args.outer) * args.inner;
+    int64_t want = std::max<int64_t>(1, groups / col_groups);
+    int64_t chunk_rows = std::max<int64_t>(ceil_div(rows, want), workgroup / args.columns * 8);
+    args.chunks = static_cast<uint32_t>(ceil_div(rows, chunk_rows));
+}
+
+at::Tensor empty_partials(const NormArgs& args)
+{
+    return at::empty({2 * static_cast<int64_t>(args.chunks) * args.channels}, args.x.options().dtype(reduce_accumulate_dtype(args.x.scalar_type())));
+}
+
+uint32_t column_groups(const NormArgs& args) { return static_cast<uint32_t>(ceil_div(args.channels, args.columns) * args.chunks); }
+
+// enough lanes on a row that each takes at most ROW_LANE_BYTES of it, and no more rows per workgroup than there are
+void dispatch_rows(NormMode mode, NormArgs& args)
+{
+    uint32_t workgroup = norm_workgroup_size(get_device_context(args.x));
+    size_t row_bytes = args.channels * args.x.element_size();
+    args.row_lanes = 1;
+    while (args.row_lanes < workgroup && (args.row_lanes * ROW_LANE_BYTES < row_bytes || workgroup / args.row_lanes > args.outer)) args.row_lanes *= 2;
+    dispatch_norm_shader(mode, args, static_cast<uint32_t>(ceil_div(args.outer, workgroup / args.row_lanes)));
 }
 
 bool can_use_norm_shader(const at::Tensor& input)
@@ -129,7 +183,10 @@ std::tuple<at::Tensor, at::Tensor> row_backward_params(
     args.outputs = (want_weight ? 2u : 0u) | (want_bias ? 4u : 0u);
     if (want_weight) args.grad_weight = at::empty(weight.sizes(), args.x.options());
     if (want_bias) args.grad_bias = at::empty(bias.sizes(), args.x.options());
-    dispatch_norm_shader(NormMode::ROW_BACKWARD_PARAMS, args, static_cast<uint32_t>(ceil_div(args.channels, NORM_PARAM_COLUMNS)));
+    plan_columns(args, 128);
+    if (args.chunks > 1) args.partial = empty_partials(args);
+    dispatch_norm_shader(NormMode::ROW_BACKWARD_PARAMS, args, column_groups(args));
+    if (args.chunks > 1) dispatch_norm_shader(NormMode::ROW_BACKWARD_PARAMS_SUM, args, static_cast<uint32_t>(ceil_div(args.channels, args.columns)));
 
     at::Tensor grad_weight = want_weight ? args.grad_weight.to(weight.scalar_type()) : at::Tensor();
     at::Tensor grad_bias = want_bias ? args.grad_bias.to(bias.scalar_type()) : at::Tensor();
@@ -168,7 +225,7 @@ std::tuple<at::Tensor, at::Tensor> fused_rms_norm_vulkan(
     args.stats_accum = compute != dtype; // float32 statistics for float16 and bfloat16
     args.y = at::empty(input.sizes(), args.x.options());
     args.rstd = at::empty(row_stat_shape(input, nnorm), args.x.options().dtype(compute));
-    dispatch_norm_shader(NormMode::ROW_FORWARD, args, args.outer);
+    dispatch_rows(NormMode::ROW_FORWARD, args);
     return {args.y, args.rstd};
 }
 
@@ -222,7 +279,7 @@ std::tuple<at::Tensor, at::Tensor> fused_rms_norm_backward_vulkan(
         in.weight = as_dtype(weight, dtype);
         in.outputs = 1;
         in.y = at::empty(input.sizes(), args.x.options());
-        dispatch_norm_shader(NormMode::ROW_BACKWARD_INPUT, in, in.outer);
+        dispatch_rows(NormMode::ROW_BACKWARD_INPUT, in);
         grad_input = in.y;
     }
     if (want_weight) grad_weight = std::get<0>(row_backward_params(args, weight, at::Tensor(), true, false));
@@ -253,7 +310,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::layer
     std::vector<int64_t> stat_shape = row_stat_shape(input, normalized_dims);
     args.mean = at::empty(stat_shape, args.x.options());
     args.rstd = at::empty(stat_shape, args.x.options());
-    dispatch_norm_shader(NormMode::ROW_FORWARD, args, args.outer);
+    dispatch_rows(NormMode::ROW_FORWARD, args);
     return std::make_tuple(args.y, args.mean, args.rstd);
 }
 
@@ -285,7 +342,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::layer
         in.weight = as_dtype(weight, dtype);
         in.outputs = 1;
         in.y = at::empty(input.sizes(), args.x.options());
-        dispatch_norm_shader(NormMode::ROW_BACKWARD_INPUT, in, in.outer);
+        dispatch_rows(NormMode::ROW_BACKWARD_INPUT, in);
         grad_input = in.y;
     }
     bool want_weight = output_mask[1] && weight.defined();
@@ -304,7 +361,7 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::batch
     double momentum,
     double eps)
 {
-    if (!can_use_norm_shader(input) || input.dim() < 2 || !input.is_contiguous()) return std::nullopt;
+    if (!can_use_norm_shader(input) || input.dim() < 2) return std::nullopt;
     if (running_mean.defined() != running_var.defined()) return std::nullopt;
     if (!training && !running_mean.defined()) return std::nullopt;
 
@@ -313,6 +370,8 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::batch
     int64_t c = input.size(1);
     if (c == 0 || n == 0) return std::nullopt;
     int64_t inner = input.numel() / (n * c);
+    std::optional<at::MemoryFormat> columns = channels_innermost_format(input, inner);
+    if (!columns && !input.is_contiguous()) return std::nullopt;
     if (training && n * inner <= 1) return std::nullopt; // the composite raises the error torch does
 
     NormArgs args;
@@ -330,12 +389,21 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::batch
         args.running_mean = running_mean.scalar_type() == dtype && running_mean.is_contiguous() ? running_mean : as_dtype(running_mean, dtype);
         args.running_var = running_var.scalar_type() == dtype && running_var.is_contiguous() ? running_var : as_dtype(running_var, dtype);
     }
-    args.y = at::empty(input.sizes(), input.options());
+    args.y = at::empty(input.sizes(), input.options().memory_format(columns.value_or(at::MemoryFormat::Contiguous)));
     if (training) {
         args.mean = at::empty({c}, input.options());
         args.rstd = at::empty({c}, input.options());
     }
-    dispatch_norm_shader(NormMode::BATCH_FORWARD, args, args.channels);
+    if (columns) {
+        plan_columns(args, 1024);
+        if (training) {
+            args.partial = empty_partials(args);
+            dispatch_norm_shader(NormMode::COLUMN_FORWARD_STATS, args, column_groups(args));
+        }
+        dispatch_norm_shader(NormMode::COLUMN_FORWARD, args, column_groups(args));
+    } else {
+        dispatch_norm_shader(NormMode::BATCH_FORWARD, args, args.channels);
+    }
 
     if (args.update_running) {
         if (!args.running_mean.is_same(running_mean)) const_cast<at::Tensor&>(running_mean).copy_(args.running_mean);
@@ -360,17 +428,20 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::batch
     double eps,
     std::array<bool, 3> output_mask)
 {
-    if (!can_use_norm_shader(input) || input.dim() < 2 || !input.is_contiguous() || grad_out.sizes() != input.sizes()) return std::nullopt;
+    if (!can_use_norm_shader(input) || input.dim() < 2 || grad_out.sizes() != input.sizes()) return std::nullopt;
     if (train ? (!save_mean.defined() || !save_invstd.defined()) : (!running_mean.defined() || !running_var.defined())) return std::nullopt;
 
     at::ScalarType dtype = input.scalar_type();
     int64_t n = input.size(0);
     int64_t c = input.size(1);
     if (c == 0 || n == 0) return std::nullopt;
+    std::optional<at::MemoryFormat> columns = channels_innermost_format(input, input.numel() / (n * c));
+    if (!columns && !input.is_contiguous()) return std::nullopt;
+    at::MemoryFormat format = columns.value_or(at::MemoryFormat::Contiguous);
 
     NormArgs args;
     args.x = input;
-    args.dy = grad_out.to(dtype).contiguous();
+    args.dy = grad_out.to(dtype).contiguous(format);
     args.weight = as_dtype(weight, dtype);
     args.outer = static_cast<uint32_t>(n);
     args.channels = static_cast<uint32_t>(c);
@@ -385,11 +456,21 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> torchvulkan::batch
         args.running_var = as_dtype(running_var, dtype);
     }
     args.outputs = (output_mask[0] ? 1u : 0u) | (output_mask[1] ? 2u : 0u) | (output_mask[2] ? 4u : 0u);
-    if (output_mask[0]) args.y = at::empty(input.sizes(), input.options());
+    if (output_mask[0]) args.y = at::empty(input.sizes(), input.options().memory_format(format));
     if (output_mask[1]) args.grad_weight = at::empty({c}, input.options());
     if (output_mask[2]) args.grad_bias = at::empty({c}, input.options());
     if (args.outputs == 0) return std::make_tuple(at::Tensor(), at::Tensor(), at::Tensor());
-    dispatch_norm_shader(NormMode::BATCH_BACKWARD, args, args.channels);
+    if (columns) {
+        bool sums = train || (args.outputs & 6) != 0;
+        plan_columns(args, 1024);
+        if (sums) {
+            args.partial = empty_partials(args);
+            dispatch_norm_shader(NormMode::COLUMN_BACKWARD_SUMS, args, column_groups(args));
+        }
+        dispatch_norm_shader(NormMode::COLUMN_BACKWARD, args, column_groups(args));
+    } else {
+        dispatch_norm_shader(NormMode::BATCH_BACKWARD, args, args.channels);
+    }
 
     at::ScalarType param_dtype = weight.defined() ? weight.scalar_type() : dtype;
     at::Tensor grad_weight = output_mask[1] ? args.grad_weight.to(param_dtype) : at::Tensor();

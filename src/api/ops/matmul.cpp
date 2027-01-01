@@ -238,6 +238,14 @@ bool matmul_dot2_vec_loads(const MatmulOperands& ops, int64_t b0)
     return vec_a && vec_b;
 }
 
+// whether matmul_simd_main can load the operand 4 elements at a time along its contiguous dimension
+bool matmul_simd_vec_loads(const at::Tensor& t, int64_t b0)
+{
+    if (t.stride(2) != 1 && t.stride(1) != 1) return false;
+    int64_t lead = t.stride(2) == 1 ? t.stride(1) : t.stride(2);
+    return lead % 4 == 0 && t.stride(0) % 4 == 0 && (get_tensor_address(t) + batch_offset(t, b0)) % (4 * t.element_size()) == 0;
+}
+
 // the cooperative-matrix tuner times this too: emulated cooperative matrices can lose to it by far
 TuneDispatch matmul_simd_dispatch(
     const MatmulOperands& ops,
@@ -264,6 +272,7 @@ TuneDispatch matmul_simd_dispatch(
                          ops.self_b.is_contiguous() && ops.other_b.is_contiguous() && isBiasAligned;
 
     std::array<uint32_t, 4> strides_a = strides_of(ops.self_b), strides_b = strides_of(ops.other_b);
+    uint32_t a_mmajor = strides_a[1] == 1 && strides_a[2] != 1;
     uint32_t b_kmajor = strides_b[1] == 1 && strides_b[2] != 1;
     at::Tensor bias = has_bias ? ops.bias_b : at::Tensor();
 
@@ -275,7 +284,6 @@ TuneDispatch matmul_simd_dispatch(
     Dot2Kind dot2 = use_dot2 ? matmul_dot2_kind(get_device_context(out), result_dtype) : Dot2Kind::None;
     if (dot2 != Dot2Kind::None)
     {
-        uint32_t a_mmajor = strides_a[1] == 1 && strides_a[2] != 1;
         TORCH_INTERNAL_ASSERT(tile_m == 64 || tile_m == 128, "dot2 matmul tile_m ", tile_m, " is not 64 or 128");
         // a B too large to stay cached is read again for every row tile; walking 8 row tiles per column tile reads it
         // once per 8. Set by size rather than tuned: a tuning probe runs part of the grid and doesn't see what the whole
@@ -320,6 +328,8 @@ TuneDispatch matmul_simd_dispatch(
         .ACTIVATION = activation,
         .TILE_M = tile_m,
         .B_KMAJOR = b_kmajor,
+        .VEC_LOADS = (matmul_simd_vec_loads(ops.self_b, b0) ? 1 : 0) | (matmul_simd_vec_loads(ops.other_b, b0) ? 2 : 0),
+        .A_MMAJOR = a_mmajor,
     };
     kernels::MatmulSimd::Push push{
         .tensor_a = io.read(ops.self_b, batch_offset(ops.self_b, b0)),
@@ -682,7 +692,9 @@ at::Tensor dispatch_matmul_coop_shader(
                           .add("m_align", coop.m_align)
                           .add("n_align", coop.n_align)
                           .add("direct_aligned", coop.direct_aligned)
-                          .add("dot2_unaligned", dot2_unaligned);
+                          .add("dot2_unaligned", dot2_unaligned)
+                          .add("has_bias", has_bias)
+                          .add("activation", static_cast<uint64_t>(activation));
     const TuneConfig& config = device->tuner->select(ShaderKey{torchvulkan::Kernel::MATMUL_COOP, promoted_type}, problem, make_space,
         [&](const TuneConfig& c) { return make_dispatch(c, 0, std::min(max_batch, B)); });
     if (config.empty()) return simd_fallback();
@@ -745,14 +757,48 @@ at::Tensor dispatch_matmul_shader(
     return dispatch_matmul_simd_shader(self, other, bias, alpha, beta, activation, cpu_fallback);
 }
 
+// self @ other summed from products over runs of K: a small output with a long K, as a weight's gradient over a large batch,
+// is otherwise too few workgroups to fill a GPU. Undefined where that doesn't apply or isn't faster
+at::Tensor split_matmul(const at::Tensor& self, const at::Tensor& other, const std::function<at::Tensor()>& whole)
+{
+    c10::ScalarType dtype = self.scalar_type();
+    const int64_t M = self.size(0), K = self.size(1), N = other.size(1);
+    const int64_t min_run = 256, min_work = int64_t(1) << 28, target_tiles = 256;
+    // bmm rounds each product to the operands' dtype, too coarse for float16 partial sums
+    if (other.scalar_type() != dtype || !at::isFloatingType(dtype) || is_low_prec(dtype)) return at::Tensor();
+    if (M * N > (1 << 20) || K < 4 * std::max(M, N) || M * N * K < min_work) return at::Tensor();
+
+    int64_t most = 1;
+    while (K % (2 * most) == 0 && K / (2 * most) >= min_run) most *= 2;
+    int64_t splits = 1;
+    while (splits < most && splits * ceil_div(M, 64) * ceil_div(N, MATMUL_TILE_N) < target_tiles) splits *= 2;
+    if (splits == 1) return at::Tensor();
+
+    auto split = [&]() {
+        auto runs_of = [&](const at::Tensor& t) { return t.unflatten(0, {splits, K / splits}); };
+        return at::sum(at::bmm(runs_of(self.t()).transpose(1, 2), runs_of(other)), 0);
+    };
+    TuneKey key = TuneKey()
+                      .add("split matmul", static_cast<uint64_t>(dtype))
+                      .add("M", M)
+                      .add("N", N)
+                      .add("K", K)
+                      .add("self_transposed", self.stride(1) != 1)
+                      .add("other_transposed", other.stride(1) != 1);
+    size_t route = get_device_context(self)->tuner->choose(key, {[&]() { return whole().defined(); }, [&]() { return split().defined(); }});
+    return route == 1 ? split() : at::Tensor();
+}
+
 at::Tensor mm_vulkan(
     const at::Tensor& self,
     const at::Tensor& other)
 {
-    return dispatch_matmul_shader(
-        self, other, {}, 1, 0, MatmulActivation::NONE,
-        [&]() { return at::mm(self.to(at::kCPU), other.to(at::kCPU)).to(self.device()); }
-    );
+    auto whole = [&]() {
+        return dispatch_matmul_shader(
+            self, other, {}, 1, 0, MatmulActivation::NONE, [&]() { return at::mm(self.to(at::kCPU), other.to(at::kCPU)).to(self.device()); });
+    };
+    at::Tensor out = split_matmul(self, other, whole);
+    return out.defined() ? out : whole();
 }
 
 at::Tensor bmm_vulkan(

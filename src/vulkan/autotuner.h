@@ -76,11 +76,16 @@ public:
     // `space` and `build` run only when there is no result yet
     const TuneConfig& select(ShaderKey shader, const TuneKey& tuned, MakeSpace space, BuildDispatch build);
 
+    // the fastest of several ways to run an op that no one config covers; a route returns false when it can't run
+    size_t choose(const TuneKey& key, const std::vector<std::function<bool()>>& routes);
+
 private:
     DeviceContext* device = nullptr;
     std::mutex mutex_;
     std::map<std::pair<uint32_t, uint64_t>, TuneConfig> results_; // (shader binary, TuneKey id)
     std::map<std::pair<uint64_t, uint64_t>, TuneConfig> stored_; // (binary hash, TuneKey id and param names)
+    std::map<uint64_t, size_t> chosen_;
+    uint64_t routes_hash_; // of every binary, as a route can run any kernel
     std::string path_;
     bool loaded_ = false;
 

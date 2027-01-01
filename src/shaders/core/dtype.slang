@@ -47,6 +47,11 @@ public interface ITorchVulkan : IDtypeOps, ICastable
     static void store(uint64_t address, uint64_t index, This value);
     // the first `count` of `values` to index, index + 1, ...
     static void storeVec<let N : int>(uint64_t address, uint64_t index, This values[N], uint count);
+    // the 4 elements from index on, which starts at a multiple of their size
+    static void loadRun(uint64_t address, uint64_t index, out Accum run[4])
+    {
+        [ForceUnroll] for (int k = 0; k < 4; k++) run[k] = load(address, index + uint64_t(k)).toAccum();
+    }
 }
 
 // index, index + 1, ... like storeVec, with the elements past `count` repeating the last one
