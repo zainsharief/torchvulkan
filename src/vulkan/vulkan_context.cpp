@@ -14,6 +14,7 @@
 #include "autotuner.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -457,9 +458,10 @@ void VulkanContext::createDeviceContexts()
 
         for (uint32_t i = 0; i < memProperties.memoryHeapCount; ++i) 
         {
-            if (!(memProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
-            context->vram_heap_index = i;
-            break;
+            // an integrated GPU's heaps are all system memory, so it uses every one; others keep to their main VRAM
+            const bool integrated = context->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+            const bool local = memProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+            if (integrated || (local && context->vram_heaps.empty())) context->vram_heaps.push_back(i);
         }
 
         devices.push_back(context);
@@ -720,6 +722,13 @@ void VulkanContext::createDeviceAllocator()
         allocatorInfo.vulkanApiVersion = apiVersion;
         allocatorInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
         if (device->support_memory_budget) allocatorInfo.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+
+        // VMA moves on to the next heap only when one is at its limit
+        VkPhysicalDeviceMemoryProperties memProperties;
+        vkGetPhysicalDeviceMemoryProperties(device->physicalDevice, &memProperties);
+        std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heapLimits;
+        for (uint32_t i = 0; i < memProperties.memoryHeapCount; ++i) heapLimits[i] = memProperties.memoryHeaps[i].size;
+        if (device->vram_heaps.size() > 1) allocatorInfo.pHeapSizeLimit = heapLimits.data();
 
         VmaVulkanFunctions vmaFunctions = {};
         vmaFunctions.vkGetInstanceProcAddr = vkGetInstanceProcAddr;

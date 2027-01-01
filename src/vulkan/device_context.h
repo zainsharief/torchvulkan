@@ -7,6 +7,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "vk_mem_alloc.h"
 #include "cache.h"
@@ -50,7 +51,7 @@ struct DeviceContext {
     uint32_t computeQueueFamily = UINT32_MAX;
     VkCommandPool commandPool = VK_NULL_HANDLE;
     VmaAllocator allocator = VK_NULL_HANDLE;
-    uint32_t vram_heap_index = 0;
+    std::vector<uint32_t> vram_heaps; // the heaps device buffers use
     VolkDeviceTable device_table{};
     VkPhysicalDeviceProperties properties{};
     VkDriverId driver_id = static_cast<VkDriverId>(0);
@@ -144,6 +145,8 @@ private:
     std::atomic<int64_t> budget_read_at{0}; // steady-clock ns
     std::atomic<uint64_t> resident_limit{UINT64_MAX};
     void refreshBudget();
+    VmaBudget vramBudget();
+    size_t largestHeapRoom();
     size_t allocatedBlockBytes();
     bool budgetExhausted();
     void waitForFreedMemory(size_t budget, size_t block_bytes, bool exhausted);
