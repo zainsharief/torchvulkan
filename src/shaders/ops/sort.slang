@@ -92,9 +92,10 @@ public void sortKernel<T : ITorchVulkan>(uint3 gi, SortPushConstants pcs)
     positions_out[b] = swap ? pos_a : pos_b;
 }
 
-struct SharedBlock<T>
+// keys as Accum: lavapipe orders shared float16 keys wrongly on CPUs with native float16 (AVX512-FP16)
+struct SharedBlock<T : ITorchVulkan>
 {
-    static groupshared T keys[SORT_BLOCK];
+    static groupshared T.Accum keys[SORT_BLOCK];
     static groupshared uint positions[SORT_BLOCK];
 }
 
@@ -112,13 +113,13 @@ void sortBlocks<T : ITorchVulkan>(uint wg, uint t, SortBlocksPushConstants pcs)
         uint p = idx % pcs.padded;
         if (LOAD == 1)
         {
-            if (p < pcs.n) SharedBlock<T>.keys[i] = T.load(pcs.keys_in, uint64_t(idx / pcs.padded) * pcs.n + p);
-            else SharedBlock<T>.keys[i] = T.ext_zero();
+            if (p < pcs.n) SharedBlock<T>.keys[i] = T.load(pcs.keys_in, uint64_t(idx / pcs.padded) * pcs.n + p).toAccum();
+            else SharedBlock<T>.keys[i] = T.Accum.ext_zero();
             SharedBlock<T>.positions[i] = p;
         }
         else
         {
-            SharedBlock<T>.keys[i] = T.load(pcs.keys_in, idx);
+            SharedBlock<T>.keys[i] = T.load(pcs.keys_in, idx).toAccum();
             SharedBlock<T>.positions[i] = uint(positions_in[idx]);
         }
     }
@@ -132,12 +133,12 @@ void sortBlocks<T : ITorchVulkan>(uint wg, uint t, SortBlocksPushConstants pcs)
             {
                 uint a = 2 * distance * (q / distance) + q % distance;
                 uint b = a + distance;
-                T key_a = SharedBlock<T>.keys[a];
-                T key_b = SharedBlock<T>.keys[b];
+                T.Accum key_a = SharedBlock<T>.keys[a];
+                T.Accum key_b = SharedBlock<T>.keys[b];
                 uint pos_a = SharedBlock<T>.positions[a];
                 uint pos_b = SharedBlock<T>.positions[b];
                 bool forwards = (((base + a) % pcs.padded) & block) == 0;
-                bool swap = forwards ? sortsBefore<T>(key_b, pos_b, key_a, pos_a, pcs.n) : sortsBefore<T>(key_a, pos_a, key_b, pos_b, pcs.n);
+                bool swap = forwards ? sortsBefore<T.Accum>(key_b, pos_b, key_a, pos_a, pcs.n) : sortsBefore<T.Accum>(key_a, pos_a, key_b, pos_b, pcs.n);
                 if (swap)
                 {
                     SharedBlock<T>.keys[a] = key_b;
@@ -152,7 +153,7 @@ void sortBlocks<T : ITorchVulkan>(uint wg, uint t, SortBlocksPushConstants pcs)
     GroupMemoryBarrierWithGroupSync();
     for (uint i = t; i < count; i += WG_x)
     {
-        T.store(pcs.keys_out, base + i, SharedBlock<T>.keys[i]);
+        T.store(pcs.keys_out, base + i, T.fromAccumExact(SharedBlock<T>.keys[i]));
         positions_out[base + i] = int64_t(SharedBlock<T>.positions[i]);
     }
 }
