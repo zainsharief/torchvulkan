@@ -55,11 +55,9 @@ at::Tensor& fill_scalar_vulkan(
 
     at::TensorIterator iter = at::TensorIterator::borrowing_nullary_op(self);
 
-    uint64_t numel = iter.numel();
-    if (numel == 0) return self;
-    
-    int32_t out_dims = static_cast<int32_t>(iter.ndim());
-    if (!can_dispatch(get_device_context(self), torchvulkan::Kernel::FILL, iter.dtype()) || out_dims > MAX_DIMS || !fits_32bit_indexing(iter)) {
+    if (iter.numel() == 0) return self;
+
+    if (!can_dispatch(get_device_context(self), torchvulkan::Kernel::FILL, iter.dtype()) || iter.ndim() > MAX_DIMS || !fits_32bit_indexing(iter)) {
         TORCHVULKAN_FALLBACK("Can't fill a ", iter.dtype(), " tensor of this shape on the Vulkan device. Falling back to CPU.");
         self.copy_(at::empty(self.sizes(), self.options().device(at::kCPU)).fill_(value));
         return self;
@@ -67,33 +65,23 @@ at::Tensor& fill_scalar_vulkan(
 
     DeviceContext* device = get_device_context(self);
     ShaderKey shader_key{torchvulkan::Kernel::FILL, self.scalar_type()};
-    uint32_t vecSize = get_dtype_vec_size(self.scalar_type()); // our workgroup must match the shader workgroup
-    uint32_t workgroupSizeX = get_dtype_workgroup_size(self.scalar_type(), vecSize, device);
-    uint32_t contiguous = iter.is_contiguous() ? 1 : 0;
+    IterLayout layout(iter, {0}, self.scalar_type(), get_dtype_vec_size(self.scalar_type()));
 
-    SpecializationBuilder spd{};
-    spd.push(out_dims)
-        .push(contiguous)
-        .push(workgroupSizeX);
+    kernels::Fill::Spec spec{
+        .NDIM = layout.ndim,
+        .IS_CONTIG = layout.contiguous,
+        .WG_x = layout.workgroup_size,
+    };
 
-    MetadataBuilder metadataBuilder = get_iter_metadata(iter, {0});
-    Metadata metadata = metadataBuilder.build();
+    Bindings io;
+    kernels::Fill::Push push{
+        .tensor = io.write(self),
+        .metadata = layout.metadata(),
+        .numel = layout.numel,
+        .fill_value = PushScalar{value, self.scalar_type()},
+    };
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_output_address(self))
-        .push_metadata(contiguous ? nullptr : &metadata)
-        .push(numel)
-        .push_scalar(value, self.scalar_type());
-
-    device->shader_manager->dispatchShader(
-        shader_key,
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {},
-        /* write = */ {self},
-        get_group_count(contiguous ? (numel + vecSize - 1) / vecSize : numel, workgroupSizeX), 1, 1
-    );
+    dispatch_kernel(device, shader_key, device->default_subgroup_size, spec, push, io, layout.groups);
 
     return self;
 }

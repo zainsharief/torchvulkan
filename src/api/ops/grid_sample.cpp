@@ -96,48 +96,29 @@ void dispatch_grid_sample_shader(
     metadataBuilder.push_array(params, 8);
     Metadata metadata = metadataBuilder.build();
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(mode))
-       .push(static_cast<uint32_t>(p.dims))
-       .push(static_cast<uint32_t>(interpolation))
-       .push(static_cast<uint32_t>(padding))
-       .push(static_cast<uint32_t>(align_corners))
-       .push(workgroupSizeX);
-
-    PushConstantBuilder pcs{};
-    for (const at::Tensor& t : {output, taps, weights}) materialize_cow(t);
-    pcs.push(get_tensor_address(p.input))
-       .push(get_tensor_address(p.grid))
-       .push(output.defined() ? get_tensor_address(output) : uint64_t(0))
-       .push(grad_output.defined() ? get_tensor_address(grad_output) : uint64_t(0))
-       .push(taps.defined() ? get_tensor_address(taps) : uint64_t(0))
-       .push(weights.defined() ? get_tensor_address(weights) : uint64_t(0))
-       .push(starts.defined() ? get_tensor_address(starts) : uint64_t(0))
-       .push_metadata(&metadata)
-       .push(count);
-
-    std::vector<at::Tensor> reads = {p.input, p.grid};
-    if (grad_output.defined()) reads.push_back(grad_output);
-    std::vector<at::Tensor> writes;
-    if (output.defined()) writes.push_back(output);
-    if (mode == GridSampleMode::INPUT_GRAD) {
-        reads.push_back(taps);
-        reads.push_back(weights);
-        reads.push_back(starts);
-    } else {
-        if (taps.defined()) writes.push_back(taps);
-        if (weights.defined()) writes.push_back(weights);
-    }
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::GRID_SAMPLE, dtype},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ writes,
-        get_group_count(count, workgroupSizeX), 1, 1
-    );
+    kernels::GridSample::Spec spec{
+        .MODE = mode,
+        .DIMS = p.dims,
+        .INTERPOLATION = interpolation,
+        .PADDING = padding,
+        .ALIGN_CORNERS = align_corners,
+        .WG_x = workgroupSizeX,
+    };
+    bool input_grad = mode == GridSampleMode::INPUT_GRAD;
+    Bindings io;
+    kernels::GridSample::Push push{
+        .input = io.read(p.input),
+        .grid = io.read(p.grid),
+        .output = io.write(output),
+        .grad_output = io.read(grad_output),
+        .taps = input_grad ? io.read(taps) : io.write(taps),
+        .weights = input_grad ? io.read(weights) : io.write(weights),
+        .starts = io.read(starts),
+        .metadata = &metadata,
+        .count = count,
+    };
+    dispatch_kernel(
+        device, ShaderKey{torchvulkan::Kernel::GRID_SAMPLE, dtype}, device->default_subgroup_size, spec, push, io, get_group_count(count, workgroupSizeX));
 }
 
 std::vector<int64_t> output_shape(const GridSampleProblem& p)

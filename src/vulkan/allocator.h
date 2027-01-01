@@ -36,9 +36,7 @@ public:
     static VulkanBuffer* allocateBuffer(DeviceContext* device, size_t size, MemoryUsage usage);
 
 private:
-    // the result is the Vulkan error code, so the caller can tell an out-of-memory failure from
-    // any other one
-    static VulkanBuffer* createBuffer(DeviceContext* device, size_t size, MemoryUsage usage, VkResult* result = nullptr);
+    static VulkanBuffer* createBuffer(DeviceContext* device, size_t size, MemoryUsage usage);
 };
 
 extern VulkanAllocator globalVulkanAllocator;

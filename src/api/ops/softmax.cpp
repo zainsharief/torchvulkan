@@ -105,29 +105,25 @@ std::optional<at::Tensor> torchvulkan::softmax_shader(const at::Tensor& self, in
     const uint64_t in_bytes = vec * input.element_size(), out_bytes = vec * out.element_size();
     const bool vec_aligned = !emulated && length % vec == 0 && get_tensor_address(input) % in_bytes == 0 &&
                              get_output_address(out) % out_bytes == 0;
-    SpecializationBuilder spd{};
-    spd.push(l.workgroup)
-        .push(uint32_t(log))
-        .push(uint32_t(out_accum))
-        .push(uint32_t(l.subgroup_reduce))
-        .push(uint32_t(vec_aligned))
-        .push(uint32_t(l.cached))
-        .push(l.rows_per_group)
-        .push(uint32_t(emulated));
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(input))
-        .push(get_output_address(out))
-        .push(uint32_t(rows))
-        .push(uint32_t(length));
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::SOFTMAX, input.scalar_type()},
-        l.row_subgroup,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {input},
-        /* write = */ {out},
-        static_cast<uint32_t>((rows + l.rows_per_group - 1) / l.rows_per_group), 1, 1
-    );
+    kernels::Softmax::Spec spec{
+        .WG_x = l.workgroup,
+        .LOG = log,
+        .OUT_ACCUM = out_accum,
+        .SUBGROUP_REDUCE = l.subgroup_reduce,
+        .VEC_ALIGNED = vec_aligned,
+        .CACHED = l.cached,
+        .ROWS = l.rows_per_group,
+        .EMULATED = emulated,
+    };
+    Bindings io;
+    kernels::Softmax::Push push{
+        .input = io.read(input),
+        .output = io.write(out),
+        .rows = uint32_t(rows),
+        .length = uint32_t(length),
+    };
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::SOFTMAX, input.scalar_type()}, l.row_subgroup, spec, push, io,
+        static_cast<uint32_t>((rows + l.rows_per_group - 1) / l.rows_per_group), 1, 1);
     return last ? out : out.movedim(-1, dim).contiguous();
 }
 
@@ -154,29 +150,24 @@ std::optional<at::Tensor> torchvulkan::softmax_backward_shader(
     const uint64_t bytes = vec * g.element_size();
     const bool vec_aligned = !emulated && length % vec == 0 && get_tensor_address(g) % bytes == 0 &&
                              get_tensor_address(y) % bytes == 0 && get_output_address(out) % bytes == 0;
-    SpecializationBuilder spd{};
-    spd.push(l.workgroup)
-        .push(uint32_t(log))
-        .push(uint32_t(0))
-        .push(uint32_t(l.subgroup_reduce))
-        .push(uint32_t(vec_aligned))
-        .push(uint32_t(l.cached))
-        .push(l.rows_per_group)
-        .push(uint32_t(emulated));
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(g))
-        .push(get_tensor_address(y))
-        .push(get_output_address(out))
-        .push(uint32_t(rows))
-        .push(uint32_t(length));
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::SOFTMAX_BACKWARD, dtype},
-        l.row_subgroup,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {g, y},
-        /* write = */ {out},
-        static_cast<uint32_t>((rows + l.rows_per_group - 1) / l.rows_per_group), 1, 1
-    );
+    kernels::SoftmaxBackward::Spec spec{
+        .WG_x = l.workgroup,
+        .LOG = log,
+        .SUBGROUP_REDUCE = l.subgroup_reduce,
+        .VEC_ALIGNED = vec_aligned,
+        .CACHED = l.cached,
+        .ROWS = l.rows_per_group,
+        .EMULATED = emulated,
+    };
+    Bindings io;
+    kernels::SoftmaxBackward::Push push{
+        .grad = io.read(g),
+        .output = io.read(y),
+        .result = io.write(out),
+        .rows = uint32_t(rows),
+        .length = uint32_t(length),
+    };
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::SOFTMAX_BACKWARD, dtype}, l.row_subgroup, spec, push, io,
+        static_cast<uint32_t>((rows + l.rows_per_group - 1) / l.rows_per_group), 1, 1);
     return last ? out : out.movedim(-1, dim).contiguous();
 }

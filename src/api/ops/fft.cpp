@@ -40,33 +40,26 @@ void dispatch_fft_shader(
     at::ScalarType real = output.scalar_type() == at::kComplexDouble ? at::kDouble : at::kFloat;
     uint32_t workgroupSizeX = get_dtype_workgroup_size(real, 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(mode))
-       .push(static_cast<uint32_t>(inverse))
-       .push(workgroupSizeX);
+    kernels::Fft::Spec spec{
+        .MODE = mode,
+        .INVERSE = inverse,
+        .WG_x = workgroupSizeX,
+    };
 
-    PushConstantBuilder pcs{};
-    pcs.push(input.defined() ? get_tensor_address(input) : uint64_t(0))
-       .push(get_output_address(output))
-       .push(aux.defined() ? get_tensor_address(aux) : uint64_t(0))
-       .push(count)
-       .push(static_cast<uint32_t>(n))
-       .push(static_cast<uint32_t>(m))
-       .push(static_cast<uint32_t>(half_span))
-       .push(uint32_t(0));
-    std::vector<at::Tensor> reads;
-    if (input.defined()) reads.push_back(input);
-    if (aux.defined()) reads.push_back(aux);
+    Bindings io;
+    kernels::Fft::Push push{
+        .input = io.read(input),
+        .output = io.write(output),
+        .aux = io.read(aux),
+        .count = count,
+        .n = static_cast<uint32_t>(n),
+        .m = static_cast<uint32_t>(m),
+        .half_span = static_cast<uint32_t>(half_span),
+        .padding = uint32_t(0),
+    };
 
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::FFT, real},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ {output},
-        get_group_count(count, workgroupSizeX), 1, 1
-    );
+    dispatch_kernel(
+        device, ShaderKey{torchvulkan::Kernel::FFT, real}, device->default_subgroup_size, spec, push, io, get_group_count(count, workgroupSizeX), 1, 1);
 }
 
 bool is_power_of_two(int64_t n) { return n > 0 && (n & (n - 1)) == 0; }
@@ -168,7 +161,6 @@ std::vector<int64_t> exec_fft_strides(at::IntArrayRef in_strides, at::IntArrayRe
         if (!transformed[d]) permute.push_back(d);
     }
     std::stable_sort(permute.begin(), permute.end(), [&](int64_t a, int64_t b) { return in_strides[a] > in_strides[b]; });
-    int64_t batch_dims = static_cast<int64_t>(permute.size());
     permute.insert(permute.end(), dims.begin(), dims.end());
     std::vector<int64_t> strides(ndim);
     int64_t step = 1;

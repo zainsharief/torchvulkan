@@ -52,6 +52,7 @@ enum OpType {
 
 struct OpInfo {
     OpType type = OpType::COMPUTE;
+    const char* name = "copy";
 
     // compute
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -76,16 +77,9 @@ public:
     explicit VulkanShaderManager(DeviceContext* device);
     ~VulkanShaderManager();
 
-    void dispatchShader(
-        ShaderKey key,
-        uint32_t subgroupSize,
-        const SpecializationArgs& specConstants,
-        const PushConstants& pushConstants,
-        at::TensorList readTensors,
-        at::TensorList writeTensors,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-        uint32_t baseX = 0
-    );
+    // the tensors the kernel reads and writes are the ones `pushConstants` bound with read() and write()
+    void dispatchShader(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX = 0);
 
     void dispatchCopy(
         VulkanBuffer* src, uint64_t srcOffset,
@@ -94,19 +88,11 @@ public:
         VulkanBuffer* release_after = nullptr
     );
 
-    double getTimestamp(
-        ShaderKey key,
-        uint32_t subgroupSize,
-        const SpecializationArgs& specConstants,
-        const PushConstants& pushConstants,
-        at::TensorList readTensors,
-        at::TensorList writeTensors,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-        uint32_t runs
-    );
+    double getTimestamp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t runs);
 
     // builds the pipeline without recording anything (thread-safe)
-    void prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationArgs& specConstants);
+    void prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants);
 
     bool supportsTimestamps() const { return timestampValidBits > 0; }
     uint32_t resolveBinary(ShaderKey key) const;
@@ -114,6 +100,9 @@ public:
     bool canDispatch(ShaderKey key) const { return tryResolveBinary(key).has_value(); }
 
     void flush();
+
+    // submits pending work and keeps recording locked: no cached buffer is in use while the lock is held
+    [[nodiscard]] std::unique_lock<std::mutex> flushAndLock();
 
 private:
     DeviceContext* device = nullptr;
@@ -135,16 +124,15 @@ private:
     VkQueryPool timestampPool = VK_NULL_HANDLE;
     uint32_t timestampValidBits = 0;
 
-    OpInfo* buildComputeOp(
-        ShaderKey key,
-        uint32_t subgroupSize,
-        const SpecializationArgs& specConstants,
-        const PushConstants& pushConstants,
-        at::TensorList readTensors,
-        at::TensorList writeTensors,
-        uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-        uint32_t baseX = 0
-    );
+    VkQueryPool timestampQueries();
+    double readTimestamps(uint32_t runs);
+
+    OpInfo* buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants, const PushConstantBuilder& pushConstants,
+        uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX = 0);
+    // that the builders match the variant's reflected layout; each layout a call site builds is checked once
+    void checkLayout(uint32_t binary, const SpecializationBuilder& specConstants, const PushConstantBuilder* pushConstants);
+    std::mutex layout_mutex_;
+    std::vector<std::vector<uint64_t>> checkedLayouts;
     void submit();
     uint64_t registerMetadata(const Metadata& metadata);
     void trackPending(const MemoryRange& range);
@@ -161,6 +149,5 @@ private:
     VkShaderModule allocateShaderModule(uint32_t binary);
     
     VkPipeline createPipeline(uint32_t binary, VkShaderModule shaderModule, uint32_t subgroupSize, const SpecializationArgs& spec, bool dispatchBase);
-    void displayPipelineStatistics(VkPipeline pipeline);
     void clearCache();
 };

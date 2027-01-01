@@ -41,9 +41,9 @@ public void castKernel<Src : ITorchVulkan, Dst : ITorchVulkan, let VEC_SIZE : in
     if (IS_CONTIG != 0)
     {
         if (idx * VEC_SIZE >= numel) return;
+        uint count = uint(min(uint64_t(VEC_SIZE), numel - idx * VEC_SIZE));
 
-        Src v[VEC_SIZE];
-        [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++) v[k] = Src.load(address_in, idx * VEC_SIZE + k);
+        Src v[VEC_SIZE] = loadVec<Src, VEC_SIZE>(address_in, idx * VEC_SIZE, count);
 
         Dst res[VEC_SIZE];
         [ForceUnroll] for (int k = 0; k < VEC_SIZE; k++)
@@ -51,8 +51,6 @@ public void castKernel<Src : ITorchVulkan, Dst : ITorchVulkan, let VEC_SIZE : in
             res[k] = convertElement<Src, Dst>(v[k]);
         }
 
-        uint64_t remainder = numel - (idx * VEC_SIZE);
-        uint count = (remainder >= VEC_SIZE) ? VEC_SIZE : uint(remainder);
         Dst.storeVec<VEC_SIZE>(address_out, idx * VEC_SIZE, res, count);
 
         return;

@@ -1,5 +1,6 @@
 module fft;
 
+__exported import core.dtype;
 import core.indexing;
 
 [[vk::constant_id(0)]] public const uint MODE = 0;
@@ -18,40 +19,58 @@ public struct FftPushConstants
     public uint padding;
 }
 
-static const float PI = 3.14159265358979323846f;
-
-// the angle is reduced first, so large indices keep their precision in float32
-float2 unitRoot(float turns)
+struct Complex<T : ITorchVulkan>
 {
-    float angle = 2.0f * PI * turns;
-    return float2(cos(angle), sin(angle));
+    T re;
+    T im;
+
+    __init(T re, T im)
+    {
+        this.re = re;
+        this.im = im;
+    }
+
+    static Complex<T> load(uint64_t address, uint64_t index) { return Complex<T>(T.load(address, index * 2), T.load(address, index * 2 + 1)); }
+    void store(uint64_t address, uint64_t index)
+    {
+        T.store(address, index * 2, re);
+        T.store(address, index * 2 + 1, im);
+    }
+
+    Complex<T> add(Complex<T> o) { return Complex<T>(T.ext_add(re, o.re), T.ext_add(im, o.im)); }
+    Complex<T> sub(Complex<T> o) { return Complex<T>(T.ext_sub(re, o.re), T.ext_sub(im, o.im)); }
+    Complex<T> mul(Complex<T> o)
+    {
+        return Complex<T>(T.ext_sub(T.ext_mul(re, o.re), T.ext_mul(im, o.im)), T.ext_add(T.ext_mul(re, o.im), T.ext_mul(im, o.re)));
+    }
+    Complex<T> divide(T d) { return Complex<T>(T.ext_div(re, d), T.ext_div(im, d)); }
+};
+
+// exp(+-2 pi i num / den) for num < den, reduced to an octant on the integers so the rounded angle is at most pi / 4
+Complex<T> rootOfUnity<T : ITorchVulkan>(uint64_t num, uint64_t den, bool negative)
+{
+    uint octant = uint(num * 8 / den);
+    uint64_t rem = num * 8 - uint64_t(octant) * den;
+    if ((octant & 1) != 0) rem = den - rem;
+    T angle = T.ext_deg2rad(T.ext_div(castValue<uint64_t, T>(rem * 45), castValue<uint64_t, T>(den)));
+    T c = T.ext_cos(angle);
+    T s = T.ext_sin(angle);
+    bool swapped = ((octant + 1) & 2) != 0;
+    T re = swapped ? s : c;
+    T im = swapped ? c : s;
+    if (octant >= 2 && octant < 6) re = T.ext_neg(re);
+    if ((octant >= 4) != negative) im = T.ext_neg(im);
+    return Complex<T>(re, im);
 }
 
-float2 complexMul(float2 a, float2 b) { return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
-
-float2 load<T : __BuiltinFloatingPointType>(uint64_t address, uint64_t index)
+// exp(+-pi i j^2 / n), with j^2 reduced modulo 2n
+Complex<T> chirp<T : ITorchVulkan>(uint j, uint n, bool conjugate)
 {
-    T* data = (T*)address;
-    return float2(data[index * 2].toFloat(), data[index * 2 + 1].toFloat());
+    uint64_t period = uint64_t(2) * n;
+    return rootOfUnity<T>((uint64_t(j) * uint64_t(j)) % period, period, (INVERSE == 0) != conjugate);
 }
 
-void store<T : __BuiltinFloatingPointType>(uint64_t address, uint64_t index, float2 v)
-{
-    T* data = (T*)address;
-    data[index * 2] = T(v.x);
-    data[index * 2 + 1] = T(v.y);
-}
-
-// j^2 is reduced modulo 2n, so float32 keeps its precision
-float2 chirp(uint j, uint n, bool conjugate)
-{
-    uint64_t square = (uint64_t(j) * uint64_t(j)) % (uint64_t(2) * n);
-    float turns = float(square) / float(2 * n);
-    bool negative = (INVERSE == 0) != conjugate;
-    return unitRoot(negative ? -turns : turns);
-}
-
-void fftKernel<T : __BuiltinFloatingPointType>(uint64_t idx, FftPushConstants pcs)
+void fftKernel<T : ITorchVulkan>(uint64_t idx, FftPushConstants pcs)
 {
     if (idx >= pcs.count) return;
 
@@ -64,13 +83,12 @@ void fftKernel<T : __BuiltinFloatingPointType>(uint64_t idx, FftPushConstants pc
         uint span = pcs.half_span;
         uint k = j % span;
         uint64_t base = row * pcs.n;
-        float2 v0 = load<T>(pcs.input, base + j);
-        float2 v1 = load<T>(pcs.input, base + j + half);
-        float turns = float(k) / float(2 * span);
-        v1 = complexMul(v1, unitRoot((INVERSE != 0) ? turns : -turns));
+        Complex<T> v0 = Complex<T>.load(pcs.input, base + j);
+        Complex<T> v1 = Complex<T>.load(pcs.input, base + j + half);
+        v1 = v1.mul(rootOfUnity<T>(k, uint64_t(2) * span, INVERSE == 0));
         uint out_index = (j / span) * span * 2 + k;
-        store<T>(pcs.output, base + out_index, v0 + v1);
-        store<T>(pcs.output, base + out_index + span, v0 - v1);
+        v0.add(v1).store(pcs.output, base + out_index);
+        v0.sub(v1).store(pcs.output, base + out_index + span);
         return;
     }
 
@@ -78,9 +96,9 @@ void fftKernel<T : __BuiltinFloatingPointType>(uint64_t idx, FftPushConstants pc
     {
         uint64_t row = idx / pcs.m;
         uint j = uint(idx % pcs.m);
-        float2 v = float2(0.0f, 0.0f);
-        if (j < pcs.n) v = complexMul(load<T>(pcs.input, row * pcs.n + j), chirp(j, pcs.n, false));
-        store<T>(pcs.output, idx, v);
+        Complex<T> v = Complex<T>(T.ext_zero(), T.ext_zero());
+        if (j < pcs.n) v = Complex<T>.load(pcs.input, row * pcs.n + j).mul(chirp<T>(j, pcs.n, false));
+        v.store(pcs.output, idx);
         return;
     }
 
@@ -88,27 +106,28 @@ void fftKernel<T : __BuiltinFloatingPointType>(uint64_t idx, FftPushConstants pc
     {
         uint j = uint(idx);
         uint distance = (j < pcs.n) ? j : ((pcs.m - j < pcs.n) ? pcs.m - j : pcs.n);
-        float2 v = (distance < pcs.n) ? chirp(distance, pcs.n, true) : float2(0.0f, 0.0f);
-        store<T>(pcs.output, idx, v);
+        Complex<T> v = Complex<T>(T.ext_zero(), T.ext_zero());
+        if (distance < pcs.n) v = chirp<T>(distance, pcs.n, true);
+        v.store(pcs.output, idx);
         return;
     }
 
     if (MODE == 3)
     {
         uint j = uint(idx % pcs.m);
-        store<T>(pcs.output, idx, complexMul(load<T>(pcs.input, idx), load<T>(pcs.aux, j)));
+        Complex<T>.load(pcs.input, idx).mul(Complex<T>.load(pcs.aux, j)).store(pcs.output, idx);
         return;
     }
 
     uint64_t row = idx / pcs.n;
     uint k = uint(idx % pcs.n);
-    float2 c = load<T>(pcs.input, row * pcs.m + k);
-    store<T>(pcs.output, idx, complexMul(c, chirp(k, pcs.n, false)) / float(pcs.m));
+    Complex<T> c = Complex<T>.load(pcs.input, row * pcs.m + k);
+    c.mul(chirp<T>(k, pcs.n, false)).divide(castValue<uint32_t, T>(pcs.m)).store(pcs.output, idx);
 }
 
 [shader("compute")]
 [numthreads(WG_x, 1, 1)]
-void fft_main<T : __BuiltinFloatingPointType>(
+void fft_main<T : ITorchVulkan>(
     uint3 gi : SV_DispatchThreadID,
     uniform FftPushConstants pcs)
 {

@@ -1,4 +1,10 @@
 #include <torch/extension.h>
+#include <ATen/ops/scatter_add_meta.h>
+#include <ATen/ops/index_add_meta.h>
+#include <ATen/ops/index_reduce_meta.h>
+#include <ATen/ops/index_copy_meta.h>
+#include <ATen/ops/scatter_meta.h>
+#include <ATen/ops/scatter_reduce_meta.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/WrapDimUtils.h>
@@ -13,6 +19,50 @@
 #include "api/ops/internal.h"
 #include "api/fallback.h"
 
+namespace torchvulkan {
+
+// whether to add into self with atomics instead of sorting `keys` keys
+bool can_index_add(const at::Tensor& self, int64_t keys)
+{
+    DeviceContext* device = get_device_context(self);
+    // atomics add in a different order every run
+    if (!device->support_float32_atomic_add || !can_dispatch(device, Kernel::INDEX_ADD, self.scalar_type()) || at::globalContext().deterministicAlgorithms())
+        return false;
+    // a half self is summed in a float32 copy, which costs about 1/64 of the sort per element
+    return self.scalar_type() == at::kFloat || self.numel() / 64 <= keys;
+}
+
+// out is a contiguous float32 [..., rows, d], src a contiguous [..., index.numel(), d]; rows outside of out and `skip` add nothing
+void dispatch_index_add_shader(const at::Tensor& out, const at::Tensor& src, const at::Tensor& index, int64_t rows, int64_t d, int64_t skip)
+{
+    if (src.numel() == 0 || out.numel() == 0) return;
+
+    DeviceContext* device = get_device_context(out);
+    const uint32_t workgroupSizeX = get_dtype_workgroup_size(at::kFloat, 1, device);
+
+    kernels::IndexAdd::Spec spec{
+        .WG_x = workgroupSizeX,
+    };
+
+    Bindings io;
+    io.reads(out);
+    kernels::IndexAdd::Push push{
+        .out = io.write(out),
+        .src = io.read(src),
+        .index = io.read(index),
+        .rows = rows,
+        .skip = skip,
+        .count = static_cast<uint32_t>(src.numel()),
+        .n = static_cast<uint32_t>(index.numel()),
+        .d = static_cast<uint32_t>(d),
+    };
+
+    dispatch_kernel(
+        device, ShaderKey{Kernel::INDEX_ADD, src.scalar_type()}, device->default_subgroup_size, spec, push, io, get_group_count(src.numel(), workgroupSizeX));
+}
+
+} // namespace torchvulkan
+
 namespace {
 
 enum class ScatterMode {
@@ -25,7 +75,7 @@ enum class ScatterMode {
     LAST = 6
 };
 
-ScatterMode scatter_mode_from_name(c10::string_view reduce)
+ScatterMode scatter_mode_from_name(std::string_view reduce)
 {
     if (reduce == "sum" || reduce == "add") return ScatterMode::SUM;
     if (reduce == "prod" || reduce == "multiply") return ScatterMode::PROD;
@@ -52,38 +102,28 @@ void dispatch_scatter_shader(
     at::ScalarType dtype = out.scalar_type();
     uint32_t workgroupSizeX = get_dtype_workgroup_size(dtype, 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(mode))
-       .push(static_cast<uint32_t>(include_self))
-       .push(static_cast<uint32_t>(at::isIntegralType(dtype, /*includeBool=*/true)))
-       .push(workgroupSizeX);
+    kernels::Scatter::Spec spec{
+        .MODE = mode,
+        .INCLUDE_SELF = include_self,
+        .INTEGRAL = at::isIntegralType(dtype, /*includeBool=*/true),
+        .WG_x = workgroupSizeX,
+    };
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_output_address(out))
-       .push(get_tensor_address(self))
-       .push(get_tensor_address(src))
-       .push(get_tensor_address(keys))
-       .push(order.defined() ? get_tensor_address(order) : uint64_t(0))
-       .push(count);
+    Bindings io;
+    kernels::Scatter::Push push{
+        .out = io.write(out),
+        .self = io.read(self),
+        .src = io.read(src),
+        .keys = io.read(keys),
+        .order = io.read(order),
+        .count = count,
+    };
 
-    std::vector<at::Tensor> reads = {self, src, keys};
-    if (order.defined()) reads.push_back(order);
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::SCATTER, dtype},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ {out},
-        get_group_count(count, workgroupSizeX), 1, 1
-    );
+    dispatch_kernel(
+        device, ShaderKey{torchvulkan::Kernel::SCATTER, dtype}, device->default_subgroup_size, spec, push, io, get_group_count(count, workgroupSizeX), 1, 1);
 }
 
-bool can_scatter(const at::Tensor& self, int64_t count)
-{
-    return count < std::numeric_limits<int32_t>::max();
-}
+bool can_scatter(int64_t count) { return count < std::numeric_limits<int32_t>::max(); }
 
 bool is_copy(ScatterMode mode)
 {
@@ -158,14 +198,18 @@ at::Tensor scatter_into(const at::Tensor& self, const at::Tensor& keys, const at
         if (in_place && self.is_contiguous()) return self;
         return result.view(dtype).view(self.sizes());
     }
-    at::ScalarType kernel = scatter_kernel_dtype(self, mode);
+    const bool atomic = mode == ScatterMode::SUM && include_self && torchvulkan::can_index_add(self, keys.numel());
+    at::ScalarType kernel = atomic ? at::kFloat : scatter_kernel_dtype(self, mode);
     at::Tensor base = as_kernel_dtype(self.contiguous(), kernel, mode);
     bool direct = in_place && self.is_contiguous() && (kernel == dtype || is_copy(mode));
     at::Tensor result = direct ? base : base.clone();
     at::Tensor flat_keys = keys.reshape({-1}).to(at::kLong).contiguous();
-    at::Tensor values = as_kernel_dtype(src.to(dtype).reshape({-1}).contiguous(), kernel, mode);
+    at::Tensor values = src.to(dtype).reshape({-1}).contiguous();
+    if (!atomic) values = as_kernel_dtype(values, kernel, mode);
     if (flat_keys.numel() > 0) {
-        if (mode == ScatterMode::DIRECT) {
+        if (atomic) {
+            torchvulkan::dispatch_index_add_shader(result, values, flat_keys, result.numel(), 1);
+        } else if (mode == ScatterMode::DIRECT) {
             dispatch_scatter_shader(result, base, values, flat_keys, at::Tensor(), mode, include_self);
         } else {
             auto [sorted, order] = at::sort(flat_keys, /*stable=*/true, /*dim=*/0, /*descending=*/false);
@@ -235,7 +279,7 @@ at::Tensor scatter_along_dim(const at::Tensor& self, int64_t dim, const at::Tens
         values = src_nd.as_strided(idx.sizes(), src_nd.strides(), src_nd.storage_offset());
     }
 
-    if (!can_scatter(s, idx.numel())) {
+    if (!can_scatter(idx.numel())) {
         TORCHVULKAN_FALLBACK("This scatter can't run on the Vulkan device. Falling back to CPU.");
         at::Tensor cpu = s.cpu().clone();
         if (mode == ScatterMode::LAST) cpu.scatter_(dim, idx.cpu(), values.cpu());
@@ -269,7 +313,6 @@ at::Tensor scatter_along_dim(const at::Tensor& self, int64_t dim, const at::Tens
     return result.view(self.sizes());
 }
 
-// out= that is self: scattered in place when the kernel can write it directly
 bool writes_self(const at::Tensor& self, const at::Tensor& out)
 {
     return out.is_same(self) && self.is_contiguous() && self.dim() > 0 && at::has_internal_overlap(self) == at::MemOverlap::No &&
@@ -288,27 +331,27 @@ at::Tensor& scatter_src_out_vulkan(const at::Tensor& self, int64_t dim, const at
         if (!result.storage().is_alias_of(out.storage())) out.copy_(result);
         return out;
     }
-    return fill_out(out, scatter_along_dim(self, dim, index, src, ScatterMode::LAST, true));
+    return out.copy_(scatter_along_dim(self, dim, index, src, ScatterMode::LAST, true));
 }
 
-at::Tensor& scatter_value_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Scalar& value, at::Tensor& out)
+at::Tensor scatter_value_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Scalar& value)
 {
-    return fill_out(out, scatter_along_dim(self, dim, index, value_tensor(value, self), ScatterMode::LAST, true));
+    return scatter_along_dim(self, dim, index, value_tensor(value, self), ScatterMode::LAST, true);
 }
 
-at::Tensor& scatter_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& src, c10::string_view reduce, at::Tensor& out)
+at::Tensor& scatter_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& src, std::string_view reduce, at::Tensor& out)
 {
     if (writes_self(self, out)) {
         at::Tensor result = scatter_along_dim(self, dim, index, src, scatter_mode_from_name(reduce), true, /*write_self=*/true);
         if (!result.storage().is_alias_of(out.storage())) out.copy_(result);
         return out;
     }
-    return fill_out(out, scatter_along_dim(self, dim, index, src, scatter_mode_from_name(reduce), true));
+    return out.copy_(scatter_along_dim(self, dim, index, src, scatter_mode_from_name(reduce), true));
 }
 
-at::Tensor& scatter_value_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Scalar& value, c10::string_view reduce, at::Tensor& out)
+at::Tensor scatter_value_reduce_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Scalar& value, std::string_view reduce)
 {
-    return fill_out(out, scatter_along_dim(self, dim, index, value_tensor(value, self), scatter_mode_from_name(reduce), true));
+    return scatter_along_dim(self, dim, index, value_tensor(value, self), scatter_mode_from_name(reduce), true);
 }
 
 at::Tensor& scatter_add_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& src, at::Tensor& out)
@@ -318,22 +361,17 @@ at::Tensor& scatter_add_out_vulkan(const at::Tensor& self, int64_t dim, const at
         if (!result.storage().is_alias_of(out.storage())) out.copy_(result);
         return out;
     }
-    return fill_out(out, scatter_along_dim(self, dim, index, src, ScatterMode::SUM, true));
+    return out.copy_(scatter_along_dim(self, dim, index, src, ScatterMode::SUM, true));
 }
 
-at::Tensor& scatter_reduce_two_out_vulkan(
-    const at::Tensor& self,
-    int64_t dim,
-    const at::Tensor& index,
-    const at::Tensor& src,
-    c10::string_view reduce,
-    bool include_self,
-    at::Tensor& out)
+at::Tensor scatter_reduce_two_vulkan(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& src, std::string_view reduce, bool include_self)
 {
-    return fill_out(out, scatter_along_dim(self, dim, index, src, scatter_mode_from_name(reduce), include_self));
+    return scatter_along_dim(self, dim, index, src, scatter_mode_from_name(reduce), include_self);
 }
 
-at::Tensor index_along_dim(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, ScatterMode mode, bool include_self, bool wrap)
+at::Tensor index_along_dim(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, ScatterMode mode, bool include_self,
+    bool wrap, bool write_self = false)
 {
     TORCH_CHECK_INDEX(index.dim() <= 1, "index_add_(): Index is supposed to be a vector");
     TORCH_CHECK(index.scalar_type() == at::kLong || index.scalar_type() == at::kInt, "index_add_(): Expected dtype int32/int64 for index");
@@ -353,28 +391,38 @@ at::Tensor index_along_dim(const at::Tensor& self, int64_t dim, const at::Tensor
     at::Tensor expanded = idx.view(index_view).expand(slice_shape);
 
     at::Tensor values = source.dim() == 0 && source.numel() == 1 ? source.expand(slice_shape) : source.reshape(slice_shape);
+    if (mode == ScatterMode::SUM && include_self && torchvulkan::can_index_add(s, values.numel()) && can_scatter(values.numel())) {
+        at::Tensor sums =
+            write_self && s.scalar_type() == at::kFloat ? s : s.to(at::kFloat, /*non_blocking=*/false, /*copy=*/true, at::MemoryFormat::Contiguous);
+        torchvulkan::dispatch_index_add_shader(
+            sums, values.to(s.scalar_type()).contiguous(), idx.contiguous(), s.size(dim), c10::multiply_integers(s.sizes().slice(dim + 1)));
+        return sums.to(s.scalar_type()).view(self.sizes());
+    }
     at::Tensor result = scatter_into(s, scatter_keys(expanded, dim, s.sizes()), values.contiguous(), mode, include_self);
     return result.view(self.sizes());
 }
 
-at::Tensor& index_add_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out)
+at::Tensor& index_add_out_vulkan(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, const at::Scalar& alpha, at::Tensor& out)
 {
     bool unit = alpha.isComplex() ? alpha.toComplexDouble() == c10::complex<double>(1.0) : alpha.toDouble() == 1.0;
     at::Tensor scaled = unit ? source : at::mul(source, alpha);
-    return fill_out(out, index_along_dim(self, dim, index, scaled, ScatterMode::SUM, true, false));
+    at::Tensor result = index_along_dim(self, dim, index, scaled, ScatterMode::SUM, true, false, writes_self(self, out));
+    return result.storage().is_alias_of(out.storage()) ? out : out.copy_(result);
 }
 
-at::Tensor& index_copy_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, at::Tensor& out)
+at::Tensor index_copy_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source)
 {
-    return fill_out(out, index_along_dim(self, dim, index, source, ScatterMode::LAST, true, false));
+    return index_along_dim(self, dim, index, source, ScatterMode::LAST, true, false);
 }
 
-at::Tensor& index_reduce_out_vulkan(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, c10::string_view reduce, bool include_self, at::Tensor& out)
+at::Tensor index_reduce_vulkan(
+    const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source, std::string_view reduce, bool include_self)
 {
     TORCH_CHECK(reduce == "prod" || reduce == "mean" || reduce == "amax" || reduce == "amin",
         "index_reduce(): Expected reduce to be one of prod, mean, amax or amin but got ", reduce, "."
     );
-    return fill_out(out, index_along_dim(self, dim, index, source, scatter_mode_from_name(reduce), include_self, false));
+    return index_along_dim(self, dim, index, source, scatter_mode_from_name(reduce), include_self, false);
 }
 
 at::Tensor& write_through_aliases(at::Tensor& self, const at::Tensor& result);
@@ -635,15 +683,15 @@ at::Tensor& nonzero_static_out_vulkan(const at::Tensor& self, c10::SymInt size, 
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("scatter.src_out", &scatter_src_out_vulkan);
-    m.impl("scatter.value_out", &scatter_value_out_vulkan);
-    m.impl("scatter.reduce_out", &scatter_reduce_out_vulkan);
-    m.impl("scatter.value_reduce_out", &scatter_value_reduce_out_vulkan);
-    m.impl("scatter_add.out", &scatter_add_out_vulkan);
-    m.impl("scatter_reduce.two_out", &scatter_reduce_two_out_vulkan);
-    m.impl("index_add.out", &index_add_out_vulkan);
-    m.impl("index_copy.out", &index_copy_out_vulkan);
-    m.impl("index_reduce.out", &index_reduce_out_vulkan);
+    m.impl("scatter.src_out", &StructuredKernel<&scatter_src_out_vulkan, at::meta::structured_scatter_src>::out);
+    m.impl("scatter.value_out", &StructuredKernel<&scatter_value_vulkan, at::meta::structured_scatter_value>::out);
+    m.impl("scatter.reduce_out", &StructuredKernel<&scatter_reduce_out_vulkan, at::meta::structured_scatter_reduce>::out);
+    m.impl("scatter.value_reduce_out", &StructuredKernel<&scatter_value_reduce_vulkan, at::meta::structured_scatter_value_reduce>::out);
+    m.impl("scatter_add.out", &StructuredKernel<&scatter_add_out_vulkan, at::meta::structured_scatter_add>::out);
+    m.impl("scatter_reduce.two_out", &StructuredKernel<&scatter_reduce_two_vulkan, at::meta::structured_scatter_reduce_two>::out);
+    m.impl("index_add.out", &StructuredKernel<&index_add_out_vulkan, at::meta::structured_index_add>::out);
+    m.impl("index_copy.out", &StructuredKernel<&index_copy_vulkan, at::meta::structured_index_copy>::out);
+    m.impl("index_reduce.out", &StructuredKernel<&index_reduce_vulkan, at::meta::structured_index_reduce>::out);
     m.impl("index_fill_.int_Scalar", &index_fill_scalar_vulkan_);
     m.impl("index_fill_.int_Tensor", &index_fill_tensor_vulkan_);
     m.impl("_index_put_impl_", &index_put_impl_vulkan_);

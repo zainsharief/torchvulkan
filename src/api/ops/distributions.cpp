@@ -40,37 +40,27 @@ at::Tensor dispatch_distribution_shader(
     DeviceContext* device = get_device_context(input0);
     uint32_t workgroupSizeX = get_dtype_workgroup_size(dtype, 1, device);
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(op))
-        .push(workgroupSizeX);
-    SpecializationArgs specialization = spd.build();
+    kernels::Distribution::Spec spec{
+        .OP_TYPE = op,
+        .WG_x = workgroupSizeX,
+    };
 
     auto [seed, offset] = VulkanGeneratorImpl::reserve(generator, input0.device().index());
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_output_address(out))
-        .push(get_tensor_address(in0))
-        .push(in1.defined() ? get_tensor_address(in1) : uint64_t(0))
-        .push(numel)
-        .push(seed)
-        .push(offset)
-        .push(random_real_bits(tiny, random_real_dtype(dtype)));
-    PushConstants pushConstants = pcs.build();
+    Bindings io;
+    kernels::Distribution::Push push{
+        .output = io.write(out),
+        .input0 = io.read(in0),
+        .input1 = io.read(in1),
+        .numel = numel,
+        .seed = seed,
+        .offset = offset,
+        .tiny = random_real_bits(tiny, random_real_dtype(dtype)),
+    };
 
     uint32_t groupX = static_cast<uint32_t>((numel + workgroupSizeX - 1) / workgroupSizeX);
 
-    std::vector<at::Tensor> reads{in0};
-    if (in1.defined()) reads.push_back(in1);
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::DISTRIBUTION, dtype},
-        device->default_subgroup_size,
-        specialization,
-        pushConstants,
-        /* read = */ reads,
-        /* write = */ {out},
-        groupX, 1, 1
-    );
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::DISTRIBUTION, dtype}, device->default_subgroup_size, spec, push, io, groupX, 1, 1);
 
     return out;
 }

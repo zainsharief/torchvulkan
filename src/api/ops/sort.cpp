@@ -1,4 +1,6 @@
 #include <torch/extension.h>
+#include <ATen/ops/topk_meta.h>
+#include <ATen/ops/sort_meta.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/WrapDimUtils.h>
 #include <limits>
@@ -11,10 +13,7 @@
 
 namespace {
 
-enum class SortMode : uint32_t {
-    LOAD = 0,
-    STEP = 1
-};
+const int64_t SORT_BLOCK = 1024; // must match SORT_BLOCK in sort.slang
 
 std::optional<std::tuple<at::Tensor, at::Tensor>> dispatch_sort_shader(const at::Tensor& lines, bool descending)
 {
@@ -30,51 +29,73 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> dispatch_sort_shader(const at:
     at::Tensor keys[2] = {at::empty({L, padded}, lines.options()), at::empty({L, padded}, lines.options())};
     at::Tensor positions[2] = {at::empty({L, padded}, lines.options().dtype(at::kLong)), at::empty({L, padded}, lines.options().dtype(at::kLong))};
     int current = 0;
-    uint32_t workgroupSizeX = get_dtype_workgroup_size(lines.scalar_type(), 1, device);
+    const uint64_t numel = static_cast<uint64_t>(L * padded);
 
-    auto dispatch = [&](SortMode mode, uint64_t threads, uint32_t block, uint32_t distance) {
-        int next = mode == SortMode::LOAD ? current : 1 - current;
+    auto step = [&](int64_t block, int64_t distance) {
+        int next = 1 - current;
+        uint32_t workgroupSizeX = get_dtype_workgroup_size(lines.scalar_type(), 1, device);
+        kernels::Sort::Spec spec{
+            .WG_x = workgroupSizeX,
+            .DESCENDING = descending,
+        };
 
-        SpecializationBuilder spd{};
-        spd.push(static_cast<uint32_t>(mode))
-           .push(static_cast<uint32_t>(descending))
-           .push(workgroupSizeX);
+        Bindings io;
+        kernels::Sort::Push push{
+            .keys_in = io.read(keys[current]),
+            .positions_in = io.read(positions[current]),
+            .keys_out = io.write(keys[next]),
+            .positions_out = io.write(positions[next]),
+            .threads = numel / 2,
+            .n = static_cast<uint32_t>(n),
+            .padded = static_cast<uint32_t>(padded),
+            .block = static_cast<uint32_t>(block),
+            .distance = static_cast<uint32_t>(distance),
+        };
 
-        PushConstantBuilder pcs{};
-        pcs.push(get_tensor_address(keys[current]))
-           .push(get_tensor_address(positions[current]))
-           .push(get_tensor_address(keys[next]))
-           .push(get_tensor_address(positions[next]))
-           .push(get_tensor_address(lines))
-           .push(threads)
-           .push(static_cast<uint32_t>(n))
-           .push(static_cast<uint32_t>(padded))
-           .push(block)
-           .push(distance);
-
-        std::vector<at::Tensor> reads = {keys[current], positions[current]};
-        if (mode == SortMode::LOAD) reads = {lines};
-
-        device->shader_manager->dispatchShader(
-            ShaderKey{torchvulkan::Kernel::SORT, lines.scalar_type()},
-            device->default_subgroup_size,
-            spd.build(),
-            pcs.build(),
-            /* read = */ reads,
-            /* write = */ {keys[next], positions[next]},
-            get_group_count(threads, workgroupSizeX), 1, 1
-        );
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::SORT, lines.scalar_type()}, device->default_subgroup_size, spec, push, io,
+            get_group_count(numel / 2, workgroupSizeX));
         current = next;
     };
 
-    dispatch(SortMode::LOAD, static_cast<uint64_t>(L * padded), 0, 0);
-    for (int64_t block = 2; block <= padded; block <<= 1) {
-        for (int64_t distance = block >> 1; distance > 0; distance >>= 1) {
-            dispatch(SortMode::STEP, static_cast<uint64_t>(L * padded / 2), static_cast<uint32_t>(block), static_cast<uint32_t>(distance));
-        }
+    // every step under SORT_BLOCK, a workgroup per SORT_BLOCK keys; load starts from the input
+    auto sort_blocks = [&](int64_t block, bool load) {
+        int next = load ? current : 1 - current;
+        kernels::SortBlocks::Spec spec{
+            .WG_x = std::min(256u, device->properties.limits.maxComputeWorkGroupInvocations),
+            .DESCENDING = descending,
+            .LOAD = load,
+        };
+
+        Bindings io;
+        kernels::SortBlocks::Push push{
+            .keys_in = io.read(load ? lines : keys[current]),
+            .positions_in = load ? 0 : io.read(positions[current]),
+            .keys_out = io.write(keys[next]),
+            .positions_out = io.write(positions[next]),
+            .numel = numel,
+            .n = static_cast<uint32_t>(n),
+            .padded = static_cast<uint32_t>(padded),
+            .block = static_cast<uint32_t>(block),
+        };
+
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::SORT_BLOCKS, lines.scalar_type()}, device->default_subgroup_size, spec, push, io,
+            get_group_count(numel, static_cast<uint32_t>(SORT_BLOCK)));
+        current = next;
+    };
+
+    sort_blocks(std::min(padded, SORT_BLOCK), /*load=*/true);
+    for (int64_t block = 2 * SORT_BLOCK; block <= padded; block <<= 1) {
+        for (int64_t distance = block >> 1; distance >= SORT_BLOCK; distance >>= 1) step(block, distance);
+        sort_blocks(block, /*load=*/false);
     }
 
     return std::make_tuple(keys[current].narrow(1, 0, n), positions[current].narrow(1, 0, n));
+}
+
+void check_selectable(const at::Tensor& self, const char* name)
+{
+    at::ScalarType dtype = self.scalar_type();
+    TORCH_CHECK_NOT_IMPLEMENTED(dtype != at::kBool && !at::isComplexType(dtype), "\"", name, "\" not implemented for '", dtype, "'");
 }
 
 std::tuple<at::Tensor, at::Tensor> sort_along(const at::Tensor& self, int64_t dim, bool descending)
@@ -110,8 +131,8 @@ std::tuple<at::Tensor&, at::Tensor&> sort_stable_out_vulkan(
     at::Tensor& indices)
 {
     auto [sorted_values, sorted_indices] = sort_along(normalize_bool(self), dim, descending);
-    fill_out(values, sorted_values);
-    fill_out(indices, sorted_indices);
+    values.copy_(sorted_values);
+    indices.copy_(sorted_indices);
     return std::forward_as_tuple(values, indices);
 }
 
@@ -126,16 +147,14 @@ std::tuple<at::Tensor&, at::Tensor&> topk_out_vulkan(
 {
     int64_t k = k_.guard_int(__FILE__, __LINE__);
     int64_t d = c10::maybe_wrap_dim(dim, self.dim(), /*wrap_scalar=*/true);
-    int64_t size = self.dim() == 0 ? 1 : self.size(d);
-    TORCH_CHECK(k >= 0 && k <= size, "selected index k out of range");
 
     auto [sorted_values, sorted_indices] = sort_along(self, d, /*descending=*/largest);
     if (self.dim() > 0) {
         sorted_values = sorted_values.narrow(d, 0, k);
         sorted_indices = sorted_indices.narrow(d, 0, k);
     }
-    fill_out(values, sorted_values);
-    fill_out(indices, sorted_indices);
+    values.copy_(sorted_values);
+    indices.copy_(sorted_indices);
     return std::forward_as_tuple(values, indices);
 }
 
@@ -159,6 +178,7 @@ at::Tensor nan_count(const at::Tensor& self, int64_t dim)
 // the stable sort orders ties by position and NaNs last, which is the element the CPU's selection returns
 std::tuple<at::Tensor, at::Tensor> median_along(const at::Tensor& self, int64_t dim, bool keepdim, bool ignore_nan, const char* name)
 {
+    check_selectable(self, name);
     if (self.dim() == 0) return std::make_tuple(self.clone(), at::zeros({}, self.options().dtype(at::kLong)));
     int64_t d = c10::maybe_wrap_dim(dim, self.dim());
     int64_t n = self.size(d);
@@ -181,18 +201,12 @@ std::tuple<at::Tensor, at::Tensor> median_along(const at::Tensor& self, int64_t 
 
 std::tuple<at::Tensor&, at::Tensor&> median_dim_values_vulkan(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& values, at::Tensor& indices)
 {
-    auto [v, i] = median_along(self, dim, keepdim, /*ignore_nan=*/false, "median");
-    fill_out(values, v);
-    fill_out(indices, i);
-    return std::forward_as_tuple(values, indices);
+    return fill_outs(median_along(self, dim, keepdim, /*ignore_nan=*/false, "median"), values, indices);
 }
 
 std::tuple<at::Tensor&, at::Tensor&> nanmedian_dim_values_vulkan(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& values, at::Tensor& indices)
 {
-    auto [v, i] = median_along(self, dim, keepdim, /*ignore_nan=*/true, "nanmedian");
-    fill_out(values, v);
-    fill_out(indices, i);
-    return std::forward_as_tuple(values, indices);
+    return fill_outs(median_along(self, dim, keepdim, /*ignore_nan=*/true, "nanmedian"), values, indices);
 }
 
 at::Tensor median_all(const at::Tensor& self, bool ignore_nan, const char* name)
@@ -221,20 +235,14 @@ std::tuple<at::Tensor&, at::Tensor&> kthvalue_values_vulkan(const at::Tensor& se
     TORCH_CHECK_INDEX(self.dim() == 0 || n > 0, "kthvalue(): Expected reduction dim ", d, " to have non-zero size.");
     TORCH_CHECK(k >= 1 && k <= n, "kthvalue(): selected number k out of range for dimension ", d);
     at::assert_no_overlap(self, values);
-    if (self.dim() == 0) {
-        fill_out(values, self.clone());
-        fill_out(indices, at::zeros({}, self.options().dtype(at::kLong)));
-        return std::forward_as_tuple(values, indices);
-    }
+    check_selectable(self, "kthvalue");
+    if (self.dim() == 0) return fill_outs(std::make_tuple(self.clone(), at::zeros({}, self.options().dtype(at::kLong))), values, indices);
 
     auto [sorted, order] = sort_along(self, d, /*descending=*/false);
     std::vector<int64_t> kept_shape(self.sizes().begin(), self.sizes().end());
     kept_shape[d] = 1;
     at::Tensor position = at::full(kept_shape, k - 1, self.options().dtype(at::kLong));
-    auto [v, i] = select_sorted(sorted, order, d, position, keepdim);
-    fill_out(values, v);
-    fill_out(indices, i);
-    return std::forward_as_tuple(values, indices);
+    return fill_outs(select_sorted(sorted, order, d, position, keepdim), values, indices);
 }
 
 // the most frequent value, the smallest on a tie, at the index of its last occurrence
@@ -271,6 +279,7 @@ std::tuple<at::Tensor, at::Tensor> mode_vulkan(const at::Tensor& self_, int64_t 
     return std::make_tuple(values, indices);
 }
 
+// torch's mode.values takes only CPU, CUDA and XPU tensors
 std::tuple<at::Tensor&, at::Tensor&> mode_out_vulkan(const at::Tensor& self, int64_t dim, bool keepdim, at::Tensor& values, at::Tensor& indices)
 {
     TORCH_CHECK(values.device() == self.device(), "expected device '", self.device(), "' but got '", values.device(), "' for values output");
@@ -278,22 +287,19 @@ std::tuple<at::Tensor&, at::Tensor&> mode_out_vulkan(const at::Tensor& self, int
     TORCH_CHECK(values.scalar_type() == self.scalar_type(), "expected scalar type '", self.scalar_type(), "' but got '", values.scalar_type(),
         "' for values output");
     TORCH_CHECK(indices.scalar_type() == at::kLong, "expected scalar type 'Long' but got '", indices.scalar_type(), "' for indices output");
-    auto [v, idx] = mode_vulkan(self, dim, keepdim);
-    fill_out(values, v);
-    fill_out(indices, idx);
-    return std::forward_as_tuple(values, indices);
+    return fill_outs(mode_vulkan(self, dim, keepdim), values, indices);
 }
 
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("sort.values_stable", &sort_stable_out_vulkan);
-    m.impl("topk.values", &topk_out_vulkan);
+    m.impl("sort.values_stable", &StructuredKernel<&sort_stable_out_vulkan, at::meta::structured_sort_stable>::out);
+    m.impl("topk.values", &StructuredKernel<&topk_out_vulkan, at::meta::structured_topk>::out);
     m.impl("median", &median_vulkan);
     m.impl("median.dim_values", &median_dim_values_vulkan);
     m.impl("nanmedian", &nanmedian_vulkan);
     m.impl("nanmedian.dim_values", &nanmedian_dim_values_vulkan);
     m.impl("kthvalue.values", &kthvalue_values_vulkan);
-    m.impl("mode", &mode_vulkan);
     m.impl("mode.values", &mode_out_vulkan);
+    m.impl("mode", &mode_vulkan);
 }

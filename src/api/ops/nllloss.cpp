@@ -1,4 +1,6 @@
 #include <torch/extension.h>
+#include <ATen/ops/nll_loss_forward_meta.h>
+#include <ATen/ops/nll_loss_backward_meta.h>
 #include <limits>
 #include <tuple>
 #include "vulkan/memory.h"
@@ -30,31 +32,23 @@ void dispatch_nllloss_shader(
     uint32_t workgroupSizeX = get_dtype_workgroup_size(in.scalar_type(), 1, device);
     ShaderKey shader_key{torchvulkan::Kernel::NLLLOSS, in.scalar_type()};
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(mode))
-       .push(workgroupSizeX);
-    SpecializationArgs specialization = spd.build();
+    kernels::Nllloss::Spec spec{
+        .MODE = mode,
+        .WG_x = workgroupSizeX,
+    };
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(in))
-       .push(get_tensor_address(target))
-       .push(get_output_address(out))
-       .push(ignore_index)
-       .push(N)
-       .push(C);
+    Bindings io;
+    kernels::Nllloss::Push push{
+        .tensor_in = io.read(in),
+        .target = io.read(target),
+        .tensor_out = io.write(out),
+        .ignore_index = ignore_index,
+        .N = N,
+        .C = C,
+    };
 
     uint32_t groupX = get_group_count(total_threads, workgroupSizeX);
-
-    PushConstants pushConstants = pcs.build();
-    device->shader_manager->dispatchShader(
-        shader_key,
-        device->default_subgroup_size,
-        specialization,
-        pushConstants,
-        /* read = */ {in, target},
-        /* write = */ {out},
-        groupX, 1, 1
-    );
+    dispatch_kernel(device, shader_key, device->default_subgroup_size, spec, push, io, groupX, 1, 1);
 }
 
 // gathers per-class weight[target[i]] into an [N] tensor (0 where target[i] == ignore_index);
@@ -83,21 +77,6 @@ std::tuple<at::Tensor, at::Tensor> nll_loss_forward_vulkan(
     int64_t reduction,
     int64_t ignore_index)
 {
-    TORCH_CHECK(self.dim() == 1 || self.dim() == 2, "torchvulkan [ERROR]: nll_loss only supports 1D (unbatched) or 2D input.");
-    // nll_loss_forward_meta's checks
-    TORCH_CHECK(target.dim() <= 1, "0D or 1D target tensor expected, multi-target not supported");
-    TORCH_CHECK(target.scalar_type() == at::kLong || target.scalar_type() == at::kByte, "expected target dtype to be Long or Byte, but got ",
-        target.scalar_type());
-    TORCH_CHECK(!(weight.has_value() && weight->defined()) || weight->scalar_type() == self.scalar_type(), "expected scalar type ", self.scalar_type(),
-        " but found ", weight->scalar_type());
-    TORCH_CHECK_VALUE(self.dim() != 1 || target.dim() != 1 || target.size(0) == 1, "For 1D input, 1D target must have size 1, but got target size: ",
-        target.size(0));
-    TORCH_CHECK(self.dim() == 1 || self.size(0) == target.size(0), "size mismatch (got input: ", self.sizes(), ", target: ", target.sizes(), ")");
-    int64_t classes = self.size(-1);
-    bool has_weight = weight.has_value() && weight->defined();
-    TORCH_CHECK(!has_weight || (weight->dim() <= 1 && weight->numel() == classes), "weight tensor should be defined either for all ", classes,
-        " classes or no classes but got weight tensor of shape: ", has_weight ? weight->sizes() : at::IntArrayRef());
-
     if (!can_dispatch(get_device_context(self), torchvulkan::Kernel::NLLLOSS, self.scalar_type()) || self.numel() > std::numeric_limits<int32_t>::max()) {
         TORCHVULKAN_FALLBACK("Vulkan device does not support ", self.scalar_type(), ". Falling back to CPU.");
         c10::optional<at::Tensor> cpu_weight = weight.has_value() && weight->defined() ? c10::optional<at::Tensor>(weight->cpu()) : c10::nullopt;
@@ -116,15 +95,14 @@ std::tuple<at::Tensor, at::Tensor> nll_loss_forward_vulkan(
     if (N > 0) dispatch_nllloss_shader(input, target_c, losses, NllLossMode::FORWARD_GATHER, N, C, ignore_index, N);
 
     at::Tensor gathered_weight = gather_weight(weight, target_c, input, N, C, ignore_index);
-    at::Tensor weighted_losses = torchvulkan::multiply_vulkan(losses, gathered_weight);
+    at::Tensor weighted_losses = at::mul(losses, gathered_weight);
     at::Tensor total_weight = torchvulkan::sum_vulkan(gathered_weight, c10::nullopt);
 
     at::Tensor output;
     if (reduction == 0) {
         output = unbatched ? weighted_losses.squeeze(0) : weighted_losses;
         if (!unbatched) total_weight = at::zeros({}, total_weight.options());  // unused without a reduction; torch reports 0
-    }
-    else if (reduction == 1) output = torchvulkan::divide_vulkan(torchvulkan::sum_vulkan(weighted_losses, c10::nullopt), total_weight);
+    } else if (reduction == 1) output = at::div(torchvulkan::sum_vulkan(weighted_losses, c10::nullopt), total_weight);
     else output = torchvulkan::sum_vulkan(weighted_losses, c10::nullopt);
 
     return {output, total_weight};
@@ -139,8 +117,6 @@ at::Tensor nll_loss_backward_vulkan(
     int64_t ignore_index,
     const at::Tensor& total_weight)
 {
-    TORCH_CHECK(self.dim() == 1 || self.dim() == 2, "torchvulkan [ERROR]: nll_loss only supports 1D (unbatched) or 2D input.");
-
     if (!can_dispatch(get_device_context(self), torchvulkan::Kernel::NLLLOSS, self.scalar_type()) || self.numel() > std::numeric_limits<int32_t>::max()) {
         TORCHVULKAN_FALLBACK("Vulkan device does not support ", self.scalar_type(), ". Falling back to CPU.");
         c10::optional<at::Tensor> cpu_weight = weight.has_value() && weight->defined() ? c10::optional<at::Tensor>(weight->cpu()) : c10::nullopt;
@@ -161,10 +137,8 @@ at::Tensor nll_loss_backward_vulkan(
     // pre-scale the (possibly 0-dim/broadcast) grad_output + reduction + per-class weight into one [N] tensor,
     // so the shader only has to scatter it back into grad_input.
     at::Tensor grad_out_c = grad_output.to(input.scalar_type());
-    at::Tensor per_sample_grad = reduction == 1
-        ? torchvulkan::divide_vulkan(grad_out_c, total_weight.to(input.scalar_type()))
-        : grad_out_c;
-    per_sample_grad = torchvulkan::multiply_vulkan(per_sample_grad.expand({(int64_t)N}), gathered_weight);
+    at::Tensor per_sample_grad = reduction == 1 ? at::div(grad_out_c, total_weight.to(input.scalar_type())) : grad_out_c;
+    per_sample_grad = at::mul(per_sample_grad.expand({(int64_t)N}), gathered_weight);
     per_sample_grad = per_sample_grad.contiguous();
 
     at::Tensor grad_input = at::empty({(int64_t)N, (int64_t)C}, input.options());
@@ -173,39 +147,14 @@ at::Tensor nll_loss_backward_vulkan(
     return unbatched ? grad_input.squeeze(0) : grad_input;
 }
 
-std::tuple<at::Tensor&, at::Tensor&> nll_loss_forward_out_vulkan(
-    const at::Tensor& self,
-    const at::Tensor& target,
-    const c10::optional<at::Tensor>& weight,
-    int64_t reduction,
-    int64_t ignore_index,
-    at::Tensor& output,
-    at::Tensor& total_weight)
-{
-    auto [out, tw] = nll_loss_forward_vulkan(self, target, weight, reduction, ignore_index);
-    fill_out(output, out);
-    fill_out(total_weight, tw);
-    return {output, total_weight};
-}
-
-at::Tensor& nll_loss_backward_out_vulkan(
-    const at::Tensor& grad_output,
-    const at::Tensor& self,
-    const at::Tensor& target,
-    const c10::optional<at::Tensor>& weight,
-    int64_t reduction,
-    int64_t ignore_index,
-    const at::Tensor& total_weight,
-    at::Tensor& grad_input)
-{
-    return fill_out(grad_input, nll_loss_backward_vulkan(grad_output, self, target, weight, reduction, ignore_index, total_weight));
-}
+using NllLossForwardOp = StructuredKernel<&nll_loss_forward_vulkan, at::meta::structured_nll_loss_forward>;
+using NllLossBackwardOp = StructuredKernel<&nll_loss_backward_vulkan, at::meta::structured_nll_loss_backward>;
 
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("nll_loss_forward", &nll_loss_forward_vulkan);
-    m.impl("nll_loss_backward", &nll_loss_backward_vulkan);
-    m.impl("nll_loss_forward.output", &nll_loss_forward_out_vulkan);
-    m.impl("nll_loss_backward.grad_input", &nll_loss_backward_out_vulkan);
+    m.impl("nll_loss_forward", &NllLossForwardOp::functional);
+    m.impl("nll_loss_backward", &NllLossBackwardOp::functional);
+    m.impl("nll_loss_forward.output", &NllLossForwardOp::out);
+    m.impl("nll_loss_backward.grad_input", &NllLossBackwardOp::out);
 }

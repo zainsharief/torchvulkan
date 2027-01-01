@@ -15,7 +15,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -66,29 +65,13 @@ static bool isEnvSet(const char* name)
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
-// a byte count from the environment: the user writes bytes, and a value we cannot read is worth
-// reporting rather than ignoring
-static uint64_t env_bytes(const char* name)
-{
-    const char* value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0') return 0;
-    char* end = nullptr;
-    errno = 0;
-    unsigned long long parsed = std::strtoull(value, &end, 10);
-    if (value[0] == '-' || end == value || end == nullptr || *end != '\0' || errno == ERANGE)
-    {
-        TORCH_WARN("torchvulkan [WARNING]: ", name, "='", value, "' is not a byte count; ignoring it.");
-        return 0;
-    }
-    return static_cast<uint64_t>(parsed);
-}
-
 static bool llpcSetTooLate = false;
 
 static VkResult loadVulkan()
 {
 #ifdef __APPLE__
     setenv("MVK_CONFIG_LOG_LEVEL", "2", 0);
+    setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0", 0);
 
     Dl_info info{};
     if (!isEnvSet("TORCHVULKAN_SYSTEM_VULKAN") && dladdr(reinterpret_cast<const void*>(&loadVulkan), &info) && info.dli_fname != nullptr) 
@@ -345,7 +328,6 @@ void VulkanContext::initVulkan()
     }
 
     isStrict_ = isEnvSet("TORCHVULKAN_STRICT");
-    enableProfiling_ = isEnvSet("TORCHVULKAN_PROFILE");
 }
 
 void VulkanContext::createDeviceContexts()
@@ -473,63 +455,11 @@ void VulkanContext::createDeviceContexts()
         VkPhysicalDeviceMemoryProperties memProperties;
         vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
 
-        // every device-local heap counts: an adapter may expose more than one (e.g. two local
-        // segments), and counting only the first hides the memory the driver already has.
-        // The heap flags are only a hint - this driver reports no flags at all for the heap
-        // whose memory types are host-visible - so the memory types decide what a heap holds.
-        uint32_t shared_heap = UINT32_MAX;
-        for (uint32_t i = 0; i < memProperties.memoryHeapCount; ++i)
+        for (uint32_t i = 0; i < memProperties.memoryHeapCount; ++i) 
         {
-            bool local = false;
-            bool shared = false;
-            for (uint32_t t = 0; t < memProperties.memoryTypeCount; ++t)
-            {
-                if (memProperties.memoryTypes[t].heapIndex != i) continue;
-                const VkMemoryPropertyFlags flags = memProperties.memoryTypes[t].propertyFlags;
-                if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) local = true;
-                else if (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) shared = true;
-            }
-            if (local)
-            {
-                context->device_heaps.push_back({i, true});
-                continue;
-            }
-            if (!shared) continue;
-            if (shared_heap == UINT32_MAX ||
-                memProperties.memoryHeaps[i].size > memProperties.memoryHeaps[shared_heap].size)
-                shared_heap = i;
-        }
-        if (context->device_heaps.empty())
-        {
-            // no device-local heap at all: fall back to the first heap, as before
-            context->device_heaps.push_back({0, false});
-        }
-
-        // a unified adapter also exposes its system memory as a host-visible heap; the device can
-        // read and write it, so it can back a device allocation once the local heaps are full.
-        // TORCHVULKAN_ALLOW_HOST_MEMORY=0 keeps device allocations on the local heaps only.
-        const char* hostMemory = std::getenv("TORCHVULKAN_ALLOW_HOST_MEMORY");
-        context->allow_host_memory = !(hostMemory != nullptr && (hostMemory[0] == '0' || hostMemory[0] == '\0'));
-        // the staging buffers come from that heap either way, so it is tracked as a pool even
-        // when the device may not allocate from it
-        context->shared_heap_index = shared_heap;
-        if (context->allow_host_memory && shared_heap != UINT32_MAX)
-            context->device_heaps.push_back({shared_heap, false});
-
-        // the ceilings the user set for the two pools, in bytes; 0 means "not set"
-        context->vram_budget_limit = env_bytes("TORCHVULKAN_VRAM_BUDGET");
-        context->shared_budget_limit = env_bytes("TORCHVULKAN_SHARED_HEAP_BUDGET");
-
-        // the memory types of the shared system-memory heap, so an allocation can be steered
-        // to it when the VRAM ceiling is reached: the host-visible types that are not
-        // device-local (a device-local host-visible type is a small window onto VRAM, not
-        // system memory)
-        for (uint32_t t = 0; t < memProperties.memoryTypeCount; ++t)
-        {
-            const uint32_t heap = memProperties.memoryTypes[t].heapIndex;
-            const VkMemoryPropertyFlags flags = memProperties.memoryTypes[t].propertyFlags;
-            if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && heap == shared_heap)
-                context->shared_memory_type_bits |= (1u << t);
+            if (!(memProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+            context->vram_heap_index = i;
+            break;
         }
 
         devices.push_back(context);
@@ -568,14 +498,14 @@ void VulkanContext::createDeviceWithExtensions()
             supportedFeatures2.pNext = &features;
         };
 
-        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR supportedPipelineExec{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
-        if (hasExt(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) chainQuery(supportedPipelineExec);
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR supportedCoopMat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
         if (hasExt(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) chainQuery(supportedCoopMat);
         VkPhysicalDeviceShaderBfloat16FeaturesKHR supportedBfloat16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
         if (hasExt(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME)) chainQuery(supportedBfloat16);
         VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE supportedMixedDot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE};
         if (hasExt(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME)) chainQuery(supportedMixedDot);
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT supportedAtomicFloat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
+        if (hasExt(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME)) chainQuery(supportedAtomicFloat);
 
         // query which ones are supported
         vkGetPhysicalDeviceFeatures2(device->physicalDevice, &supportedFeatures2);
@@ -625,8 +555,8 @@ void VulkanContext::createDeviceWithExtensions()
 
         VkPhysicalDeviceShaderBfloat16FeaturesKHR enableBfloat16{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR enableCoopMatrices{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR enablePipelineExec{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
         VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE enableMixedDot{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE};
+        VkPhysicalDeviceShaderAtomicFloatFeaturesEXT enableAtomicFloat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
 
         if (supportedBfloat16.shaderBFloat16Type && enable11.storageBuffer16BitAccess)
         {
@@ -685,17 +615,13 @@ void VulkanContext::createDeviceWithExtensions()
             deviceExtensions.push_back(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
         }
 
-        if (hasExt(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) && supportedPipelineExec.pipelineExecutableInfo)
-        {
-            device->support_pipeline_statistics = true;
-            enablePipelineExec.pipelineExecutableInfo = VK_TRUE;
-            enablePipelineExec.pNext = enable12.pNext;
-            enable12.pNext = &enablePipelineExec;
-            deviceExtensions.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
-        }
-        else if (enableProfiling_)
-        {
-            TORCH_WARN("torchvulkan [WARNING]: Vulkan device '", device->properties.deviceName, "' does not support ", VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME, "; pipeline statistics will not be reported.");
+        // index_add_main adds into float32 through buffer addresses, at device scope
+        if (hasExt(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) && supportedAtomicFloat.shaderBufferFloat32AtomicAdd && enable12.vulkanMemoryModelDeviceScope) {
+            device->support_float32_atomic_add = true;
+            enableAtomicFloat.shaderBufferFloat32AtomicAdd = VK_TRUE;
+            enableAtomicFloat.pNext = enable12.pNext;
+            enable12.pNext = &enableAtomicFloat;
+            deviceExtensions.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
         }
 
         // creating the device

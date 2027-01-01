@@ -13,6 +13,7 @@ public struct Metadata
     public uint64_t strides_cond;
     public uint64_t strides_a;
     public uint64_t strides_b;
+    public uint64_t strides_out;
 }
 
 public struct WherePushConstants
@@ -38,10 +39,10 @@ public void whereKernel<T : ITorchVulkan, B : ITorchVulkan>(
     uint idx = flat_thread(gi, WG_x);
     if (idx >= numel) return;
 
-
     uint idx_c = idx;
     uint idx_a = idx;
     uint idx_b = idx;
+    uint idx_out = idx;
 
     if (IS_CONTIG == 0)
     {
@@ -49,10 +50,12 @@ public void whereKernel<T : ITorchVulkan, B : ITorchVulkan>(
         uint* strides_cond = (uint*)md.strides_cond;
         uint* strides_a = (uint*)md.strides_a;
         uint* strides_b = (uint*)md.strides_b;
+        uint* strides_out = (uint*)md.strides_out;
 
         idx_c = 0;
         idx_a = 0;
         idx_b = 0;
+        idx_out = 0;
 
         var walker = IndexWalker(md.sizes, NDIM, idx);
         for (uint i = 0; i < NDIM; i++)
@@ -61,10 +64,11 @@ public void whereKernel<T : ITorchVulkan, B : ITorchVulkan>(
             idx_c += coord * strides_cond[i];
             idx_a += coord * strides_a[i];
             idx_b += coord * strides_b[i];
+            idx_out += coord * strides_out[i];
         }
     }
 
-    T.store(address_out, idx, B.ext_nonzero(B.load(address_cond, idx_c)) ? T.load(address_a, idx_a) : T.load(address_b, idx_b));
+    T.store(address_out, idx_out, B.ext_nonzero(B.load(address_cond, idx_c)) ? T.load(address_a, idx_a) : T.load(address_b, idx_b));
 }
 
 [shader("compute")]

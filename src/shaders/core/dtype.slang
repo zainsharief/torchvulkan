@@ -16,7 +16,8 @@ conformance that sets its Accum and conversions.
 Integers implement the float-only ops through float32, so a kernel needs only
 one entry point. The host promotes integers to float before those ops.
 
-SPIR-V has no 64-bit exp/log/sin/pow, so float64 computes those ops in float32.
+SPIR-V has no 64-bit exp/log/sin/pow, so float64 computes those ops in
+float64_math.slang.
 
 Each dtype has a file in src/shaders/dtype/ with its conformance, load and store.
 Kernels only reach memory through T.load, T.store and T.storeVec, so a dtype the
@@ -46,6 +47,30 @@ public interface ITorchVulkan : IDtypeOps, ICastable
     static void store(uint64_t address, uint64_t index, This value);
     // the first `count` of `values` to index, index + 1, ...
     static void storeVec<let N : int>(uint64_t address, uint64_t index, This values[N], uint count);
+}
+
+// index, index + 1, ... like storeVec, with the elements past `count` repeating the last one
+public T[N] loadVec<T : ITorchVulkan, let N : int>(uint64_t address, uint64_t index, uint count)
+{
+    T values[N];
+    if (count == N)
+    {
+        // constant offsets, so the driver can merge the loads
+        [ForceUnroll] for (int k = 0; k < N; k++) values[k] = T.load(address, index + uint64_t(k));
+    }
+    else
+    {
+        [ForceUnroll] for (int k = 0; k < N; k++) values[k] = T.load(address, index + min(uint(k), count - 1));
+    }
+    return values;
+}
+
+// element e of 16 bytes; a word at a time, as AMD's Windows driver miscompiles a uint2 cast to 4 halves
+public T pieceElement<T : ITorchVulkan>(uint4 w, uint e)
+{
+    if (sizeof(T) == 2) return bit_cast<vector<T, 2>>(w[e / 2])[e % 2];
+    if (sizeof(T) == 4) return bit_cast<T>(w[e]);
+    return bit_cast<T>(e == 0 ? w.xy : w.zw);
 }
 
 public interface IDtypeOps
@@ -134,9 +159,13 @@ public interface IDtypeOps
 
 public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
 {
-    // double has no native pow, so it routes through float32
+    // the ops SPIR-V has no 64-bit form of are in float64_math.slang
+    static double _to_f64(T a) { return bit_cast<double>(a); }
+    static T _from_f64(double a) { return bit_cast<T>(a); }
+
     public static T _safe_pow(T base, T exp)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.pow(_to_f64(base), _to_f64(exp)));
         if (sizeof(T) != 4) return T(pow(base.toFloat(), exp.toFloat()));
         return pow(base, exp);
     }
@@ -263,31 +292,32 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
 
     public static T ext_atan2(T a, T b)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.atan2(_to_f64(a), _to_f64(b)));
         if (a == T(0) && b == T(0)) return T(0);
         if (sizeof(T) != 4) return T(atan2(a.toFloat(), b.toFloat()));
         return atan2(a, b);
     }
 
-    public static T ext_exp(T a) { if (sizeof(T) == 8) return T(exp(a.toFloat())); return exp(a); }
+    public static T ext_exp(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.exp(_to_f64(a))); return exp(a); }
 
     public static T ext_log(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.log(_to_f64(a)));
         if (a < T(0.0)) return T(0.0) / T(0.0);   // NaN
         if (a == T(0.0)) return T(-1.0) / T(0.0); // -inf
-        if (sizeof(T) == 8) return T(log(a.toFloat()));
         return log(a);
     }
 
     public static T ext_sqrt(T a) { return sqrt(a); }
     public static T ext_reciprocal(T a) { return T(1.0) / a; }
-    public static T ext_sin(T a) { if (sizeof(T) == 8) return T(sin(a.toFloat())); return sin(a); }
-    public static T ext_cos(T a) { if (sizeof(T) == 8) return T(cos(a.toFloat())); return cos(a); }
-    public static T ext_tan(T a) { if (sizeof(T) == 8) return T(tan(a.toFloat())); return tan(a); }
-    public static T ext_asin(T a) { if (sizeof(T) == 8) return T(asin(a.toFloat())); return asin(a); }
-    public static T ext_acos(T a) { if (sizeof(T) == 8) return T(acos(a.toFloat())); return acos(a); }
-    public static T ext_atan(T a) { if (sizeof(T) == 8) return T(atan(a.toFloat())); return atan(a); }
-    public static T ext_sinh(T a) { if (sizeof(T) == 8) return T(sinh(a.toFloat())); return sinh(a); }
-    public static T ext_cosh(T a) { if (sizeof(T) == 8) return T(cosh(a.toFloat())); return cosh(a); }
+    public static T ext_sin(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.sin(_to_f64(a))); return sin(a); }
+    public static T ext_cos(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.cos(_to_f64(a))); return cos(a); }
+    public static T ext_tan(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.tan(_to_f64(a))); return tan(a); }
+    public static T ext_asin(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.asin(_to_f64(a))); return asin(a); }
+    public static T ext_acos(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.acos(_to_f64(a))); return acos(a); }
+    public static T ext_atan(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.atan(_to_f64(a))); return atan(a); }
+    public static T ext_sinh(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.sinh(_to_f64(a))); return sinh(a); }
+    public static T ext_cosh(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.cosh(_to_f64(a))); return cosh(a); }
     // Vulkan defines tanh's precision through (e^x - e^-x) / (e^x + e^-x), so drivers may overflow to
     // inf / inf = NaN for large |x| (AMD's does from about 89). tanh rounds to exactly +-1 in float32
     // beyond |x| ~ 9, so return the sign there (NaN still propagates: the comparison is false). Near
@@ -295,7 +325,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // 1/16 use the series x - x^3/3 + 2x^5/15, whose next term is under 4e-9 relative there.
     public static T ext_tanh(T a)
     {
-        if (sizeof(T) == 8) return T(float.ext_tanh(a.toFloat()));
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.tanh(_to_f64(a)));
         if (abs(a) > T(15)) return a > T(0) ? T(1) : T(-1);
         if (abs(a) < T(0.0625))
         {
@@ -304,27 +334,28 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
         }
         return tanh(a);
     }
-    public static T ext_exp2(T a) { if (sizeof(T) == 8) return T(exp2(a.toFloat())); return exp2(a); }
+    public static T ext_exp2(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.exp2(_to_f64(a))); return exp2(a); }
 
     public static T ext_log2(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.log2(_to_f64(a)));
         if (a < T(0.0)) return T(0.0) / T(0.0);   // NaN
         if (a == T(0.0)) return T(-1.0) / T(0.0); // -inf
-        if (sizeof(T) == 8) return T(log2(a.toFloat()));
         return log2(a);
     }
 
     public static T ext_log10(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.log10(_to_f64(a)));
         if (a < T(0.0)) return T(0.0) / T(0.0);   // NaN
         if (a == T(0.0)) return T(-1.0) / T(0.0); // -inf
-        if (sizeof(T) == 8) return T(log10(a.toFloat()));
         return log10(a);
     }
 
     // a Taylor series near zero, where exp(a) - 1 cancels to nothing
     public static T ext_expm1(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.expm1(_to_f64(a)));
         if (abs(a) >= T(0.5)) return ext_exp(a) - T(1);
         T p = T(1.0 / 362880.0);
         p = T(1.0 / 40320.0) + a * p;
@@ -341,6 +372,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // log1p(a) = 2 atanh(s) with s = a / (2 + a), a short odd series near zero, where log(1 + a) loses a
     public static T ext_log1p(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.log1p(_to_f64(a)));
         if (a < T(-0.25) || a > T(0.4)) return ext_log(T(1) + a);
         T s = a / (T(2) + a);
         T s2 = s * s;
@@ -356,20 +388,28 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     }
     public static T ext_rsqrt(T a) { return T(1) / ext_sqrt(a); }
     public static T ext_sigmoid(T a) { return T(1) / (T(1) + ext_exp(-a)); }
-    public static T ext_asinh(T a) { if (sizeof(T) == 8) return T(asinh(a.toFloat())); return asinh(a); }
-    public static T ext_acosh(T a) { if (sizeof(T) == 8) return T(acosh(a.toFloat())); return acosh(a); }
+    public static T ext_asinh(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.asinh(_to_f64(a))); return asinh(a); }
+    public static T ext_acosh(T a) { if (sizeof(T) == 8) return _from_f64(Float64Math<double>.acosh(_to_f64(a))); return acosh(a); }
     // Vulkan leaves atanh undefined for |x| >= 1, and AMD's returns +-1.7e38 at +-1 instead of +-inf.
     // The infinity and NaN are built from their bits: Vulkan doesn't define division by zero either.
     public static T ext_atanh(T a)
     {
         if (abs(a) == T(1)) return T(asfloat(a > T(0) ? 0x7f800000u : 0xff800000u));
         if (abs(a) > T(1)) return T(asfloat(0x7fc00000u));
-        if (sizeof(T) == 8) return T(atanh(a.toFloat()));
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.atanh(_to_f64(a)));
         return atanh(a);
     }
     // multiplied out: radians()/degrees() have no 64-bit form in SPIR-V
-    public static T ext_deg2rad(T a) { return a * T(0.017453292519943295); }
-    public static T ext_rad2deg(T a) { return a * T(57.29577951308232); }
+    public static T ext_deg2rad(T a)
+    {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.deg2rad(_to_f64(a)));
+        return a * T(0.017453292519943295);
+    }
+    public static T ext_rad2deg(T a)
+    {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.rad2deg(_to_f64(a)));
+        return a * T(57.29577951308232);
+    }
 
     // the exponent of erfc(z) = t * exp(-z^2 + P(t)), t = 1 / (1 + z / 2), for z >= 0: Numerical Recipes'
     // erfcc Chebyshev fit, with fractional error under 1.2e-7 everywhere
@@ -389,6 +429,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // erf: its Maclaurin series below 0.5, where 1 - erfc would cancel, and 1 - erfc above
     public static T ext_erf(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.erf(_to_f64(a)));
         float x = a.toFloat();
         float ax = abs(x);
         if (ax < 0.5f)
@@ -408,6 +449,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
 
     public static T ext_erfc(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.erfc(_to_f64(a)));
         float x = a.toFloat();
         float e = _erfc_pos(abs(x));
         return T(x >= 0.0f ? e : 2.0f - e);
@@ -416,6 +458,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // erfcx(x) = exp(x^2) erfc(x): for x >= 0 the exp(-x^2) inside erfc cancels, so it never overflows
     public static T ext_erfcx(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.erfcx(_to_f64(a)));
         float x = a.toFloat();
         float z = abs(x);
         float t = 1.0f / (1.0f + 0.5f * z);
@@ -426,6 +469,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // log(ndtr(x)), ndtr(x) = erfc(-x / sqrt 2) / 2: in log space for x < 0, so the far left tail stays finite
     public static T ext_log_ndtr(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.logNdtr(_to_f64(a)));
         float x = a.toFloat();
         float w = -x * 0.7071067811865476f;
         if (w >= 0.0f)
@@ -439,6 +483,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // erfinv: Giles (2010) two-branch polynomial approximation (branch split at w = 5)
     public static T ext_erfinv(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.erfinv(_to_f64(a)));
         float x = a.toFloat();
         if (x >= 1.0f || x <= -1.0f)
         {
@@ -481,12 +526,14 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
 
     public static T ext_sinc(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.sinc(_to_f64(a)));
         float px = 3.14159265358979f * a.toFloat();  // 3.14159265358979 = pi
         return T(px == 0.0f ? 1.0f : sin(px) / px);  // normalized sinc = sin(pi*x)/(pi*x)
     }
 
     public static T ext_entr(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.entr(_to_f64(a)));
         float x = a.toFloat();
         if (x > 0.0f) return T(-x * log(x));
         if (x == 0.0f) return T(0.0f);
@@ -513,6 +560,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
 
     public static T ext_lgamma(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.lgamma(_to_f64(a)));
         float x = a.toFloat();
         if (x <= 0.0f && x == floor(x)) { float zero = 0.0f; return T(1.0f / zero); }
         return T(_lgamma_lanczos(x));
@@ -522,6 +570,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     // x >= 6 by the recurrence psi(x) = psi(x+1) - 1/x, plus reflection for x < 0.5
     public static T ext_digamma(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.digamma(_to_f64(a)));
         float x0 = a.toFloat();
         const float PI = 3.14159265358979f;
         if (x0 <= 0.0f && x0 == floor(x0)) return T(x0 == 0.0f ? asfloat(0xff800000u) : asfloat(0x7fc00000u));
@@ -568,6 +617,7 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
 
     public static T ext_i0(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.i0(_to_f64(a)));
         float ax = abs(a.toFloat());
         if (ax < 3.75f) return T(_i0e(ax) * exp(ax));
         return T(exp(ax) * _i0e(ax));
@@ -575,15 +625,21 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
 
     public static T ext_i1(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.i1(_to_f64(a)));
         float x = a.toFloat();
         float r = exp(abs(x)) * _i1e(abs(x));
         return T(x < 0.0f ? -r : r);
     }
 
-    public static T ext_i0e(T a) { return T(_i0e(abs(a.toFloat()))); }
+    public static T ext_i0e(T a)
+    {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.i0e(_to_f64(a)));
+        return T(_i0e(abs(a.toFloat())));
+    }
 
     public static T ext_i1e(T a)
     {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.i1e(_to_f64(a)));
         float x = a.toFloat();
         float r = _i1e(abs(x));
         return T(x < 0.0f ? -r : r);
@@ -608,16 +664,26 @@ public extension<T : __BuiltinFloatingPointType> T : IDtypeOps
     public static T ext_logaddexp2(T a, T b) { T m = max(a, b); T n = min(a, b); if (isinf(m)) return m; return m + ext_log2(T(1) + ext_exp2(n - m)); }
 
     // the exact (erf) form, as torch computes gelu with approximate='none'
-    public static T ext_gelu(T a) { return T(0.5) * a * (T(1.0) + ext_erf(a * T(0.7071067811865476))); }
-    public static T ext_gelu_tanh(T a) { return T(0.5) * a * (T(1.0) + ext_tanh(T(0.7978845608028654) * (a + T(0.044715) * a * a * a))); }
+    public static T ext_gelu(T a)
+    {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.gelu(_to_f64(a)));
+        return T(0.5) * a * (T(1.0) + ext_erf(a * T(0.7071067811865476)));
+    }
+    public static T ext_gelu_tanh(T a)
+    {
+        if (sizeof(T) == 8) return _from_f64(Float64Math<double>.geluTanh(_to_f64(a)));
+        return T(0.5) * a * (T(1.0) + ext_tanh(T(0.7978845608028654) * (a + T(0.044715) * a * a * a)));
+    }
     public static T ext_gelu_backward(T grad, T a)
     {
+        if (sizeof(T) == 8) return grad * _from_f64(Float64Math<double>.geluDerivative(_to_f64(a)));
         T cdf = T(0.5) * (T(1.0) + ext_erf(a * T(0.7071067811865476)));
         T pdf = ext_exp(T(-0.5) * a * a) * T(0.3989422804014327);
         return grad * (cdf + a * pdf);
     }
     public static T ext_gelu_tanh_backward(T grad, T a)
     {
+        if (sizeof(T) == 8) return grad * _from_f64(Float64Math<double>.geluTanhDerivative(_to_f64(a)));
         T x2 = a * a;
         T t = ext_tanh(T(0.7978845608028654) * (a + T(0.044715) * x2 * a));
         T dinner = T(0.7978845608028654) * (T(1.0) + T(3.0 * 0.044715) * x2);
@@ -794,3 +860,6 @@ __include "../dtype/emulated.slang";
 
 // conversion between any two dtypes
 __include "cast.slang";
+
+// float64's exp, log, sin, ...
+__include "float64_math.slang";

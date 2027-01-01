@@ -2,10 +2,9 @@
 #include "generated/shader_registry.h"
 #include "allocator.h"
 #include <c10/core/impl/COW.h>
-#include "vulkan_context.h"
+#include "profiler.h"
 #include <algorithm>
 #include <cstring>
-#include <iostream>
 
 namespace {
 
@@ -35,6 +34,7 @@ VulkanShaderManager::VulkanShaderManager(DeviceContext* device)
     shaderCache.resize(torchvulkan::NUM_SHADER_BINARIES);
     dispatchBaseCache.resize(torchvulkan::NUM_SHADER_BINARIES);
     shaderModuleCache.assign(torchvulkan::NUM_SHADER_BINARIES, VK_NULL_HANDLE);
+    checkedLayouts.resize(torchvulkan::NUM_SHADER_BINARIES);
 
     metadata_buffer = std::make_unique<VulkanBuffer>(device);
     VkResult result = metadata_buffer->createBuffer(METADATA_BUFFER_SIZE, MemoryUsage::HOST_TO_DEVICE);
@@ -92,6 +92,13 @@ void VulkanShaderManager::flush()
     submit();
 }
 
+std::unique_lock<std::mutex> VulkanShaderManager::flushAndLock()
+{
+    std::unique_lock<std::mutex> lock(record_mutex_);
+    submit();
+    return lock;
+}
+
 void VulkanShaderManager::submit()
 {
     // assume active mutex
@@ -107,21 +114,16 @@ void VulkanShaderManager::submit()
     pending_bytes = 0;
 
     // if this throws the GPU may still be using the staging buffers, so they are leaked rather than reused
-    dispatcher.dispatch(batch);
+    const bool profiled = Profiler::active() && supportsTimestamps();
+    dispatcher.dispatch(batch, profiled ? timestampQueries() : VK_NULL_HANDLE);
+    if (profiled) Profiler::record(*batch.back(), device->index, readTimestamps(1));
 
     for (VulkanBuffer* buffer : release) device->cache.deleteBuffer(buffer);
     device->trimToBudget();
 }
 
-OpInfo* VulkanShaderManager::buildComputeOp(
-    ShaderKey key,
-    uint32_t subgroupSize,
-    const SpecializationArgs& specConstants,
-    const PushConstants& pushConstants,
-    at::TensorList readTensors,
-    at::TensorList writeTensors,
-    uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-    uint32_t baseX)
+OpInfo* VulkanShaderManager::buildComputeOp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
+    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX)
 {
     const VkPhysicalDeviceLimits& limits = device->properties.limits;
     if (baseX == 0 && groupX > limits.maxComputeWorkGroupCount[0] && groupY == 1 && groupZ == 1) {
@@ -133,21 +135,21 @@ OpInfo* VulkanShaderManager::buildComputeOp(
         " workgroups, but the device allows at most ", limits.maxComputeWorkGroupCount[0], " x ", limits.maxComputeWorkGroupCount[1], " x ",
         limits.maxComputeWorkGroupCount[2], "."
     );
-    TORCH_CHECK(pushConstants.size <= MAX_PUSH_CONSTANT_BYTES, "torchvulkan [ERROR]: Push constants exceeded ", MAX_PUSH_CONSTANT_BYTES, " bytes!");
-
     uint32_t binary = resolveBinary(key);
-    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants, baseX > 0);
+    checkLayout(binary, specConstants, &pushConstants);
+    ShaderSubmitInfo submit = allocateShader(binary, subgroupSize, specConstants.build(), baseX > 0);
 
     OpInfo* info = new OpInfo();
     info->type = OpType::COMPUTE;
+    info->name = torchvulkan::SHADER_BINARIES[binary].name;
     info->pipeline = submit.pipeline;
     info->pipelineLayout = submit.pipelineLayout;
     info->groupX = groupX;
     info->groupY = groupY;
     info->groupZ = groupZ;
     info->baseX = baseX;
-    info->pushConstantSize = pushConstants.size;
-    if (pushConstants.size > 0) std::memcpy(info->pushConstantData.data(), pushConstants.data, pushConstants.size);
+    info->pushConstantSize = pushConstants.size();
+    if (pushConstants.size() > 0) std::memcpy(info->pushConstantData.data(), pushConstants.data(), pushConstants.size());
 
     auto range_of = [](const at::Tensor& t) 
     {
@@ -158,35 +160,24 @@ OpInfo* VulkanShaderManager::buildComputeOp(
         };
     };
 
+    at::TensorList readTensors = pushConstants.read_tensors();
+    at::TensorList writeTensors = pushConstants.write_tensors();
     info->inputs.reserve(readTensors.size());
     for (const at::Tensor& in : readTensors) info->inputs.push_back(range_of(in));
     info->outputs.reserve(writeTensors.size());
-    for (const at::Tensor& out : writeTensors) 
-    {
-        TORCH_INTERNAL_ASSERT(!c10::impl::cow::is_cow_data_ptr(out.storage().data_ptr()),
-            "torchvulkan [ERROR]: ", torchvulkan::KERNEL_NAMES[static_cast<size_t>(key.kernel)], " writes a copy-on-write tensor without materializing it"
-        );
-    }
     for (const at::Tensor& out : writeTensors) info->outputs.push_back(range_of(out));
     return info;
 }
 
-void VulkanShaderManager::dispatchShader(
-    ShaderKey key,
-    uint32_t subgroupSize,
-    const SpecializationArgs& specConstants,
-    const PushConstants& pushConstants,
-    at::TensorList readTensors,
-    at::TensorList writeTensors,
-    uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-    uint32_t baseX)
+void VulkanShaderManager::dispatchShader(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
+    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t baseX)
 {
-    OpInfo* info = buildComputeOp(key, subgroupSize, specConstants, pushConstants, readTensors, writeTensors, groupX, groupY, groupZ, baseX);
+    OpInfo* info = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ, baseX);
 
     std::lock_guard<std::mutex> lock(record_mutex_);
-    if (pushConstants.metadata != nullptr) {
-        uint64_t address = registerMetadata(*pushConstants.metadata);
-        std::memcpy(info->pushConstantData.data() + pushConstants.metadata_offset, &address, sizeof(address));
+    if (pushConstants.metadata() != nullptr) {
+        uint64_t address = registerMetadata(*pushConstants.metadata());
+        std::memcpy(info->pushConstantData.data() + pushConstants.metadata_offset(), &address, sizeof(address));
     }
 
     for (const MemoryRange& range : info->inputs) trackPending(range);
@@ -195,41 +186,27 @@ void VulkanShaderManager::dispatchShader(
     flushIfPending();
 }
 
-double VulkanShaderManager::getTimestamp(
-    ShaderKey key,
-    uint32_t subgroupSize,
-    const SpecializationArgs& specConstants,
-    const PushConstants& pushConstants,
-    at::TensorList readTensors,
-    at::TensorList writeTensors,
-    uint32_t groupX, uint32_t groupY, uint32_t groupZ,
-    uint32_t runs)
+double VulkanShaderManager::getTimestamp(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants,
+    const PushConstantBuilder& pushConstants, uint32_t groupX, uint32_t groupY, uint32_t groupZ, uint32_t runs)
 {
     TORCH_CHECK(timestampValidBits > 0, "torchvulkan [ERROR]: the compute queue of '", device->properties.deviceName, "' does not support timestamps.");
 
-    OpInfo* built = buildComputeOp(key, subgroupSize, specConstants, pushConstants, readTensors, writeTensors, groupX, groupY, groupZ);
+    OpInfo* built = buildComputeOp(key, subgroupSize, specConstants, pushConstants, groupX, groupY, groupZ);
     OpInfo op = *built;
     delete built;
 
     std::lock_guard<std::mutex> lock(record_mutex_);
     submit();
 
-    if (pushConstants.metadata != nullptr) {
-        uint64_t address = registerMetadata(*pushConstants.metadata);
-        std::memcpy(op.pushConstantData.data() + pushConstants.metadata_offset, &address, sizeof(address));
+    if (pushConstants.metadata() != nullptr) {
+        uint64_t address = registerMetadata(*pushConstants.metadata());
+        std::memcpy(op.pushConstantData.data() + pushConstants.metadata_offset(), &address, sizeof(address));
         metadata_buffer->flush();
     }
 
-    if (timestampPool == VK_NULL_HANDLE)
-    {
-        VkQueryPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-        poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        poolInfo.queryCount = 2;
-        VK_CHECK(device->device_table.vkCreateQueryPool(device->device, &poolInfo, nullptr, &timestampPool));
-    }
-
+    VkQueryPool pool = timestampQueries();
     VkCommandBuffer cmd = device->cache.allocateCommandBuffer();
-    device->device_table.vkCmdResetQueryPool(cmd, timestampPool, 0, 2);
+    device->device_table.vkCmdResetQueryPool(cmd, pool, 0, 2);
 
     VkMemoryBarrier2 before{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     before.srcStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -255,13 +232,13 @@ double VulkanShaderManager::getTimestamp(
     betweenDep.memoryBarrierCount = 1;
     betweenDep.pMemoryBarriers = &between;
 
-    device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, 0);
+    device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 0);
     for (uint32_t run = 0; run < runs; run++)
     {
         if (run > 0) device->device_table.vkCmdPipelineBarrier2(cmd, &betweenDep);
         device->device_table.vkCmdDispatch(cmd, op.groupX, op.groupY, op.groupZ);
     }
-    device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, timestampPool, 1);
+    device->device_table.vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, 1);
 
     VkMemoryBarrier2 after{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     after.srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -294,7 +271,24 @@ double VulkanShaderManager::getTimestamp(
     device->cache.deleteCommandBuffer(cmd);
     device->cache.deleteFence(fence);
     metadata_offset = 0;
+    return readTimestamps(runs);
+}
 
+VkQueryPool VulkanShaderManager::timestampQueries()
+{
+    // assume active mutex
+    if (timestampPool == VK_NULL_HANDLE) {
+        VkQueryPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        poolInfo.queryCount = 2;
+        VK_CHECK(device->device_table.vkCreateQueryPool(device->device, &poolInfo, nullptr, &timestampPool));
+    }
+    return timestampPool;
+}
+
+double VulkanShaderManager::readTimestamps(uint32_t runs)
+{
+    // assume active mutex
     uint64_t ticks[2] = {0, 0};
     VK_CHECK(device->device_table.vkGetQueryPoolResults(device->device, timestampPool, 0, 2, sizeof(ticks), ticks, sizeof(uint64_t),
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT)
@@ -318,7 +312,7 @@ void VulkanShaderManager::flushIfPending()
 {
     // assume active mutex
     bool too_many_bytes = pending_bytes > MIN_PENDING_BYTES_FLUSH_THRESHOLD && pending_bytes > device->memoryBudget() / 4;
-    if (too_many_bytes || operations.size() >= MAX_PENDING_OPS) submit();
+    if (too_many_bytes || operations.size() >= MAX_PENDING_OPS || Profiler::active()) submit();
 }
 
 void VulkanShaderManager::dispatchCopy(
@@ -388,9 +382,66 @@ ShaderSubmitInfo VulkanShaderManager::allocateShader(uint32_t binary, uint32_t s
     return it->second;
 }
 
-void VulkanShaderManager::prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationArgs& specConstants)
+void VulkanShaderManager::prepare(ShaderKey key, uint32_t subgroupSize, const SpecializationBuilder& specConstants)
 {
-    allocateShader(resolveBinary(key), subgroupSize, specConstants);
+    uint32_t binary = resolveBinary(key);
+    checkLayout(binary, specConstants, nullptr);
+    allocateShader(binary, subgroupSize, specConstants.build());
+}
+
+void VulkanShaderManager::checkLayout(uint32_t binary, const SpecializationBuilder& spec, const PushConstantBuilder* pcs)
+{
+    // the layout a call site builds: its names are string literals, so their addresses stand for them
+    uint64_t signature = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { signature = (signature ^ v) * 1099511628211ull; };
+    for (uint32_t i = 0; i < spec.numConstants(); i++) {
+        mix(reinterpret_cast<uintptr_t>(spec.names()[i]));
+        mix(spec.ids()[i]);
+        mix(spec.sizes()[i]);
+    }
+    mix(pcs == nullptr ? 0 : 1);
+    if (pcs != nullptr) {
+        for (uint32_t i = 0; i < pcs->num_fields(); i++) {
+            mix(reinterpret_cast<uintptr_t>(pcs->fields()[i].name));
+            mix(pcs->fields()[i].offset);
+            mix(pcs->fields()[i].size);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(layout_mutex_);
+        const std::vector<uint64_t>& checked = checkedLayouts[binary];
+        if (std::find(checked.begin(), checked.end(), signature) != checked.end()) return;
+    }
+
+    const torchvulkan::ShaderLayout& layout = torchvulkan::SHADER_LAYOUTS[binary];
+    const char* shader = torchvulkan::SHADER_BINARIES[binary].name;
+    for (uint32_t i = 0; i < spec.numConstants(); i++) {
+        const char* name = spec.names()[i];
+        uint32_t id = spec.ids()[i];
+        const torchvulkan::ShaderLayoutField* declared =
+            std::find_if(layout.spec, layout.spec + layout.num_spec, [&](const auto& f) { return f.offset == id; });
+        TORCH_CHECK(declared != layout.spec + layout.num_spec, "torchvulkan [ERROR]: ", shader, " has no specialization constant ", id,
+            ", which the host sets as ", name, ".");
+        TORCH_CHECK(std::strcmp(declared->name, name) == 0, "torchvulkan [ERROR]: ", shader, "'s specialization constant ", id, " is ", declared->name,
+            ", but the host sets it as ", name, ".");
+        TORCH_CHECK(declared->size == spec.sizes()[i], "torchvulkan [ERROR]: ", shader, "'s specialization constant ", name, " is ", declared->size,
+            " bytes, but the host sets ", spec.sizes()[i], ".");
+    }
+    if (pcs != nullptr) {
+        uint32_t fields = std::max(pcs->num_fields(), layout.num_push);
+        for (uint32_t i = 0; i < fields; i++) {
+            TORCH_CHECK(i < pcs->num_fields(), "torchvulkan [ERROR]: ", shader, " takes push constant ", layout.push[i].name, ", which the host doesn't push.");
+            const PushConstantField& pushed = pcs->fields()[i];
+            TORCH_CHECK(i < layout.num_push, "torchvulkan [ERROR]: the host pushes ", pushed.name, ", but ", shader, " takes no more push constants.");
+            const torchvulkan::ShaderLayoutField& declared = layout.push[i];
+            TORCH_CHECK(std::strcmp(declared.name, pushed.name) == 0 && declared.offset == pushed.offset && declared.size == pushed.size,
+                "torchvulkan [ERROR]: ", shader, "'s push constant ", i, " is ", declared.name, " (", declared.size, " bytes at ", declared.offset,
+                "), but the host pushes ", pushed.name, " (", pushed.size, " bytes at ", pushed.offset, ").");
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(layout_mutex_);
+    checkedLayouts[binary].push_back(signature);
 }
 
 VkShaderModule VulkanShaderManager::allocateShaderModule(uint32_t binary)
@@ -445,8 +496,6 @@ VkPipeline VulkanShaderManager::createPipeline(uint32_t binary, VkShaderModule s
     }
 
     VkPipelineCreateFlags flags = dispatchBase ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0;
-    const bool capturePipelineStatistics = device->support_pipeline_statistics && VulkanContext::Instance().profilingEnabled();
-    if (capturePipelineStatistics) flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 
     VkComputePipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -461,45 +510,7 @@ VkPipeline VulkanShaderManager::createPipeline(uint32_t binary, VkShaderModule s
     );
     device->cache.markPipelineCacheDirty();
 
-    if (capturePipelineStatistics) displayPipelineStatistics(pipeline);
     return pipeline;
-}
-
-void VulkanShaderManager::displayPipelineStatistics(VkPipeline pipeline)
-{
-    VkPipelineExecutableInfoKHR pipelineExecInfo{};
-    pipelineExecInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR;
-    pipelineExecInfo.pipeline = pipeline;
-    pipelineExecInfo.executableIndex = 0;
-
-    uint32_t statisticCount = 0;
-    VK_CHECK(device->device_table.vkGetPipelineExecutableStatisticsKHR(device->device, &pipelineExecInfo, &statisticCount, nullptr));
-
-    if (statisticCount == 0) {
-        std::cerr << "torchvulkan: no pipeline statistics available." << std::endl;
-        return;
-    }
-
-    std::vector<VkPipelineExecutableStatisticKHR> statistics(statisticCount);
-    for (auto& stat : statistics) {
-        stat.sType = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
-        stat.pNext = nullptr;
-    }
-    VK_CHECK(device->device_table.vkGetPipelineExecutableStatisticsKHR(device->device, &pipelineExecInfo, &statisticCount, statistics.data()));
-
-    for (const auto& stat : statistics)
-    {
-        std::cerr << "Metric: " << stat.name << " (" << stat.description << ") = ";
-        switch (stat.format) {
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: std::cerr << (stat.value.b32 ? "true" : "false"); break;
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: std::cerr << stat.value.i64; break;
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: std::cerr << stat.value.u64; break;
-            case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR: std::cerr << stat.value.f64; break;
-            default: std::cerr << "Unknown format"; break;
-        }
-        std::cerr << " | ";
-    }
-    std::cerr << "\n";
 }
 
 void VulkanShaderManager::clearCache()

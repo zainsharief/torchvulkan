@@ -130,9 +130,9 @@ TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
     m.impl("div.Tensor", static_cast<at::Tensor (*)(const at::Tensor &, const at::Tensor &)>(&at::native::div_sparse));
     m.impl("div_.Tensor", static_cast<at::Tensor & (*)(at::Tensor &, const at::Tensor &)>(&at::native::div_sparse_));
     m.impl("div.out", static_cast<at::Tensor & (*)(const at::Tensor &, const at::Tensor &, at::Tensor &)>(&at::native::div_out_sparse_zerodim));
-    m.impl("div.Tensor_mode", static_cast<at::Tensor (*)(const at::Tensor &, const at::Tensor &, ::std::optional<c10::string_view>)>(&at::native::div_sparse));
-    m.impl("div_.Tensor_mode", static_cast<at::Tensor & (*)(at::Tensor &, const at::Tensor &, ::std::optional<c10::string_view>)>(&at::native::div_sparse_));
-    m.impl("div.out_mode", static_cast<at::Tensor & (*)(const at::Tensor &, const at::Tensor &, ::std::optional<c10::string_view>, at::Tensor &)>(&at::native::div_out_sparse_zerodim));
+    m.impl("div.Tensor_mode", static_cast<at::Tensor (*)(const at::Tensor &, const at::Tensor &, ::std::optional<std::string_view>)>(&at::native::div_sparse));
+    m.impl("div_.Tensor_mode", static_cast<at::Tensor & (*)(at::Tensor &, const at::Tensor &, ::std::optional<std::string_view>)>(&at::native::div_sparse_));
+    m.impl("div.out_mode", static_cast<at::Tensor & (*)(const at::Tensor &, const at::Tensor &, ::std::optional<std::string_view>, at::Tensor &)>(&at::native::div_out_sparse_zerodim));
     m.impl("empty.memory_format", TORCH_FN(at::native::empty_sparse));
     m.impl("empty_like", TORCH_FN(at::native::empty_like_sparse_coo));
     m.impl("erf", TORCH_FN(at::native::erf_sparse));

@@ -130,21 +130,15 @@ void dispatch_random_shader(
     at::ScalarType real = random_real_dtype(self.scalar_type());
 
     at::TensorIterator iter = at::TensorIterator::borrowing_nullary_op(self);
-    uint64_t numel = iter.numel();
-    int32_t out_dims = static_cast<int32_t>(iter.ndim());
-    uint32_t contiguous = iter.is_contiguous() ? 1 : 0;
-    uint32_t vecSize = get_dtype_vec_size(self.scalar_type());
-    uint32_t workgroupSizeX = get_dtype_workgroup_size(self.scalar_type(), vecSize, device);
+    uint32_t vec = get_dtype_vec_size(self.scalar_type());
+    IterLayout layout(iter, {0}, self.scalar_type(), vec);
 
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(op))
-        .push(contiguous)
-        .push(out_dims)
-        .push(workgroupSizeX);
-    SpecializationArgs specialization = spd.build();
-
-    MetadataBuilder metadataBuilder = get_iter_metadata(iter, {0});
-    Metadata metadata = metadataBuilder.build();
+    kernels::Random::Spec spec{
+        .OP_TYPE = op,
+        .IS_CONTIG = layout.contiguous,
+        .NDIM = layout.ndim,
+        .WG_x = layout.workgroup_size,
+    };
 
     uint64_t param0 = random_real_bits(params.a, real);
     uint64_t param1 = random_real_bits(params.b, real);
@@ -154,42 +148,26 @@ void dispatch_random_shader(
     }
 
     at::Tensor probs;
-    uint64_t probs_address = 0;
-    if (op == RandomOp::BERNOULLI_TENSOR) {
-        probs = params.probs.to(self.device(), real).contiguous();
-        probs_address = get_tensor_address(probs);
-    }
+    if (op == RandomOp::BERNOULLI_TENSOR) probs = params.probs.to(self.device(), real).contiguous();
 
     auto [seed, offset] = VulkanGeneratorImpl::reserve(generator, self.device().index());
 
-    PushConstantBuilder pcs{};
-    pcs.push(get_output_address(self))
-        .push_metadata(contiguous ? nullptr : &metadata)
-        .push(numel)
-        .push(seed)
-        .push(offset)
-        .push(param0)
-        .push(param1)
-        .push(probs_address);
-    PushConstants pushConstants = pcs.build();
+    Bindings io;
+    kernels::Random::Push push{
+        .tensor = io.write(self),
+        .metadata = layout.metadata(),
+        .numel = layout.numel,
+        .seed = seed,
+        .offset = offset,
+        .param0 = param0,
+        .param1 = param1,
+        .probs = io.read(probs),
+    };
 
-    uint64_t threads = (numel + vecSize - 1) / vecSize;
-    uint32_t groupX = static_cast<uint32_t>((threads + workgroupSizeX - 1) / workgroupSizeX);
-
-    std::vector<at::Tensor> reads;
-    if (probs.defined()) reads.push_back(probs);
-
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::RANDOM, self.scalar_type()},
-        device->default_subgroup_size,
-        specialization,
-        pushConstants,
-        /* read = */ reads,
-        /* write = */ {self},
-        groupX, 1, 1
-    );
+    // a thread draws `vec` values even when it scatters them
+    uint32_t groups = get_group_count(ceil_div(iter.numel(), vec), layout.workgroup_size);
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::RANDOM, self.scalar_type()}, device->default_subgroup_size, spec, push, io, groups);
 }
-
 
 at::Tensor& uniform_vulkan(at::Tensor& self, double from, double to, std::optional<at::Generator> generator)
 {

@@ -7,11 +7,8 @@
 
 namespace torchvulkan {
 
-// ops/binary.cpp
-at::Tensor add_vulkan(const at::Tensor& self, const at::Tensor& other, const at::Scalar& alpha);
-at::Tensor multiply_vulkan(const at::Tensor& self, const at::Tensor& other);
-at::Tensor divide_vulkan(const at::Tensor& self, const at::Tensor& other);
-at::Tensor divide_scalar_vulkan(const at::Tensor& self, const at::Scalar& other);
+// ops/foreach.cpp
+bool foreach_unscale_vulkan_(at::TensorList self, at::Tensor& found_inf, const at::Tensor& inv_scale);
 
 struct ComplexParts {
     at::Tensor re;
@@ -61,6 +58,10 @@ std::optional<std::tuple<at::Tensor, at::Tensor, at::Tensor>> layer_norm_backwar
 std::optional<at::Tensor> softmax_shader(const at::Tensor& self, int64_t dim, bool half_to_float, bool log);
 std::optional<at::Tensor> softmax_backward_shader(
     const at::Tensor& grad_output, const at::Tensor& output, int64_t dim, at::ScalarType input_dtype, bool log);
+
+// ops/scatter.cpp
+bool can_index_add(const at::Tensor& self, int64_t keys);
+void dispatch_index_add_shader(const at::Tensor& out, const at::Tensor& src, const at::Tensor& index, int64_t rows, int64_t d, int64_t skip = -1);
 
 // ops/reduce.cpp
 at::Tensor sum_vulkan(const at::Tensor& self, c10::optional<at::ScalarType> dtype);

@@ -103,6 +103,7 @@ def vec_size(nbytes):
 # the two dtypes, since both tensors are stepped by the same amount.
 VALUE_ARGS = {
     'vec': vec_size,
+    'word': lambda nbytes: 16 // nbytes, # elements in 16 bytes
 }
 
 
@@ -123,7 +124,31 @@ class Kernel:
     module: str # path relative to src/shaders
     entries: list
     coop_dims: tuple = None # (spec constant id, placeholder) pairs that scripts/splice_coop_dims.py swaps into CoopMat dimensions
+    capabilities: str = None # SPIR-V capabilities beyond cooperative matrices and buffer addresses, joined with +
 
+
+@dataclass(frozen=True)
+class SpecGroup:
+    name: str        # the C++ struct (kernels::<name>)
+    member: str      # its member in the Spec of every kernel that declares all of the constants
+    constants: tuple # in constant_id order
+
+
+SPEC_GROUPS = [
+    # helpers/gemm_coop.slang
+    SpecGroup('GemmTile', 'tile', (
+        'WORKGROUP_SIZE', 'SUBGROUP_SIZE', 'WARPS_M', 'WARPS_N', 'WARP_FRAGS_M', 'WARP_FRAGS_N', 'BK', 'BLOCK_SIZE', 'USE_SHARED_MEMORY')),
+    # ops/matmul_coop.slang and ops/int_mm_coop.slang
+    SpecGroup('GemmLoads', 'loads', (
+        'A_TRANSPOSED', 'B_TRANSPOSED', 'OUT_ALIGNED', 'LOADS_A', 'M_ALIGNED', 'N_ALIGNED', 'A_VEC_ALIGNED', 'B_VEC_ALIGNED', 'LOADS_B', 'PAD', 'BLOCK_K')),
+    # helpers/conv.slang
+    SpecGroup('ConvGeometry', 'geometry', (
+        'MODE', 'KERNEL_D', 'KERNEL_H', 'KERNEL_W', 'STRIDE_D', 'STRIDE_H', 'STRIDE_W', 'PAD_D', 'PAD_H', 'PAD_W',
+        'DILATION_D', 'DILATION_H', 'DILATION_W', 'PADDED', 'UNIT_STRIDE', 'SUBPIXEL')),
+    # ops/attention_simd.slang and ops/attention_coop.slang
+    SpecGroup('AttentionShape', 'shape', (
+        'WG', 'BR', 'BC', 'D', 'DV', 'GROUP', 'HAS_BIAS', 'CAUSAL', 'SPLITS', 'SPLIT_KEYS')),
+]
 
 KERNELS = [
     Kernel('binary', 'ops/binary.slang', [
@@ -147,11 +172,17 @@ KERNELS = [
     Kernel('where', 'ops/where.slang', [
         Entry('where_main', ALL_DTYPES, dtypes2=BOOLS),
     ]),
-    Kernel('addc', 'ops/addc.slang', [
-        Entry('addc_main', ALL_DTYPES),
+    Kernel('ternary', 'ops/ternary.slang', [
+        Entry('ternary_main', ALL_DTYPES),
+    ]),
+    Kernel('foreach', 'ops/foreach.slang', [
+        Entry('foreach_main', FLOATS + EMULATED_FLOATS),
     ]),
     Kernel('reduce', 'ops/reduce.slang', [
         Entry('reduce_main', ALL_DTYPES),
+    ]),
+    Kernel('reduce_rows', 'ops/reduce.slang', [
+        Entry('reduce_rows_main', [F32, F16, BF16], ('vec',)),
     ]),
     Kernel('reduce_subgroup', 'ops/reduce_subgroup.slang', [
         Entry('reduce_subgroup_main', [F32, F16]),
@@ -206,9 +237,15 @@ KERNELS = [
     Kernel('sort', 'ops/sort.slang', [
         Entry('sort_main', ALL_DTYPES),
     ]),
+    Kernel('sort_blocks', 'ops/sort.slang', [
+        Entry('sort_blocks_main', ALL_DTYPES),
+    ]),
     Kernel('scatter', 'ops/scatter.slang', [
         Entry('scatter_main', ALL_DTYPES),
     ]),
+    Kernel('index_add', 'ops/index_add.slang', [
+        Entry('index_add_main', [F32, F16, BF16] + EMULATED_FLOATS),
+    ], capabilities='spvAtomicFloat32AddEXT'),
     Kernel('searchsorted', 'ops/searchsorted.slang', [
         Entry('searchsorted_main', ALL_DTYPES),
     ]),
@@ -285,10 +322,10 @@ KERNELS = [
         Entry('winograd_simd_main', FLOATS),
     ]),
     Kernel('matmul_coop', 'ops/matmul_coop.slang', [
-        Entry('matmul_coop_main', DTYPES, ('vec',)),
+        Entry('matmul_coop_main', DTYPES, ('word',)),
     ], coop_dims=(18, 1009, 22, 1013)), # BLOCK_SIZE, COOP_DIM in helpers/gemm_coop.slang; BLOCK_K, COOP_DIM_K in matmul_coop
     Kernel('int_mm_coop', 'ops/matmul_coop.slang', [
-        Entry('int_mm_coop_main', [I8], ('vec',)),
+        Entry('int_mm_coop_main', [I8], ('word',)),
     ], coop_dims=(18, 1009, 22, 1013)),
     Kernel('conv_coop', 'ops/conv_coop.slang', [
         Entry('conv_coop_main', FLOATS, ('vec',)),

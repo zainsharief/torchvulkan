@@ -1,5 +1,21 @@
 #include <torch/extension.h>
-#include <ATen/ExpandUtils.h>
+#include <ATen/native/BinaryOps.h>
+#include <ATen/native/TensorCompare.h>
+#include <ATen/native/UnaryOps.h>
+#include <ATen/ops/eq_native.h>
+#include <ATen/ops/ge_native.h>
+#include <ATen/ops/gt_native.h>
+#include <ATen/ops/isneginf_native.h>
+#include <ATen/ops/isposinf_native.h>
+#include <ATen/ops/le_native.h>
+#include <ATen/ops/logical_and_native.h>
+#include <ATen/ops/logical_not_native.h>
+#include <ATen/ops/logical_or_native.h>
+#include <ATen/ops/logical_xor_native.h>
+#include <ATen/ops/lt_native.h>
+#include <ATen/ops/ne_native.h>
+#include <ATen/ops/where_native.h>
+#include <functional>
 #include <limits>
 #include "vulkan/memory.h"
 #include "vulkan/vulkan_context.h"
@@ -22,7 +38,9 @@ enum class CompareOp {
     LXOR = 8
 };
 
-at::Tensor cpu_compare(const at::Tensor& a, const at::Tensor& b, CompareOp op) 
+bool is_logical(CompareOp op) { return op == CompareOp::LAND || op == CompareOp::LOR || op == CompareOp::LXOR; }
+
+at::Tensor cpu_compare(const at::Tensor& a, const at::Tensor& b, CompareOp op)
 {
     switch (op) {
         case CompareOp::EQ:   return at::eq(a, b);
@@ -35,24 +53,27 @@ at::Tensor cpu_compare(const at::Tensor& a, const at::Tensor& b, CompareOp op)
         case CompareOp::LOR:  return at::logical_or(a, b);
         case CompareOp::LXOR: return at::logical_xor(a, b);
     }
-    
     return at::eq(a, b);
 }
 
-at::Tensor cpu_compare_scalar(const at::Tensor& a, const at::Scalar& b, CompareOp op) 
+void compare_on_cpu(at::TensorIteratorBase& iter, CompareOp op, const std::optional<at::Scalar>& scalar)
 {
-    return cpu_compare(a, at::scalar_tensor(b, a.options()), op);
+    at::Tensor a = iter.tensor(1).cpu();
+    at::Tensor b = scalar.has_value() ? at::scalar_tensor(*scalar, a.options()) : iter.tensor(2).cpu();
+    iter_output(iter).copy_(cpu_compare(a, b, op));
 }
 
-bool compare_complex(const at::Tensor& self, const at::Tensor* other, const at::Scalar& scalar_value, at::Tensor& out, CompareOp op, c10::ScalarType promoted)
+void compare_complex(at::TensorIteratorBase& iter, CompareOp op, const std::optional<at::Scalar>& scalar)
 {
-    at::ScalarType real = c10::toRealValueType(promoted == at::kComplexHalf ? at::kComplexFloat : promoted);
-    auto parts_of = [real](const at::Tensor& t) {
-        torchvulkan::ComplexParts p = torchvulkan::complex_parts(t);
+    at::ScalarType dtype = iter.common_dtype();
+    at::ScalarType real = c10::toRealValueType(dtype == at::kComplexHalf ? at::kComplexFloat : dtype);
+    c10::Device device = iter.output().device();
+    auto parts_of = [&](const at::Tensor& t) {
+        torchvulkan::ComplexParts p = torchvulkan::complex_parts(t.to(device, dtype));
         return torchvulkan::ComplexParts{p.re.to(real), p.im.to(real)};
     };
-    torchvulkan::ComplexParts a = parts_of(self);
-    torchvulkan::ComplexParts b = other == nullptr ? torchvulkan::complex_scalar_parts(scalar_value, a.re) : parts_of(*other);
+    torchvulkan::ComplexParts a = parts_of(iter.tensor(1));
+    torchvulkan::ComplexParts b = scalar.has_value() ? torchvulkan::complex_scalar_parts(*scalar, a.re) : parts_of(iter.tensor(2));
     auto truthy = [](const torchvulkan::ComplexParts& z) { return at::logical_or(at::ne(z.re, 0), at::ne(z.im, 0)); };
     at::Tensor result;
     switch (op) {
@@ -61,217 +82,91 @@ bool compare_complex(const at::Tensor& self, const at::Tensor* other, const at::
         case CompareOp::LAND: result = at::logical_and(truthy(a), truthy(b)); break;
         case CompareOp::LOR: result = at::logical_or(truthy(a), truthy(b)); break;
         case CompareOp::LXOR: result = at::logical_xor(truthy(a), truthy(b)); break;
-        default: return false;
+        default: TORCH_INTERNAL_ASSERT(false, "complex numbers have no order");
     }
-    out.copy_(result.expand(out.sizes()));
-    return true;
+    iter_output(iter).copy_(result);
 }
 
-bool dispatch_compare_shader(
-    const at::Tensor& self, 
-    const at::Tensor* other, 
-    const at::Scalar& scalar_value, 
-    at::Tensor& out, 
-    CompareOp op, 
-    c10::ScalarType promoted)
+void dispatch_compare_shader(at::TensorIteratorBase& iter, CompareOp op, at::ScalarType dtype, const std::optional<at::Scalar>& scalar)
 {
-    if (at::isComplexType(promoted)) return compare_complex(self, other, scalar_value, out, op, promoted);
+    DeviceContext* device = get_device_context(iter.output());
+    bool use_scalar = scalar.has_value() || iter.is_cpu_scalar(2);
+    int b_arg = use_scalar ? -1 : 2;
+    IterLayout layout(iter, {1, b_arg, 0}, dtype, get_dtype_vec_size(dtype));
+
+    kernels::Compare::Spec spec{
+        .OP_TYPE = op,
+        .IS_CONTIG = layout.contiguous,
+        .USE_SCALAR = use_scalar,
+        .NDIM = layout.ndim,
+        .WG_x = layout.workgroup_size,
+    };
+
+    at::Scalar b_scalar = scalar.has_value() ? *scalar : use_scalar ? iter.tensor(2).item() : at::Scalar(0);
+
+    Bindings io;
+    kernels::Compare::Push push{
+        .tensor_a = bind_iter_operand(io, iter, 1),
+        .tensor_b = use_scalar ? 0 : bind_iter_operand(io, iter, 2),
+        .tensor_out = bind_iter_operand(io, iter, 0),
+        .metadata = layout.metadata(),
+        .numel = layout.numel,
+        .scalar_value = PushScalar{b_scalar, dtype, true},
+    };
+
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::COMPARE, dtype, at::kBool}, device->default_subgroup_size, spec, push, io, layout.groups);
+}
+
+void compare_kernel(at::TensorIteratorBase& iter, CompareOp op, const std::optional<at::Scalar>& scalar = std::nullopt)
+{
+    at::ScalarType dtype = iter.ninputs() == 1 ? iter.dtype(1) : iter.common_dtype();
+    bool ordered = op == CompareOp::LT || op == CompareOp::LE || op == CompareOp::GT || op == CompareOp::GE;
+    if (at::isComplexType(dtype) && ordered) return compare_on_cpu(iter, op, scalar); // raises, for an empty tensor too
+    if (iter.numel() == 0) return;
+    if (at::isComplexType(dtype)) return compare_complex(iter, op, scalar);
+
+    at::ScalarType kernel_dtype = dtype;
+    std::function<at::Tensor(const at::Tensor&)> prepare = [dtype](const at::Tensor& t) { return t.to(dtype); };
     // bools compare as 0/1 whatever their bytes (the logical ops already test for nonzero)
-    if (promoted == at::kBool && op != CompareOp::LAND && op != CompareOp::LOR && op != CompareOp::LXOR) {
-        auto as_bits = [](const at::Tensor& t) { return t.scalar_type() == at::kBool && t.is_privateuseone() ? normalize_bool(t).view(at::kByte) : t.to(at::kByte); };
-        at::Tensor lhs = as_bits(self);
-        at::Tensor rhs = other == nullptr ? at::Tensor() : as_bits(*other);
-        return dispatch_compare_shader(lhs, other == nullptr ? nullptr : &rhs, scalar_value, out, op, at::kByte);
+    if (dtype == at::kBool && !is_logical(op)) {
+        kernel_dtype = at::kByte;
+        prepare = [](const at::Tensor& t) { return t.scalar_type() == at::kBool ? normalize_bool(t).view(at::kByte) : t.to(at::kByte); };
     }
     // packed float4 pairs have no arithmetic; like the CPU, eq/ne compare the bytes
-    if (promoted == at::kFloat4_e2m1fn_x2) {
-        if (other == nullptr || other->scalar_type() != promoted || (op != CompareOp::EQ && op != CompareOp::NE)) return false;
-        at::Tensor rhs = other->view(at::kByte);
-        return dispatch_compare_shader(self.view(at::kByte), &rhs, scalar_value, out, op, at::kByte);
+    bool float4 = dtype == at::kFloat4_e2m1fn_x2;
+    if (float4) {
+        kernel_dtype = at::kByte;
+        prepare = [](const at::Tensor& t) { return t.view(at::kByte); };
     }
-    DeviceContext* device = get_device_context(self);
-    if (!can_dispatch(device, torchvulkan::Kernel::COMPARE, promoted, at::kBool)) return false;
-    bool use_scalar = (other == nullptr);
 
-    at::Tensor a = self.to(promoted);
-    at::Tensor b = use_scalar ? at::Tensor() : other->to(a.options());
+    bool float4_supported = !float4 || ((op == CompareOp::EQ || op == CompareOp::NE) && !scalar.has_value() && iter.dtype(2) == dtype);
+    if (!float4_supported || !can_dispatch(get_device_context(iter.output()), torchvulkan::Kernel::COMPARE, kernel_dtype, at::kBool)) {
+        TORCHVULKAN_FALLBACK("A comparison on ", dtype, " can't run on the Vulkan device. Falling back to CPU.");
+        return compare_on_cpu(iter, op, scalar);
+    }
 
-    at::TensorIteratorConfig config;
-    config.check_all_same_dtype(false).set_check_mem_overlap(true).add_output(out).add_const_input(a);
-    if (!use_scalar) config.add_const_input(b);
-    at::TensorIterator iter = config.build();
-
-    uint64_t numel = iter.numel();
-    if (numel == 0) return true;
-    int32_t out_dims = static_cast<int32_t>(iter.ndim());
-    if (out_dims > MAX_DIMS || !fits_32bit_indexing(iter)) return false;
-
-    uint32_t contiguous = iter.is_contiguous() ? 1 : 0;
-    uint32_t vecSize = get_dtype_vec_size(promoted);
-    uint32_t workgroupSizeX = get_dtype_workgroup_size(promoted, vecSize, device);
-
-    SpecializationBuilder spd{};
-    spd.push(static_cast<uint32_t>(op))
-       .push(contiguous)
-       .push(use_scalar ? 1u : 0u)
-       .push(out_dims)
-       .push(workgroupSizeX);
-
-    MetadataBuilder metadataBuilder = get_iter_metadata(iter, {1, use_scalar ? -1 : 2, 0});
-    Metadata metadata = metadataBuilder.build();
-
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(a))
-       .push(use_scalar ? (uint64_t)0 : get_tensor_address(b)) // the shader never reads the second operand for a scalar
-       .push(get_output_address(out))
-       .push_metadata(contiguous ? nullptr : &metadata)
-       .push(numel)
-       .push_operand_scalar(scalar_value, promoted);
-
-    std::vector<at::Tensor> reads = {a};
-    if (!use_scalar) reads.push_back(b);
-
-    uint64_t threads = contiguous ? (numel + (vecSize - 1)) / vecSize : numel;
-    device->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::COMPARE, promoted, at::kBool},
-        device->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ reads,
-        /* write = */ {out},
-        get_group_count(threads, workgroupSizeX), 1, 1
-    );
-    return true;
+    with_prepared_inputs(iter, at::kBool, prepare, [&](at::TensorIteratorBase& prepared) {
+        for_each_32bit_iter(prepared, [&](at::TensorIteratorBase& sub) { dispatch_compare_shader(sub, op, kernel_dtype, scalar); });
+    });
 }
 
-at::Tensor where_vulkan(
-    const at::Tensor& condition, 
-    const at::Tensor& self, 
-    const at::Tensor& other
-) {
-    c10::ScalarType promoted = at::result_type(self, other);
-    c10::Device device = condition.device().type() == c10::DeviceType::PrivateUse1 ? condition.device()
-        : self.device().type() == c10::DeviceType::PrivateUse1 ? self.device() : other.device();
-    for (const at::Tensor* t : {&condition, &self, &other}) {
-        TORCH_CHECK(t->device().type() != c10::DeviceType::PrivateUse1 || t->device() == device,
-            "Expected all tensors to be on the same device, but found at least two devices, ", device, " and ", t->device(), "!");
-    }
+void eq_kernel(at::TensorIteratorBase& iter) { compare_kernel(iter, CompareOp::EQ); }
+void ne_kernel(at::TensorIteratorBase& iter) { compare_kernel(iter, CompareOp::NE); }
+void lt_kernel(at::TensorIteratorBase& iter) { compare_kernel(iter, CompareOp::LT); }
+void le_kernel(at::TensorIteratorBase& iter) { compare_kernel(iter, CompareOp::LE); }
+void gt_kernel(at::TensorIteratorBase& iter) { compare_kernel(iter, CompareOp::GT); }
+void ge_kernel(at::TensorIteratorBase& iter) { compare_kernel(iter, CompareOp::GE); }
+void logical_and_kernel(at::TensorIterator& iter) { compare_kernel(iter, CompareOp::LAND); }
+void logical_or_kernel(at::TensorIterator& iter) { compare_kernel(iter, CompareOp::LOR); }
+void logical_xor_kernel(at::TensorIterator& iter) { compare_kernel(iter, CompareOp::LXOR); }
 
-    // complex values are moved as integer pairs of their width
-    if (at::isComplexType(promoted)) 
-    {
-        at::ScalarType real = c10::toRealValueType(promoted);
-        at::ScalarType bits = real == at::kHalf ? at::kShort : real == at::kFloat ? at::kInt : at::kLong;
-        auto as_bits = [&](const at::Tensor& t) { return at::view_as_real(t.to(device, promoted).resolve_conj().resolve_neg()).view(bits); };
-        at::Tensor picked = at::where(condition.to(device, at::kBool).unsqueeze(-1), as_bits(self), as_bits(other));
-        return unview(at::view_as_complex(picked.view(real)));
-    }
-
-    // 0-dim CPU tensors (from scalars) join the vulkan tensors' device
-    at::Tensor c = condition.to(device, at::kBool);
-    at::Tensor a = self.to(device, promoted);
-    at::Tensor b = other.to(device, promoted);
-
-    // TensorIterator allocates the output, so it takes the inputs' layout (channels_last in, channels_last out)
-    at::TensorIterator iter = at::TensorIteratorConfig()
-        .check_all_same_dtype(false)
-        .add_owned_output(at::Tensor())
-        .add_const_input(c)
-        .add_const_input(a)
-        .add_const_input(b)
-        .declare_static_dtype(promoted)
-        .build();
-    at::Tensor out = iter.output();
-    uint64_t numel = iter.numel();
-    if (numel == 0) return out;
-
-    DeviceContext* context = get_device_context(out);
-    int32_t out_dims = static_cast<int32_t>(iter.ndim());
-    if (!can_dispatch(context, torchvulkan::Kernel::WHERE, promoted, at::kBool) || out_dims > MAX_DIMS || !fits_32bit_indexing(iter)) {
-        TORCHVULKAN_FALLBACK("A where on ", promoted, " can't run on the Vulkan device. Falling back to CPU.");
-        return at::where(c.cpu(), a.cpu(), b.cpu()).to(device);
-    }
-
-    uint32_t contiguous = iter.is_contiguous() ? 1 : 0;
-    uint32_t workgroupSizeX = get_dtype_workgroup_size(promoted, 1, context);
-
-    SpecializationBuilder spd{};
-    spd.push(contiguous)
-       .push(out_dims)
-       .push(workgroupSizeX);
-
-    MetadataBuilder metadataBuilder = get_iter_metadata(iter, {1, 2, 3});
-    Metadata metadata = metadataBuilder.build();
-
-    PushConstantBuilder pcs{};
-    pcs.push(get_tensor_address(c))
-       .push(get_tensor_address(a))
-       .push(get_tensor_address(b))
-       .push(get_output_address(out))
-       .push_metadata(contiguous ? nullptr : &metadata)
-       .push(numel);
-
-    context->shader_manager->dispatchShader(
-        ShaderKey{torchvulkan::Kernel::WHERE, promoted, at::kBool},
-        context->default_subgroup_size,
-        spd.build(),
-        pcs.build(),
-        /* read = */ {c, a, b},
-        /* write = */ {out},
-        get_group_count(numel, workgroupSizeX), 1, 1
-    );
-
-    return out;
-}
-
-// the kernel writes bools: any other out dtype (an in-place logical op on ints, say) takes them by a cast
-at::Tensor& cast_bool_result(at::Tensor& out, const at::Tensor& result)
+void logical_not_kernel(at::TensorIteratorBase& iter)
 {
-    at::native::resize_output(out, result.sizes());
-    out.copy_(result);
-    return out;
-}
-
-at::Tensor& compare_scalar_out_vulkan(const at::Tensor& self, const at::Scalar& other, at::Tensor& out, CompareOp op) 
-{
-    if (out.scalar_type() != at::kBool) {
-        at::Tensor result = at::empty({0}, out.options().dtype(at::kBool));
-        return cast_bool_result(out, compare_scalar_out_vulkan(self, other, result, op));
+    if (at::isFloatingType(iter.dtype(1))) {
+        iter_output(iter).copy_(at::logical_not(nonzero_mask(iter.tensor(1))));
+        return;
     }
-    resize_output_like(out, self.sizes(), {self});
-    c10::ScalarType promoted = at::result_type(self, other);
-    if (!dispatch_compare_shader(self, nullptr, other, out, op, promoted)) {
-        TORCHVULKAN_FALLBACK("A comparison on ", promoted, " can't run on the Vulkan device. Falling back to CPU.");
-        out.copy_(cpu_compare_scalar(self.cpu(), other, op));
-    }
-    return out;
-}
-
-bool is_cpu_scalar(const at::Tensor& t)
-{
-    return t.unsafeGetTensorImpl()->is_wrapped_number() || (t.dim() == 0 && t.device().is_cpu());
-}
-
-at::Tensor& compare_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out, CompareOp op) 
-{
-    if (out.scalar_type() != at::kBool) {
-        at::Tensor result = at::empty({0}, out.options().dtype(at::kBool));
-        return cast_bool_result(out, compare_out_vulkan(self, other, result, op));
-    }
-    if (is_cpu_scalar(other) && self.device().type() == c10::DeviceType::PrivateUse1) {
-        return compare_scalar_out_vulkan(self, other.item(), out, op);
-    }
-
-    std::vector<int64_t> shape = at::infer_size(self.sizes(), other.sizes());
-    resize_output_like(out, shape, {self, other});
-    c10::ScalarType promoted = at::result_type(self, other);
-    at::Tensor lhs = self.to(out.device());
-    at::Tensor rhs = other.to(out.device());
-    if (!dispatch_compare_shader(lhs, &rhs, at::Scalar(0), out, op, promoted)) {
-        TORCHVULKAN_FALLBACK("A comparison on ", promoted, " can't run on the Vulkan device. Falling back to CPU.");
-        out.copy_(cpu_compare(self.cpu(), other.cpu(), op));
-    }
-    return out;
+    compare_kernel(iter, CompareOp::EQ, at::Scalar(0));
 }
 
 // float8 formats other than e5m2 have no inf: a scalar inf rounds to their max or nan, which isinf mustn't match
@@ -280,90 +175,155 @@ bool has_infinity(at::ScalarType dtype)
     return at::isFloatingType(dtype) && (!c10::isFloat8Type(dtype) || dtype == at::ScalarType::Float8_e5m2);
 }
 
-at::Tensor& isinf_out_vulkan(const at::Tensor& self, at::Tensor& out) 
+void is_infinity_kernel(at::TensorIteratorBase& iter, double inf)
 {
-    if (!has_infinity(self.scalar_type())) { at::native::resize_output(out, self.sizes()); out.fill_(false); return out; }
-    return compare_scalar_out_vulkan(at::abs(self), std::numeric_limits<double>::infinity(), out, CompareOp::EQ);
+    if (has_infinity(iter.dtype(1))) return compare_kernel(iter, CompareOp::EQ, at::Scalar(inf));
+    iter_output(iter).fill_(false);
 }
 
-at::Tensor& isposinf_out_vulkan(const at::Tensor& self, at::Tensor& out) 
+void isposinf_kernel(at::TensorIteratorBase& iter) { is_infinity_kernel(iter, std::numeric_limits<double>::infinity()); }
+void isneginf_kernel(at::TensorIteratorBase& iter) { is_infinity_kernel(iter, -std::numeric_limits<double>::infinity()); }
+
+at::Tensor& isinf_out_vulkan(const at::Tensor& self, at::Tensor& out)
 {
-    TORCH_CHECK(!self.is_complex(), "isposinf does not support complex inputs.");
-    TORCH_CHECK(out.scalar_type() == at::kBool, "isposinf does not support non-boolean outputs.");
-    if (!has_infinity(self.scalar_type())) { at::native::resize_output(out, self.sizes()); out.fill_(false); return out; }
-    return compare_scalar_out_vulkan(self, std::numeric_limits<double>::infinity(), out, CompareOp::EQ);
+    if (self.is_complex()) {
+        at::native::resize_output(out, self.sizes());
+        return out.copy_(at::isinf(self));
+    }
+    if (!has_infinity(self.scalar_type())) {
+        at::native::resize_output(out, self.sizes());
+        return out.fill_(false);
+    }
+    return at::eq_out(out, at::abs(self), std::numeric_limits<double>::infinity());
 }
 
-at::Tensor& isneginf_out_vulkan(const at::Tensor& self, at::Tensor& out) 
+void dispatch_where_shader(at::TensorIteratorBase& iter, at::ScalarType dtype)
 {
-    TORCH_CHECK(!self.is_complex(), "isneginf does not support complex inputs.");
-    TORCH_CHECK(out.scalar_type() == at::kBool, "isneginf does not support non-boolean outputs.");
-    if (!has_infinity(self.scalar_type())) { at::native::resize_output(out, self.sizes()); out.fill_(false); return out; }
-    return compare_scalar_out_vulkan(self, -std::numeric_limits<double>::infinity(), out, CompareOp::EQ);
+    DeviceContext* device = get_device_context(iter.output());
+    IterLayout layout(iter, {1, 2, 3, 0}, dtype);
+
+    kernels::Where::Spec spec{
+        .IS_CONTIG = layout.contiguous,
+        .NDIM = layout.ndim,
+        .WG_x = layout.workgroup_size,
+    };
+
+    Bindings io;
+    kernels::Where::Push push{
+        .tensor_cond = bind_iter_operand(io, iter, 1),
+        .tensor_a = bind_iter_operand(io, iter, 2),
+        .tensor_b = bind_iter_operand(io, iter, 3),
+        .tensor_out = bind_iter_operand(io, iter, 0),
+        .metadata = layout.metadata(),
+        .numel = layout.numel,
+    };
+
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::WHERE, dtype, at::kBool}, device->default_subgroup_size, spec, push, io, layout.groups);
 }
 
-at::Tensor& eq_tensor_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) { return compare_out_vulkan(self, other, out, CompareOp::EQ); }
-
-at::Tensor& eq_scalar_out_vulkan(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) { return compare_scalar_out_vulkan(self, other, out, CompareOp::EQ); }
-
-at::Tensor& ne_tensor_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) { return compare_out_vulkan(self, other, out, CompareOp::NE); }
-
-at::Tensor& ne_scalar_out_vulkan(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) { return compare_scalar_out_vulkan(self, other, out, CompareOp::NE); }
-
-at::Tensor& lt_tensor_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) { return compare_out_vulkan(self, other, out, CompareOp::LT); }
-
-at::Tensor& lt_scalar_out_vulkan(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) { return compare_scalar_out_vulkan(self, other, out, CompareOp::LT); }
-
-at::Tensor& le_tensor_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) { return compare_out_vulkan(self, other, out, CompareOp::LE); }
-
-at::Tensor& le_scalar_out_vulkan(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) { return compare_scalar_out_vulkan(self, other, out, CompareOp::LE); }
-
-at::Tensor& gt_tensor_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) { return compare_out_vulkan(self, other, out, CompareOp::GT); }
-
-at::Tensor& gt_scalar_out_vulkan(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) { return compare_scalar_out_vulkan(self, other, out, CompareOp::GT); }
-
-at::Tensor& ge_tensor_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) { return compare_out_vulkan(self, other, out, CompareOp::GE); }
-
-at::Tensor& ge_scalar_out_vulkan(const at::Tensor& self, const at::Scalar& other, at::Tensor& out) { return compare_scalar_out_vulkan(self, other, out, CompareOp::GE); }
-
-at::Tensor& logical_and_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) { return compare_out_vulkan(self, other, out, CompareOp::LAND); }
-
-at::Tensor& logical_or_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) { return compare_out_vulkan(self, other, out, CompareOp::LOR); }
-
-at::Tensor& logical_xor_out_vulkan(const at::Tensor& self, const at::Tensor& other, at::Tensor& out) { return compare_out_vulkan(self, other, out, CompareOp::LXOR); }
-
-at::Tensor& logical_not_out_vulkan(const at::Tensor& self, at::Tensor& out)
+// torch's where_self_out has cast self and other to the output's dtype and the condition to bool
+void where_kernel(at::TensorIterator& iter)
 {
-    return compare_scalar_out_vulkan(at::isFloatingType(self.scalar_type()) ? nonzero_mask(self) : self, at::Scalar(0), out, CompareOp::EQ);
+    if (iter.numel() == 0) return;
+    at::ScalarType dtype = iter.dtype();
+    // complex values are moved as integer pairs of their width
+    if (at::isComplexType(dtype)) {
+        at::ScalarType real = c10::toRealValueType(dtype);
+        at::ScalarType bits = real == at::kHalf ? at::kShort : real == at::kFloat ? at::kInt : at::kLong;
+        auto as_bits = [&](const at::Tensor& t) { return at::view_as_real(t.resolve_conj().resolve_neg()).view(bits); };
+        at::Tensor picked = at::where(iter.tensor(1).unsqueeze(-1), as_bits(iter.tensor(2)), as_bits(iter.tensor(3)));
+        iter_output(iter).copy_(at::view_as_complex(picked.view(real)));
+        return;
+    }
+    if (!can_dispatch(get_device_context(iter.output()), torchvulkan::Kernel::WHERE, dtype, at::kBool)) {
+        TORCHVULKAN_FALLBACK("A where on ", dtype, " can't run on the Vulkan device. Falling back to CPU.");
+        iter_output(iter).copy_(at::where(iter.tensor(1).cpu(), iter.tensor(2).cpu(), iter.tensor(3).cpu()));
+        return;
+    }
+    for_each_32bit_iter(iter, [&](at::TensorIteratorBase& sub) { dispatch_where_shader(sub, dtype); });
 }
 
-at::Tensor& where_out_vulkan(const at::Tensor& condition, const at::Tensor& self, const at::Tensor& other, at::Tensor& out)
-{
-    return fill_out(out, where_vulkan(condition, self, other));
-}
+using EqOp = Structured<at::native::structured_eq_Tensor_out>;
+using EqScalarOp = Structured<at::native::structured_eq_Scalar_out>;
+using NeOp = Structured<at::native::structured_ne_Tensor_out>;
+using NeScalarOp = Structured<at::native::structured_ne_Scalar_out>;
+using LtOp = Structured<at::native::structured_lt_Tensor_out>;
+using LtScalarOp = Structured<at::native::structured_lt_Scalar_out>;
+using LeOp = Structured<at::native::structured_le_Tensor_out>;
+using LeScalarOp = Structured<at::native::structured_le_Scalar_out>;
+using GtOp = Structured<at::native::structured_gt_Tensor_out>;
+using GtScalarOp = Structured<at::native::structured_gt_Scalar_out>;
+using GeOp = Structured<at::native::structured_ge_Tensor_out>;
+using GeScalarOp = Structured<at::native::structured_ge_Scalar_out>;
+using IsposinfOp = Structured<at::native::structured_isposinf_out>;
+using IsneginfOp = Structured<at::native::structured_isneginf_out>;
 
 } // namespace
 
+namespace at::native {
+
+REGISTER_PRIVATEUSE1_DISPATCH(eq_stub, &::eq_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(ne_stub, &::ne_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(lt_stub, &::lt_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(le_stub, &::le_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(gt_stub, &::gt_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(ge_stub, &::ge_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(logical_and_stub, &::logical_and_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(logical_or_stub, &::logical_or_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(logical_xor_stub, &::logical_xor_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(logical_not_stub, &::logical_not_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(isposinf_stub, &::isposinf_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(isneginf_stub, &::isneginf_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(where_kernel, &::where_kernel)
+
+} // namespace at::native
+
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
-    m.impl("eq.Tensor_out", &eq_tensor_out_vulkan);
-    m.impl("eq.Scalar_out", &eq_scalar_out_vulkan);
-    m.impl("ne.Tensor_out", &ne_tensor_out_vulkan);
-    m.impl("ne.Scalar_out", &ne_scalar_out_vulkan);
-    m.impl("lt.Tensor_out", &lt_tensor_out_vulkan);
-    m.impl("lt.Scalar_out", &lt_scalar_out_vulkan);
-    m.impl("le.Tensor_out", &le_tensor_out_vulkan);
-    m.impl("le.Scalar_out", &le_scalar_out_vulkan);
-    m.impl("gt.Tensor_out", &gt_tensor_out_vulkan);
-    m.impl("gt.Scalar_out", &gt_scalar_out_vulkan);
-    m.impl("ge.Tensor_out", &ge_tensor_out_vulkan);
-    m.impl("ge.Scalar_out", &ge_scalar_out_vulkan);
-    m.impl("logical_and.out", &logical_and_out_vulkan);
-    m.impl("logical_or.out", &logical_or_out_vulkan);
-    m.impl("logical_xor.out", &logical_xor_out_vulkan);
-    m.impl("logical_not.out", &logical_not_out_vulkan);
+    m.impl("eq.Tensor", &EqOp::functional);
+    m.impl("eq.Tensor_out", &EqOp::out);
+    m.impl("eq_.Tensor", &EqOp::inplace);
+    m.impl("eq.Scalar", &EqScalarOp::functional);
+    m.impl("eq.Scalar_out", &EqScalarOp::out);
+    m.impl("eq_.Scalar", &EqScalarOp::inplace);
+    m.impl("ne.Tensor", &NeOp::functional);
+    m.impl("ne.Tensor_out", &NeOp::out);
+    m.impl("ne_.Tensor", &NeOp::inplace);
+    m.impl("ne.Scalar", &NeScalarOp::functional);
+    m.impl("ne.Scalar_out", &NeScalarOp::out);
+    m.impl("ne_.Scalar", &NeScalarOp::inplace);
+    m.impl("lt.Tensor", &LtOp::functional);
+    m.impl("lt.Tensor_out", &LtOp::out);
+    m.impl("lt_.Tensor", &LtOp::inplace);
+    m.impl("lt.Scalar", &LtScalarOp::functional);
+    m.impl("lt.Scalar_out", &LtScalarOp::out);
+    m.impl("lt_.Scalar", &LtScalarOp::inplace);
+    m.impl("le.Tensor", &LeOp::functional);
+    m.impl("le.Tensor_out", &LeOp::out);
+    m.impl("le_.Tensor", &LeOp::inplace);
+    m.impl("le.Scalar", &LeScalarOp::functional);
+    m.impl("le.Scalar_out", &LeScalarOp::out);
+    m.impl("le_.Scalar", &LeScalarOp::inplace);
+    m.impl("gt.Tensor", &GtOp::functional);
+    m.impl("gt.Tensor_out", &GtOp::out);
+    m.impl("gt_.Tensor", &GtOp::inplace);
+    m.impl("gt.Scalar", &GtScalarOp::functional);
+    m.impl("gt.Scalar_out", &GtScalarOp::out);
+    m.impl("gt_.Scalar", &GtScalarOp::inplace);
+    m.impl("ge.Tensor", &GeOp::functional);
+    m.impl("ge.Tensor_out", &GeOp::out);
+    m.impl("ge_.Tensor", &GeOp::inplace);
+    m.impl("ge.Scalar", &GeScalarOp::functional);
+    m.impl("ge.Scalar_out", &GeScalarOp::out);
+    m.impl("ge_.Scalar", &GeScalarOp::inplace);
+    m.impl("logical_and.out", &at::native::logical_and_out);
+    m.impl("logical_or.out", &at::native::logical_or_out);
+    m.impl("logical_xor.out", &at::native::logical_xor_out);
+    m.impl("logical_not.out", &at::native::logical_not_out);
     m.impl("isinf.out", &isinf_out_vulkan);
-    m.impl("isposinf.out", &isposinf_out_vulkan);
-    m.impl("isneginf.out", &isneginf_out_vulkan);
-    m.impl("where.self", &where_vulkan);
-    m.impl("where.self_out", &where_out_vulkan);
+    m.impl("isposinf", &IsposinfOp::functional);
+    m.impl("isposinf.out", &IsposinfOp::out);
+    m.impl("isneginf", &IsneginfOp::functional);
+    m.impl("isneginf.out", &IsneginfOp::out);
+    m.impl("where.self", static_cast<at::Tensor (*)(const at::Tensor&, const at::Tensor&, const at::Tensor&)>(&at::native::where));
+    m.impl("where.self_out", &at::native::where_self_out);
 }

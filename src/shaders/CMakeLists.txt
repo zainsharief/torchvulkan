@@ -41,20 +41,29 @@ endif()
 
 function(torchvulkan_add_shader NAME SOURCE ENTRY)
     if (SPV_PREBUILT)
-        if (NOT EXISTS "${SPV_DIR}/${NAME}.spv")
-            message(FATAL_ERROR "Prebuilt shader ${SPV_DIR}/${NAME}.spv is missing")
-        endif()
-        set(SPV_FILES ${SPV_FILES} "${SPV_DIR}/${NAME}.spv" PARENT_SCOPE)
+        foreach(EXT spv json)
+            if (NOT EXISTS "${SPV_DIR}/${NAME}.${EXT}")
+                message(FATAL_ERROR "Prebuilt shader ${SPV_DIR}/${NAME}.${EXT} is missing")
+            endif()
+        endforeach()
+        set(SPV_FILES ${SPV_FILES} "${SPV_DIR}/${NAME}.spv" "${SPV_DIR}/${NAME}.json" PARENT_SCOPE)
         return()
     endif()
 
-    cmake_parse_arguments(SHADER "" "" "COOP_DIMS;SPECIALIZE" ${ARGN})
+    cmake_parse_arguments(SHADER "" "CAPABILITIES" "COOP_DIMS;SPECIALIZE" ${ARGN})
     set(SPECIALIZE_ARGS "")
     foreach(ARG ${SHADER_SPECIALIZE})
         list(APPEND SPECIALIZE_ARGS -specialize ${ARG})
     endforeach()
 
     set(SPV_OUT "${SHADER_OUT_DIR}/${NAME}.spv")
+    # the variant's specialization constants and push constants, which the host's builders are checked against
+    set(LAYOUT_OUT "${SHADER_OUT_DIR}/${NAME}.json")
+
+    set(CAPABILITY SPV_KHR_cooperative_matrix+SPV_EXT_physical_storage_buffer)
+    if (SHADER_CAPABILITIES)
+        set(CAPABILITY ${CAPABILITY}+${SHADER_CAPABILITIES})
+    endif()
 
     # cooperative-matrix kernels compile to a raw .spv that scripts/splice_coop_dims.py finishes
     set(SLANG_OUT ${SPV_OUT})
@@ -75,25 +84,26 @@ function(torchvulkan_add_shader NAME SOURCE ENTRY)
     endif()
 
     add_custom_command(
-        OUTPUT ${SPV_OUT}
-        COMMAND ${SLANGC_EXE} ${SOURCE} -entry ${ENTRY} ${SPECIALIZE_ARGS} -target spirv -capability SPV_KHR_cooperative_matrix+SPV_EXT_physical_storage_buffer -I ${CMAKE_SOURCE_DIR}/src/shaders -g0 -Wno-39001 -o ${SLANG_OUT}
+        OUTPUT ${SPV_OUT} ${LAYOUT_OUT}
+        COMMAND ${SLANGC_EXE} ${SOURCE} -entry ${ENTRY} ${SPECIALIZE_ARGS} -target spirv -capability ${CAPABILITY} -I ${CMAKE_SOURCE_DIR}/src/shaders -g0 -Wno-39001 -o ${SLANG_OUT} -reflection-json ${LAYOUT_OUT}
         ${SPLICE}
         DEPENDS ${SOURCE} ${SHADER_MODULES} ${SHADER_SPLICER}
         COMMENT "Compiling shader ${NAME}"
     )
 
-    set(SPV_FILES ${SPV_FILES} ${SPV_OUT} PARENT_SCOPE)
+    set(SPV_FILES ${SPV_FILES} ${SPV_OUT} ${LAYOUT_OUT} PARENT_SCOPE)
 endfunction()
 
 include("${SHADER_OUT_DIR}/variants.cmake")
 
 add_custom_command(
-    OUTPUT ${TORCHVULKAN_SHADER_REGISTRY_CPP} ${TORCHVULKAN_GENERATED_DIR}/shader_registry.h
+    OUTPUT ${TORCHVULKAN_SHADER_REGISTRY_CPP} ${TORCHVULKAN_GENERATED_DIR}/shader_registry.h ${TORCHVULKAN_GENERATED_DIR}/shader_structs.h
     COMMAND ${Python3_EXECUTABLE} ${SHADER_PACKER}
         --build ${SPV_DIR}
         --variants ${SHADER_OUT_DIR}/variants.json
         --out ${TORCHVULKAN_SHADER_REGISTRY_CPP}
         --header ${TORCHVULKAN_GENERATED_DIR}/shader_registry.h
+        --structs ${TORCHVULKAN_GENERATED_DIR}/shader_structs.h
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     DEPENDS ${SPV_FILES} ${SHADER_PACKER} "${SHADER_OUT_DIR}/variants.json"
     COMMENT "Packing shaders into ${TORCHVULKAN_SHADER_REGISTRY_CPP}"

@@ -1,5 +1,6 @@
 #include <torch/extension.h>
 #include <cmath>
+#include <optional>
 #include <vector>
 #include "api/ops/helpers.h"
 
@@ -11,21 +12,19 @@ enum class AdamMode
     ADAMW
 };
 
-std::vector<double> read_host_values(const at::Device& device, const c10::optional<at::Tensor>& found_inf, at::TensorList steps)
+// nullopt when the gradient scaler skips this step
+std::optional<std::vector<double>> read_steps(const at::Device& device, const c10::optional<at::Tensor>& found_inf, at::TensorList steps)
 {
+    bool scaled = found_inf.has_value() && found_inf->defined();
     std::vector<at::Tensor> parts;
-    if (found_inf.has_value() && found_inf->defined()) parts.push_back(found_inf->reshape({1}).to(device, at::kFloat));
+    if (scaled) parts.push_back(found_inf->reshape({1}).to(device, at::kFloat));
     for (const at::Tensor& step : steps) parts.push_back(step.reshape({1}).to(device, at::kFloat));
-    if (parts.empty()) return {};
+    if (parts.empty()) return std::vector<double>();
 
     at::Tensor host = at::cat(parts).cpu();
     const float* data = host.const_data_ptr<float>();
-    return std::vector<double>(data, data + host.numel());
-}
-
-bool has_found_inf(const c10::optional<at::Tensor>& found_inf)
-{
-    return found_inf.has_value() && found_inf->defined();
+    if (scaled && data[0] == 1.0f) return std::nullopt;
+    return std::vector<double>(data + (scaled ? 1 : 0), data + host.numel());
 }
 
 at::Tensor prepare_grad(const at::Tensor& grad, at::ScalarType compute, const c10::optional<at::Tensor>& grad_scale, bool maximize)
@@ -36,11 +35,6 @@ at::Tensor prepare_grad(const at::Tensor& grad, at::ScalarType compute, const c1
         grad.copy_(g);
     }
     return maximize ? at::neg(g) : g;
-}
-
-at::ScalarType compute_dtype(const at::Tensor& param)
-{
-    return is_low_prec(param.scalar_type()) ? at::kFloat : param.scalar_type();
 }
 
 void adam_step(
@@ -60,7 +54,7 @@ void adam_step(
     const c10::optional<at::Tensor>& grad_scale,
     AdamMode mode)
 {
-    at::ScalarType compute = compute_dtype(param);
+    at::ScalarType compute = reduce_accumulate_dtype(param.scalar_type());
     at::Tensor g = prepare_grad(grad, compute, grad_scale, maximize);
     at::Tensor p = param.to(compute);
     if (weight_decay != 0.0) {
@@ -111,17 +105,12 @@ void fused_adam(
     TORCH_CHECK(state_steps.size() == n);
     if (n == 0) return;
 
-    std::vector<double> host = read_host_values(params[0].device(), found_inf, state_steps);
-    size_t offset = 0;
-    if (has_found_inf(found_inf)) {
-        if (host[0] == 1.0) return;
-        offset = 1;
-    }
+    std::optional<std::vector<double>> steps = read_steps(params[0].device(), found_inf, state_steps);
+    if (!steps) return;
 
     for (size_t i = 0; i < n; ++i) {
-        adam_step(params[i], grads[i], exp_avgs[i], exp_avg_sqs[i], amsgrad ? max_exp_avg_sqs[i] : at::Tensor(),
-            host[offset + i], lr, beta1, beta2, weight_decay, eps, amsgrad, maximize, grad_scale, mode
-        );
+        adam_step(params[i], grads[i], exp_avgs[i], exp_avg_sqs[i], amsgrad ? max_exp_avg_sqs[i] : at::Tensor(), (*steps)[i], lr, beta1, beta2, weight_decay,
+            eps, amsgrad, maximize, grad_scale, mode);
     }
 }
 
@@ -189,10 +178,10 @@ void fused_sgd_vulkan_(
     TORCH_CHECK(has_momentum ? momentum_buffer_list.size() == n : momentum_buffer_list.empty());
     if (n == 0) return;
 
-    if (has_found_inf(found_inf) && read_host_values(params[0].device(), found_inf, {})[0] == 1.0) return;
+    if (!read_steps(params[0].device(), found_inf, {})) return;
 
     for (size_t i = 0; i < n; ++i) {
-        at::ScalarType compute = compute_dtype(params[i]);
+        at::ScalarType compute = reduce_accumulate_dtype(params[i].scalar_type());
         at::Tensor g = prepare_grad(grads[i], compute, grad_scale, maximize);
         at::Tensor p = params[i].to(compute);
         if (weight_decay != 0.0) g = at::add(g, p, weight_decay);
@@ -234,21 +223,17 @@ void fused_adagrad_vulkan_(
     TORCH_CHECK(state_steps.size() == n);
     if (n == 0) return;
 
-    std::vector<double> host = read_host_values(params[0].device(), found_inf, state_steps);
-    size_t offset = 0;
-    if (has_found_inf(found_inf)) {
-        if (host[0] == 1.0) return;
-        offset = 1;
-    }
+    std::optional<std::vector<double>> steps = read_steps(params[0].device(), found_inf, state_steps);
+    if (!steps) return;
 
     for (size_t i = 0; i < n; ++i) {
-        at::ScalarType compute = compute_dtype(params[i]);
+        at::ScalarType compute = reduce_accumulate_dtype(params[i].scalar_type());
         at::Tensor g = prepare_grad(grads[i], compute, grad_scale, maximize);
         at::Tensor p = params[i].to(compute);
         if (weight_decay != 0.0) g = at::add(g, p, weight_decay);
         at::Tensor sum = at::add(state_sums[i].to(compute), at::mul(g, g));
         state_sums[i].copy_(sum);
-        const double clr = lr / (1.0 + (host[offset + i] - 1.0) * lr_decay);
+        double clr = lr / (1.0 + ((*steps)[i] - 1.0) * lr_decay);
         params[i].copy_(at::sub(p, at::div(at::mul(g, clr), at::add(at::sqrt(sum), eps))));
     }
 }

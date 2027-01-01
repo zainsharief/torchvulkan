@@ -1,11 +1,16 @@
 #pragma once
 #include <ATen/TensorIterator.h>
 #include <ATen/native/Resize.h>
+#include <ATen/EmptyTensor.h>
 #include <ATen/MemoryOverlap.h>
+#include <ATen/core/op_registration/adaption.h>
+#include "api/fallback.h"
 #include "vulkan/vulkan_context.h"
 #include "vulkan/builders.h"
 #include "vulkan/shader.h"
 #include "vulkan/autotuner.h"
+#include "vulkan/kernel_args.h"
+#include "generated/shader_structs.h"
 #include <c10/core/Device.h>
 #include <c10/core/impl/COW.h>
 #include <c10/core/DefaultDtype.h>
@@ -18,36 +23,16 @@
 #include <bit>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <algorithm>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
-inline uint64_t get_tensor_address(const at::Tensor& t) 
-{
-    VulkanBuffer* buffer = extract_buffer(t.storage());
-    return buffer->bufferAddress() + extract_buffer_offset(t.storage()) + t.storage_offset() * t.element_size();
-}
-
-inline void materialize_cow(const at::Tensor& t)
-{
-    if (t.defined() && c10::impl::cow::is_cow_data_ptr(t.storage().data_ptr())) {
-        c10::impl::cow::materialize_cow(t.storage().unsafeGetStorageImpl());
-    }
-}
-
-inline uint64_t get_output_address(const at::Tensor& t)
-{
-    materialize_cow(t);
-    return get_tensor_address(t);
-}
-
-inline uint64_t get_batch_address(const at::Tensor& t, int64_t batch)
-{
-    return get_tensor_address(t) + batch * t.stride(0) * t.element_size();
-}
+inline uint64_t batch_offset(const at::Tensor& t, int64_t batch) { return batch * t.stride(0) * t.element_size(); }
 
 // the device a vulkan tensor lives on: ops dispatch there, whatever the current device is
 inline DeviceContext* get_device_context(const at::Tensor& t)
@@ -143,18 +128,35 @@ inline bool fits_workgroup_size(const DeviceContext* device, uint64_t threads, u
     return !device->support_subgroup_control || threads <= static_cast<uint64_t>(subgroupSize) * device->max_workgroup_subgroups;
 }
 
+namespace kernels = torchvulkan::kernels;
+using torchvulkan::PushScalar;
+
+// a kernel's dispatch from its generated Spec and Push structs, for the tuner or dispatch_tuned_shader
+template <typename Spec, typename Push>
+TuneDispatch kernel_dispatch(ShaderKey key, uint32_t subgroupSize, const Spec& spec, const Push& push, const Bindings& bindings, uint32_t groupX,
+    uint32_t groupY = 1, uint32_t groupZ = 1)
+{
+    TuneDispatch d;
+    d.key = key;
+    d.subgroupSize = subgroupSize;
+    d.spd = torchvulkan::build_spec(spec);
+    d.pcs = torchvulkan::build_push(push, bindings);
+    d.groupX = groupX;
+    d.groupY = groupY;
+    d.groupZ = groupZ;
+    return d;
+}
+
 inline void dispatch_tuned_shader(DeviceContext* device, const TuneDispatch& d)
 {
-    device->shader_manager->dispatchShader(
-        d.key,
-        d.subgroupSize,
-        d.spd.build(),
-        d.pcs.build(),
-        /* read = */ d.read,
-        /* write = */ d.write,
-        d.groupX, d.groupY, d.groupZ,
-        d.baseX
-    );
+    device->shader_manager->dispatchShader(d.key, d.subgroupSize, d.spd, d.pcs, d.groupX, d.groupY, d.groupZ, d.baseX);
+}
+
+template <typename Spec, typename Push>
+void dispatch_kernel(DeviceContext* device, ShaderKey key, uint32_t subgroupSize, const Spec& spec, const Push& push, const Bindings& bindings, uint32_t groupX,
+    uint32_t groupY = 1, uint32_t groupZ = 1)
+{
+    device->shader_manager->dispatchShader(key, subgroupSize, torchvulkan::build_spec(spec), torchvulkan::build_push(push, bindings), groupX, groupY, groupZ);
 }
 
 // Kernels index in uint32 and IntDivider is exact below 2^31, so every element of every operand must be
@@ -186,7 +188,7 @@ inline bool fits_32bit_indexing(const at::TensorIterator& iter)
 
 // The metadata for a kernel that walks a TensorIterator's shape: the shape's sizes and fast-division
 // constants, then one array of strides (in elements) per operand listed. An operand of -1 gets zero strides.
-inline MetadataBuilder get_iter_metadata(const at::TensorIterator& iter, std::initializer_list<int> operands)
+inline MetadataBuilder get_iter_metadata(const at::TensorIteratorBase& iter, std::initializer_list<int> operands)
 {
     uint32_t ndim = static_cast<uint32_t>(iter.ndim());
     IntDivider sizes;
@@ -223,6 +225,174 @@ inline MetadataBuilder get_shape_metadata(c10::IntArrayRef sizes, std::initializ
     }
     return metadata;
 }
+
+// must match helpers/elementwise.slang
+enum class OperandSource : uint32_t {
+    TENSOR = 0,
+    SCALAR = 1, // a CPU scalar
+    SPLAT = 2, // a device tensor broadcast from one element
+};
+
+inline OperandSource operand_source(const at::TensorIteratorBase& iter, int arg)
+{
+    if (iter.is_cpu_scalar(arg)) return OperandSource::SCALAR;
+    return iter.is_scalar(arg) ? OperandSource::SPLAT : OperandSource::TENSOR;
+}
+
+inline uint64_t bind_iter_operand(Bindings& io, const at::TensorIteratorBase& iter, int arg)
+{
+    const at::Tensor& t = iter.tensor(arg);
+    uint64_t offset = static_cast<const char*>(iter.data_ptr(arg)) - static_cast<const char*>(t.const_data_ptr());
+    return arg < iter.noutputs() ? io.write(t, offset) : io.read(t, offset);
+}
+
+inline bool is_iter_contiguous(const at::TensorIteratorBase& iter, std::initializer_list<int> args)
+{
+    if (iter.ndim() == 0) return true;
+    if (iter.ndim() > 1) return false;
+    for (int arg : args) {
+        if (arg >= 0 && iter.strides(arg)[0] != iter.element_size(arg)) return false;
+    }
+    return true;
+}
+
+// operands in the order the shader takes their strides, -1 for one it doesn't read element by element
+struct IterLayout {
+    bool contiguous;
+    uint32_t ndim;
+    uint64_t numel;
+    uint32_t workgroup_size;
+    uint32_t groups;
+
+    IterLayout(const at::TensorIteratorBase& iter, std::initializer_list<int> operands, at::ScalarType dtype, uint32_t vec = 1)
+        : contiguous(is_iter_contiguous(iter, operands)), ndim(contiguous ? 0 : static_cast<uint32_t>(iter.ndim())), numel(static_cast<uint64_t>(iter.numel())),
+          workgroup_size(get_dtype_workgroup_size(dtype, vec, get_device_context(iter.output()))),
+          groups(get_group_count(contiguous ? (numel + vec - 1) / vec : numel, workgroup_size))
+    {
+        if (contiguous) return;
+        builder_ = get_iter_metadata(iter, operands);
+        metadata_ = builder_.build();
+    }
+    IterLayout(const IterLayout&) = delete; // metadata_ points into builder_
+    IterLayout& operator=(const IterLayout&) = delete;
+
+    const Metadata* metadata() const { return contiguous ? nullptr : &metadata_; }
+
+private:
+    MetadataBuilder builder_;
+    Metadata metadata_{};
+};
+
+// as CUDA's gpu_kernel does
+template <typename Fn>
+void for_each_32bit_iter(at::TensorIteratorBase& iter, Fn&& fn)
+{
+    if (iter.can_use_32bit_indexing()) return fn(iter);
+    for (at::TensorIterator& sub : iter.with_32bit_indexing()) fn(sub);
+}
+
+template <typename Prepare, typename Fn>
+void with_prepared_inputs(at::TensorIteratorBase& iter, at::ScalarType out_dtype, Prepare&& prepare, Fn&& fn)
+{
+    TORCH_INTERNAL_ASSERT(iter.noutputs() == 1);
+    at::Tensor& out = const_cast<at::Tensor&>(iter.output());
+    bool rebuild = out.scalar_type() != out_dtype;
+    std::vector<at::Tensor> inputs;
+    for (int arg = 1; arg < iter.ntensors(); arg++) {
+        const at::Tensor& t = iter.tensor(arg);
+        at::Tensor prepared = arg == 2 && iter.is_cpu_scalar(2) ? t : prepare(t.to(out.device()));
+        rebuild = rebuild || !prepared.is_same(t);
+        inputs.push_back(std::move(prepared));
+    }
+    if (!rebuild) return fn(iter);
+
+    at::Tensor result = out.scalar_type() == out_dtype ? out : at::empty_like(out, out.options().dtype(out_dtype));
+    at::TensorIteratorConfig config;
+    config.set_check_mem_overlap(false).check_all_same_dtype(false).allow_cpu_scalars(true).add_output(result);
+    for (const at::Tensor& t : inputs) config.add_owned_const_input(t);
+    at::TensorIterator prepared = config.build();
+    fn(prepared);
+    if (!result.is_same(out)) out.copy_(result);
+}
+
+enum class ScalarOperands {
+    NONE,
+    SECOND,
+    ANY,
+};
+
+// TensorIterator leaves a device iterator's operands in their own dtypes
+template <typename Fn>
+void with_common_dtype(at::TensorIteratorBase& iter, at::ScalarType dtype, ScalarOperands scalars, Fn&& fn)
+{
+    auto by_value = [&](int arg) { return iter.is_cpu_scalar(arg) && (scalars == ScalarOperands::ANY || (scalars == ScalarOperands::SECOND && arg == 2)); };
+    auto matches = [&](int arg) { return by_value(arg) || (iter.dtype(arg) == dtype && !iter.is_cpu_scalar(arg)); };
+    bool all_match = true;
+    for (int arg = 0; arg < iter.ntensors(); arg++) all_match = all_match && matches(arg);
+    if (all_match) return fn(iter);
+
+    TORCH_INTERNAL_ASSERT(iter.noutputs() == 1);
+    const at::Tensor& out = iter.output();
+    at::Tensor result = out.scalar_type() == dtype ? out : at::Tensor();
+    // promoting again gives `dtype`, which an uncast CPU scalar (a wrapped double) doesn't change
+    at::TensorIteratorConfig config;
+    config.set_check_mem_overlap(false).check_all_same_dtype(false).allow_cpu_scalars(true).promote_inputs_to_common_dtype(true).add_output(result);
+    for (int arg = iter.noutputs(); arg < iter.ntensors(); arg++) {
+        config.add_owned_const_input(matches(arg) ? iter.tensor(arg) : iter.tensor(arg).to(out.device(), dtype));
+    }
+    at::TensorIterator cast = config.build();
+    TORCH_INTERNAL_ASSERT(cast.common_dtype() == dtype, "torchvulkan [ERROR]: ", cast.common_dtype(), " is not the common dtype ", dtype, ".");
+    fn(cast);
+    if (!result.defined()) const_cast<at::Tensor&>(out).copy_(cast.output());
+}
+
+// the CPU kernel raises for a dtype the op doesn't take
+template <typename Stub, typename... Args>
+void run_on_cpu(at::TensorIteratorBase& iter, Stub&, Args&&... args)
+{
+    TORCH_INTERNAL_ASSERT(iter.noutputs() == 1);
+    at::ScalarType dtype = iter.common_dtype();
+    at::TensorIteratorConfig config;
+    config.set_check_mem_overlap(false).check_all_same_dtype(false).allow_cpu_scalars(true).declare_static_dtype(dtype);
+    config.add_owned_output(at::Tensor());
+    for (int arg = iter.noutputs(); arg < iter.ntensors(); arg++) config.add_owned_const_input(iter.tensor(arg).to(at::kCPU, dtype));
+    at::TensorIterator cpu = config.build();
+    // not the stub's call operator: its signature depends on the CPU flags torch was built with
+    Stub::DEFAULT(cpu, std::forward<Args>(args)...);
+    if (iter.numel() == 0) return;
+    TORCHVULKAN_FALLBACK("An elementwise op on ", dtype, " can't run on the Vulkan device. Falling back to CPU.");
+    const_cast<at::Tensor&>(iter.output()).copy_(cpu.output());
+}
+
+enum class Dtypes {
+    ALL,
+    NO_BOOL,
+    FLOATING,
+};
+
+inline bool takes(Dtypes dtypes, at::ScalarType dtype)
+{
+    if (at::isComplexType(dtype)) return false; // built from real ops
+    switch (dtypes) {
+        case Dtypes::ALL: return true;
+        case Dtypes::NO_BOOL: return dtype != at::kBool;
+        default: return at::isFloatingType(dtype);
+    }
+}
+
+// an empty tensor returns after the dtype check, which has to raise for it too
+template <typename Dispatch, typename Stub, typename... Args>
+void run_elementwise(
+    at::TensorIteratorBase& iter, torchvulkan::Kernel kernel, Dtypes dtypes, ScalarOperands scalars, Dispatch&& dispatch, Stub& stub, const Args&... args)
+{
+    at::ScalarType dtype = iter.common_dtype();
+    if (!takes(dtypes, dtype)) return run_on_cpu(iter, stub, args...);
+    if (iter.numel() == 0) return;
+    if (!can_dispatch(get_device_context(iter.output()), kernel, dtype)) return run_on_cpu(iter, stub, args...);
+    with_common_dtype(iter, dtype, scalars, [&](at::TensorIteratorBase& common) { for_each_32bit_iter(common, dispatch); });
+}
+
+inline at::Tensor& iter_output(at::TensorIteratorBase& iter, int arg = 0) { return const_cast<at::Tensor&>(iter.output(arg)); }
 
 inline int get_dtype_digits(at::ScalarType dtype)
 {
@@ -367,15 +537,7 @@ inline void check_out_device(const at::Tensor& out, const at::Tensor& input)
         out.device(), " instead");
 }
 
-// an out= that is also an input (mul_out(self, self, x), as torch's composites do in place) can't grow to the broadcast shape
-inline void check_inplace_broadcast(const at::Tensor& out, const at::Tensor& self, const at::Tensor& other)
-{
-    if (!out.is_alias_of(self) && !out.is_alias_of(other)) return;
-    std::vector<int64_t> shape = at::infer_size(self.sizes(), other.sizes());
-    TORCH_CHECK(out.sizes().equals(shape), "output with shape ", out.sizes(), " doesn't match the broadcast shape ", at::IntArrayRef(shape));
-}
-
-// copies an op result into an out= tensor, resizing it first when the shapes differ
+// for an op that isn't structured; structured ones take StructuredKernel
 inline at::Tensor& fill_out(at::Tensor& out, const at::Tensor& res)
 {
     TORCH_CHECK(!res.is_privateuseone() || out.is_privateuseone(),
@@ -393,90 +555,303 @@ inline at::Tensor& fill_out(at::Tensor& out, const at::Tensor& res)
     return out;
 }
 
-// TensorIterator's same-dtype ops (neg, floor, abs, ...) take an out= only of the result's own dtype
-inline at::Tensor& fill_exact_out(at::Tensor& out, const at::Tensor& res)
+template <typename... Results, typename... Outs>
+std::tuple<Outs&...> fill_outs(const std::tuple<Results...>& results, Outs&... outs)
 {
-    TORCH_CHECK(out.scalar_type() == res.scalar_type(), "Found dtype ", out.scalar_type(), " but expected ", res.scalar_type());
-    return fill_out(out, res);
+    static_assert(sizeof...(Results) == sizeof...(Outs));
+    std::apply([&](const Results&... result) { (fill_out(outs, result), ...); }, results);
+    return std::forward_as_tuple(outs...);
 }
 
-// writes an in-place op's result back into self, with the checks torch makes: the result must keep
-// self's shape (no broadcasting self up) and be castable to self's dtype (no float into an int tensor)
-inline at::Tensor& copy_inplace_result(at::Tensor& self, const at::Tensor& result)
+inline at::OptionalScalarRef meta_arg(const std::optional<at::Scalar>& value)
 {
-    TORCH_CHECK(at::canCast(result.scalar_type(), self.scalar_type()),
-        "result type ", result.scalar_type(), " can't be cast to the desired output type ", self.scalar_type()
-    );
-    TORCH_CHECK(result.sizes() == self.sizes(),
-        "output with shape ", self.sizes(), " doesn't match the broadcast shape ", result.sizes()
-    );
-    if (result.is_same(self)) return self;
-    return self.copy_(result);
+    return value.has_value() ? at::OptionalScalarRef(&value.value()) : at::OptionalScalarRef();
 }
 
-// offers `target` to the next binary or unary kernel as its output; only wrap ops whose first elementwise
-// kernel is the last one to read the original inputs
-class OutputTarget
+inline at::OptionalTensorRef meta_arg(const std::optional<at::Tensor>& value)
 {
-public:
-    explicit OutputTarget(const at::Tensor& target) : previous_(slot()) { slot() = &target; }
-    ~OutputTarget() { slot() = previous_; }
-    OutputTarget(const OutputTarget&) = delete;
-    OutputTarget& operator=(const OutputTarget&) = delete;
+    return value.has_value() && value->defined() ? at::OptionalTensorRef(*value) : at::OptionalTensorRef();
+}
 
-    static at::Tensor take(at::ScalarType dtype, at::IntArrayRef shape, std::initializer_list<at::Tensor> inputs)
-    {
-        const at::Tensor* target = slot();
-        slot() = nullptr;
-        if (target == nullptr || !target->defined()) return at::Tensor();
-        const at::Tensor& out = *target;
-        if (out.scalar_type() != dtype || out.sizes() != shape) return at::Tensor();
-        if (at::has_internal_overlap(out) != at::MemOverlap::No) return at::Tensor();
-        for (const at::Tensor& input : inputs)
+inline at::IntArrayRef meta_arg(c10::SymIntArrayRef value) { return C10_AS_INTARRAYREF_SLOW(value); }
+inline int64_t meta_arg(const c10::SymInt& value) { return value.guard_int(__FILE__, __LINE__); }
+
+template <typename T>
+const T& meta_arg(const T& value)
+{
+    return value;
+}
+
+template <typename T>
+struct schema_arg {
+    using type = T;
+};
+template <>
+struct schema_arg<at::OptionalScalarRef> {
+    using type = const std::optional<at::Scalar>&;
+};
+template <>
+struct schema_arg<at::OptionalTensorRef> {
+    using type = const std::optional<at::Tensor>&;
+};
+template <typename T>
+using schema_arg_t = typename schema_arg<T>::type;
+
+// torchgen's resize_out
+inline void resize_structured_out(at::Tensor& out, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options)
+{
+    TORCH_CHECK(options.dtype() == out.dtype(), "Expected out tensor to have dtype ", options.dtype(), ", but got ", out.dtype(), " instead");
+    TORCH_CHECK(options.device() == out.device(), "Expected out tensor to have device ", options.device(), ", but got ", out.device(), " instead");
+    if (at::native::resize_output(out, sizes)) {
+        if (!strides.empty()) out.as_strided_(sizes, strides);
+        else if (options.memory_format_opt().has_value()) out.unsafeGetTensorImpl()->empty_tensor_restride(*options.memory_format_opt());
+    }
+}
+
+// torchgen's wrapper for a structured op whose impl() runs a DispatchStub:
+//   m.impl("mul.out", &Structured<at::native::structured_mul_out>::out);
+template <typename Op, typename Meta = decltype(&Op::meta)>
+struct Structured;
+
+template <typename Op, typename Result, typename Class, typename First, typename... Rest>
+struct Structured<Op, Result (Class::*)(First, Rest...)> {
+    // torchgen's create_out
+    struct Functional final : Op {
+        void set_output_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
         {
-            if (!input.defined()) continue;
-            if (out.device() != input.device()) return at::Tensor();
-            at::MemOverlapStatus overlap = at::get_overlap_status(out, input);
-            if (overlap != at::MemOverlapStatus::Full && overlap != at::MemOverlapStatus::No) return at::Tensor();
+            set_output_raw_strided(index, sizes, strides, options);
         }
-        materialize_cow(out);
-        return out;
+
+        void set_output_raw_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
+        {
+            output = strides.empty() ? at::empty(sizes, options) : at::empty_strided(sizes, strides, options);
+            if constexpr (std::is_base_of_v<at::TensorIteratorBase, Op>) Op::set_output_raw_strided(index, sizes, strides, options);
+        }
+
+        const at::Tensor& maybe_get_output(int64_t) override { return output; }
+
+        at::Tensor output;
+    };
+
+    // torchgen's resize_out
+    struct Out final : Op {
+        explicit Out(at::Tensor& out) : output(out) {}
+
+        void set_output_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
+        {
+            set_output_raw_strided(index, sizes, strides, options);
+        }
+
+        void set_output_raw_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
+        {
+            resize_structured_out(output, sizes, strides, options);
+            if constexpr (std::is_base_of_v<at::TensorIteratorBase, Op>) Op::set_output_raw_strided(index, sizes, strides, options);
+        }
+
+        const at::Tensor& maybe_get_output(int64_t) override { return output; }
+
+        at::Tensor& output;
+    };
+
+    // torchgen's check_inplace
+    struct Inplace final : Op {
+        explicit Inplace(at::Tensor& self) : output(self) {}
+
+        void set_output_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
+        {
+            set_output_raw_strided(index, sizes, strides, options);
+        }
+
+        void set_output_raw_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
+        {
+            TORCH_CHECK(options.dtype() == output.dtype(), "Bad in-place call: input tensor dtype ", output.dtype(), " and output tensor dtype ",
+                options.dtype(), " should match");
+            TORCH_CHECK(options.device() == output.device(), "Bad in-place call: input tensor device ", output.device(), " and output tensor device ",
+                options.device(), " should match");
+            TORCH_CHECK(sizes == output.sizes(), "Bad in-place call: input tensor size ", output.sizes(), " and output tensor size ", sizes, " should match");
+            if constexpr (std::is_base_of_v<at::TensorIteratorBase, Op>) Op::set_output_raw_strided(index, sizes, strides, options);
+        }
+
+        const at::Tensor& maybe_get_output(int64_t) override { return output; }
+
+        at::Tensor& output;
+    };
+
+    static at::Tensor functional(schema_arg_t<First> first, schema_arg_t<Rest>... rest)
+    {
+        Functional op;
+        op.meta(meta_arg(first), meta_arg(rest)...);
+        op.impl(meta_arg(first), meta_arg(rest)..., op.output);
+        return std::move(op.output);
     }
 
-private:
-    const at::Tensor* previous_;
-    static const at::Tensor*& slot() { thread_local const at::Tensor* target = nullptr; return target; }
+    static at::Tensor& out(schema_arg_t<First> first, schema_arg_t<Rest>... rest, at::Tensor& output)
+    {
+        Out op(output);
+        op.meta(meta_arg(first), meta_arg(rest)...);
+        op.impl(meta_arg(first), meta_arg(rest)..., output);
+        return output;
+    }
+
+    static at::Tensor& inplace(at::Tensor& self, schema_arg_t<Rest>... rest)
+        requires std::is_same_v<First, const at::Tensor&>
+    {
+        Inplace op(self);
+        op.meta(self, meta_arg(rest)...);
+        op.impl(self, meta_arg(rest)..., self);
+        return self;
+    }
 };
 
-inline at::Tensor& fill_out(at::Tensor& out, const std::function<at::Tensor()>& compute)
+template <typename T>
+struct output_count : std::integral_constant<size_t, 1> {};
+template <typename... T>
+struct output_count<std::tuple<T...>> : std::integral_constant<size_t, sizeof...(T)> {};
+
+template <size_t>
+using out_ref = at::Tensor&;
+
+// torchgen's device check
+template <typename... Args>
+void check_same_device(const Args&... args)
 {
-    at::Tensor res;
-    {
-        OutputTarget target(out);
-        res = compute();
-    }
-    return fill_out(out, res);
+    std::optional<c10::Device> common;
+    auto check = [&](const auto& arg) {
+        using T = std::remove_cvref_t<decltype(arg)>;
+        if constexpr (std::is_same_v<T, at::Tensor> || std::is_same_v<T, std::optional<at::Tensor>> || std::is_same_v<T, at::TensorList>) {
+            c10::impl::check_and_update_common_device(common, arg, "torchvulkan", "");
+        }
+    };
+    (check(args), ...);
 }
 
-inline at::Tensor& fill_exact_out(at::Tensor& out, const std::function<at::Tensor()>& compute)
+template <typename T>
+const T& kernel_arg(const T& arg, at::ScalarType)
 {
-    at::Tensor res;
-    {
-        OutputTarget target(out);
-        res = compute();
-    }
-    return fill_exact_out(out, res);
+    return arg;
 }
 
-inline at::Tensor& copy_inplace_result(at::Tensor& self, const std::function<at::Tensor()>& compute)
-{
-    at::Tensor result;
+inline std::optional<at::ScalarType> kernel_arg(const std::optional<at::ScalarType>&, at::ScalarType out) { return out; }
+
+// torchgen's wrapper around a function: meta() checks the arguments and lays out the outputs, then `kernel` runs
+//   using Nearest2dOp = StructuredKernel<&upsample_nearest2d_vulkan, at::meta::structured_upsample_nearest2d>;
+//   m.impl("upsample_nearest2d.out", &Nearest2dOp::out);
+template <auto kernel, typename Meta, typename Fn = decltype(kernel)>
+struct StructuredKernel;
+
+template <auto kernel, typename Meta, typename Result, typename... Args>
+struct StructuredKernelBase {
+    static constexpr size_t N = output_count<Result>::value;
+
+    struct Out final : Meta {
+        explicit Out(std::array<at::Tensor*, N> outs) : outputs(outs) {}
+
+        void set_output_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
+        {
+            set_output_raw_strided(index, sizes, strides, options);
+        }
+
+        void set_output_raw_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
+        {
+            resize_structured_out(*outputs[index], sizes, strides, options);
+            if constexpr (std::is_base_of_v<at::TensorIteratorBase, Meta>) Meta::set_output_raw_strided(index, sizes, strides, options);
+        }
+
+        const at::Tensor& maybe_get_output(int64_t index) override { return *outputs[index]; }
+
+        std::array<at::Tensor*, N> outputs;
+    };
+
+    // meta() may take a reference to an output before it sets the shape (bmm), so they are made eagerly
+    struct Functional final : Meta {
+        void set_output_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
+        {
+            set_output_raw_strided(index, sizes, strides, options);
+        }
+
+        void set_output_raw_strided(int64_t index, at::IntArrayRef sizes, at::IntArrayRef strides, at::TensorOptions options) override
+        {
+            outputs[index] = strides.empty() ? at::detail::empty_meta(sizes, options) : at::detail::empty_strided_meta(sizes, strides, options);
+            if constexpr (std::is_base_of_v<at::TensorIteratorBase, Meta>) Meta::set_output_raw_strided(index, sizes, strides, options);
+        }
+
+        const at::Tensor& maybe_get_output(int64_t index) override { return outputs[index]; }
+
+        std::array<at::Tensor, N> outputs;
+    };
+
+    static void check_devices(const Args&... args)
     {
-        OutputTarget target(self);
-        result = compute();
+        if constexpr (!std::is_base_of_v<at::TensorIteratorBase, Meta>) check_same_device(args...);
     }
-    return copy_inplace_result(self, result);
-}
+
+    static void copy_result(at::Tensor& out, const at::Tensor& result)
+    {
+        if (!result.defined() || result.is_same(out)) return;
+        TORCH_CHECK(at::canCast(result.scalar_type(), out.scalar_type()), "result type ", result.scalar_type(), " can't be cast to the desired output type ",
+            out.scalar_type());
+        out.copy_(result);
+    }
+
+    template <typename Seq>
+    struct Variant;
+
+    template <size_t... I>
+    struct Variant<std::index_sequence<I...>> {
+        static Result functional(Args... args)
+        {
+            check_devices(args...);
+            Functional op;
+            op.meta(meta_arg(args)...);
+            return kernel(kernel_arg(args, op.outputs[0].scalar_type())...);
+        }
+
+        static auto out(Args... args, out_ref<I>... outs) -> std::conditional_t<N == 1, at::Tensor&, std::tuple<out_ref<I>...>>
+        {
+            check_devices(args...);
+            Out op({&outs...});
+            op.meta(meta_arg(args)...);
+            Result result = kernel(kernel_arg(args, op.outputs[0]->scalar_type())...);
+            if constexpr (N == 1) {
+                (copy_result(outs, result), ...);
+                return (outs, ...);
+            } else {
+                (copy_result(outs, std::get<I>(result)), ...);
+                return std::forward_as_tuple(outs...);
+            }
+        }
+    };
+};
+
+template <auto kernel, typename Meta, typename Result, typename... Args>
+struct StructuredWriter {
+    static constexpr size_t N = output_count<std::remove_cvref_t<Result>>::value;
+    using Out = typename StructuredKernelBase<kernel, Meta, std::remove_cvref_t<Result>, Args...>::Out;
+
+    template <size_t... I, size_t... O>
+    static Result run(std::tuple<Args&&...> args, std::index_sequence<I...>, std::index_sequence<O...>)
+    {
+        if constexpr (!std::is_base_of_v<at::TensorIteratorBase, Meta>) check_same_device(std::get<I>(args)...);
+        Out op({&std::get<sizeof...(I) + O>(args)...});
+        op.meta(meta_arg(std::get<I>(args))...);
+        return std::apply(kernel, args);
+    }
+
+    static Result out(Args... args)
+    {
+        return run(std::forward_as_tuple(std::forward<Args>(args)...), std::make_index_sequence<sizeof...(Args) - N>(), std::make_index_sequence<N>());
+    }
+};
+
+template <typename T>
+inline constexpr bool writes_outputs = std::is_lvalue_reference_v<T>;
+template <typename... T>
+inline constexpr bool writes_outputs<std::tuple<T...>> = (std::is_lvalue_reference_v<T> && ...);
+
+template <auto kernel, typename Meta, typename Result, typename... Args>
+struct StructuredKernel<kernel, Meta, Result (*)(Args...)>
+    : std::conditional_t<writes_outputs<Result>, StructuredWriter<kernel, Meta, Result, Args...>,
+          typename StructuredKernelBase<kernel, Meta, Result, Args...>::template Variant<std::make_index_sequence<output_count<Result>::value>>> {};
 
 // integer reductions accumulate in int64 to avoid overflow
 inline c10::ScalarType reduce_compute_dtype(const at::Tensor& self, c10::optional<at::ScalarType> dtype)
@@ -561,6 +936,10 @@ inline at::Tensor nonzero_mask(const at::Tensor& t)
     return at::isFloatingType(t.scalar_type()) ? t.to(at::kBool) : at::ne(t, 0);
 }
 
+constexpr uint32_t SIMD_KERNEL = 0;
+constexpr uint32_t COOP_KERNEL = 1;
+constexpr uint32_t DOT2_KERNEL = 2;
+
 // the subgroup sizes a kernel can be pinned to: a tuner axis
 inline std::vector<uint32_t> subgroup_size_options(const DeviceContext* device)
 {
@@ -597,9 +976,47 @@ struct CoopTiling {
     uint32_t shared = 1;
 };
 
+inline CoopTiling coop_tiling(const TuneConfig& config, uint32_t block, uint32_t shared = 1)
+{
+    return CoopTiling{block, config["warps_m"], config["warps_n"], config["frags_m"], config["frags_n"], config["bk"], config["subgroup"], shared};
+}
+
 inline uint32_t coop_tile_m(const CoopTiling& t) { return t.block * t.warps_m * t.frags_m; }
 inline uint32_t coop_tile_n(const CoopTiling& t) { return t.block * t.warps_n * t.frags_n; }
-inline uint32_t coop_threads(const CoopTiling& t) { return t.warps_m * t.warps_n * t.subgroup; }
+inline uint32_t coop_subgroups(const CoopTiling& t) { return t.warps_m * t.warps_n; }
+inline uint32_t coop_threads(const CoopTiling& t) { return coop_subgroups(t) * t.subgroup; }
+
+inline kernels::GemmTile coop_tile_spec(const CoopTiling& t)
+{
+    return kernels::GemmTile{
+        .WORKGROUP_SIZE = coop_threads(t),
+        .SUBGROUP_SIZE = t.subgroup,
+        .WARPS_M = t.warps_m,
+        .WARPS_N = t.warps_n,
+        .WARP_FRAGS_M = t.frags_m,
+        .WARP_FRAGS_N = t.frags_n,
+        .BK = t.bk,
+        .BLOCK_SIZE = t.block,
+        .USE_SHARED_MEMORY = t.shared,
+    };
+}
+
+// the shared memory of a kernel built on helpers/gemm_coop.slang: must match Shared<T> and EpilogueShared there
+inline uint64_t coop_shared_bytes(const CoopTiling& t, bool a_transposed, bool b_transposed, uint64_t pad, at::ScalarType dtype, at::ScalarType accumulate)
+{
+    uint64_t tile_m = coop_tile_m(t), tile_n = coop_tile_n(t), bk = t.bk;
+    uint64_t stage_a = a_transposed ? bk * (tile_m + pad) : tile_m * (bk + pad);
+    uint64_t stage_b = b_transposed ? tile_n * (bk + pad) : bk * (tile_n + pad);
+    uint64_t staged = t.shared ? 2 * (stage_a + stage_b) : tile_m * bk + bk * tile_n;
+    uint64_t epilogue = uint64_t(coop_subgroups(t)) * t.block * t.block;
+    return c10::elementSize(dtype) * staged + c10::elementSize(accumulate) * epilogue;
+}
+
+inline bool coop_tile_fits(const DeviceContext* device, const CoopTiling& t, uint64_t max_m, uint64_t max_n)
+{
+    if (coop_subgroups(t) > 8 || !fits_workgroup_size(device, coop_threads(t), t.subgroup)) return false;
+    return coop_tile_m(t) <= std::max<uint64_t>(2 * max_m, t.block) && coop_tile_n(t) <= std::max<uint64_t>(2 * max_n, t.block);
+}
 
 inline bool is_dtype_float(at::ScalarType dtype)
 {

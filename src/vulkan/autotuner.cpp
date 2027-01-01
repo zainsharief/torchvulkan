@@ -18,6 +18,9 @@
 
 namespace {
 
+// bump it when a stored config's values change meaning
+constexpr uint64_t TUNE_SCHEMA_VERSION = 2;
+
 // spaces up to this size try every config; larger ones descend from a spread of samples
 constexpr size_t EXHAUSTIVE_LIMIT = 32;
 constexpr size_t SEARCH_SAMPLES = 16;
@@ -32,6 +35,8 @@ constexpr double FULL_TIMING_FACTOR = 4.0;
 // a kernel still over HOPELESS_FACTOR after this many configs is abandoned; also the compile batch size
 constexpr size_t HOPELESS_AFTER = 4;
 constexpr double HOPELESS_FACTOR = 8.0;
+// a kernel whose samples all stay over this far behind another kernel's best isn't searched further
+constexpr double DESCENT_FACTOR = 3.0;
 // a kernel whose first config probes this far over the best is skipped
 constexpr double KERNEL_DROP_FACTOR = 20.0;
 // enough workgroups to fill a large GPU, few enough that an emulated kernel can't run for seconds
@@ -68,16 +73,59 @@ std::string describe(const TuneSpace& space, const TuneConfig& config)
     return text.str();
 }
 
-bool in_space(const TuneSpace& space, const TuneConfig& config)
+uint64_t fnv(uint64_t hash, const void* data, size_t size)
 {
-    if (config.values.size() != space.params.size()) return false;
-    for (size_t i = 0; i < config.values.size(); i++) {
-        const std::vector<uint32_t>& options = space.params[i].options;
-        if (std::find(options.begin(), options.end(), config.values[i]) == options.end()) return false;
-    }
-    return !space.valid || space.valid(config);
+    for (size_t i = 0; i < size; i++) hash = (hash ^ static_cast<const uint8_t*>(data)[i]) * 0x100000001b3ull;
+    return hash;
 }
 
+} // namespace
+
+uint32_t TuneConfig::operator[](std::string_view name) const
+{
+    TORCH_INTERNAL_ASSERT(names && names->size() == values.size(), "torchvulkan [ERROR]: a tuning config without its param names.");
+    for (size_t i = 0; i < values.size(); i++) {
+        if ((*names)[i] == name) return values[i];
+    }
+    TORCH_INTERNAL_ASSERT(false, "torchvulkan [ERROR]: no tuning param named ", name, ".");
+    return 0;
+}
+
+TuneKey& TuneKey::add(std::string_view name, uint64_t value)
+{
+    id_ = fnv(id_, name.data(), name.size());
+    id_ = fnv(id_, "=", 1);
+    id_ = fnv(id_, &value, sizeof(value));
+    return *this;
+}
+
+std::optional<size_t> TuneSpace::kernel_param() const
+{
+    for (size_t i = 0; i < params.size(); i++) {
+        if (params[i].name == "kernel") return i;
+    }
+    return std::nullopt;
+}
+
+std::shared_ptr<const std::vector<std::string>> TuneSpace::names() const
+{
+    auto names = std::make_shared<std::vector<std::string>>();
+    for (const TuneParam& p : params) names->push_back(p.name);
+    return names;
+}
+
+bool TuneSpace::admits(const TuneConfig& config) const
+{
+    if (config.values.size() != params.size()) return false;
+    std::optional<size_t> kernel = kernel_param();
+    for (size_t i = 0; i < config.values.size(); i++) {
+        const TuneParam& p = params[i];
+        if (std::find(p.options.begin(), p.options.end(), config.values[i]) == p.options.end()) return false;
+        if (kernel && !p.kernels.empty() && config.values[i] != p.options.front() &&
+            std::find(p.kernels.begin(), p.kernels.end(), config.values[*kernel]) == p.kernels.end())
+            return false;
+    }
+    return !valid || valid(config);
 }
 
 Autotuner::Autotuner(DeviceContext* device)
@@ -100,11 +148,12 @@ std::vector<TuneConfig> TuneSpace::configs() const
     std::vector<size_t> index(params.size(), 0);
     TuneConfig config;
     config.values.resize(params.size());
+    config.names = names();
 
     while (true)
     {
         for (size_t i = 0; i < params.size(); i++) config.values[i] = params[i].options[index[i]];
-        if (!valid || valid(config)) result.push_back(config);
+        if (admits(config)) result.push_back(config);
 
         size_t i = params.size();
         while (i > 0 && ++index[i - 1] == params[i - 1].options.size()) index[--i] = 0;
@@ -112,19 +161,19 @@ std::vector<TuneConfig> TuneSpace::configs() const
     }
 }
 
-const TuneConfig& Autotuner::select(
-    ShaderKey shader,
-    uint64_t tuned_id,
-    const TuneSpace& space,
-    const std::function<TuneDispatch(const TuneConfig&)>& build)
+const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, MakeSpace make_space, BuildDispatch build)
 {
     const uint32_t binary = device->shader_manager->resolveBinary(shader);
-    const std::pair<uint32_t, uint64_t> key{binary, tuned_id};
+    const std::pair<uint32_t, uint64_t> key{binary, tuned.id()};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = results_.find(key);
         if (it != results_.end()) return it->second;
     }
+
+    TuneSpace space = make_space();
+    uint64_t tuned_id = fnv(tuned.id(), &TUNE_SCHEMA_VERSION, sizeof(TUNE_SCHEMA_VERSION));
+    for (const TuneParam& p : space.params) tuned_id = fnv(tuned_id, p.name.data(), p.name.size() + 1);
 
     const uint64_t hash = torchvulkan::SHADER_BINARIES[binary].hash;
     TuneConfig cached;
@@ -132,9 +181,13 @@ const TuneConfig& Autotuner::select(
         std::lock_guard<std::mutex> lock(mutex_);
         if (!loaded_) load();
         auto stored = stored_.find({hash, tuned_id});
-        if (stored != stored_.end() && in_space(space, stored->second)) {
-            if (stored->second.ns > 0 || !device->shader_manager->supportsTimestamps()) return results_.emplace(key, stored->second).first->second;
-            cached = stored->second;
+        if (stored != stored_.end()) {
+            TuneConfig config = stored->second;
+            config.names = space.names();
+            if (space.admits(config)) {
+                if (config.ns > 0 || !device->shader_manager->supportsTimestamps()) return results_.emplace(key, std::move(config)).first->second;
+                cached = std::move(config);
+            }
         }
     }
 
@@ -203,7 +256,7 @@ void Autotuner::save(uint64_t hash, uint64_t tuned_id, const TuneConfig& config)
     std::ofstream(path_, std::ios::app) << line.str() << std::flush;
 }
 
-void Autotuner::compile(const std::vector<TuneConfig>& configs, const std::function<TuneDispatch(const TuneConfig&)>& build)
+void Autotuner::compile(const std::vector<TuneConfig>& configs, BuildDispatch build)
 {
     if (configs.size() <= 1 || threads_ <= 1) return; // compiled on first use
 
@@ -226,7 +279,7 @@ void Autotuner::compile(const std::vector<TuneConfig>& configs, const std::funct
     auto work = [&]() {
         for (size_t i; (i = next++) < pipelines.size();) {
             try {
-                device->shader_manager->prepare(pipelines[i].key, pipelines[i].subgroup, pipelines[i].spd.build());
+                device->shader_manager->prepare(pipelines[i].key, pipelines[i].subgroup, pipelines[i].spd);
             } catch (...) {
                 // fails again when timed, and is skipped there
             }
@@ -243,12 +296,10 @@ double Autotuner::first_look(const TuneDispatch& d)
 {
     TuneDispatch first = d;
     double share = shrink_to_probe(first, FIRST_LOOK_WORKGROUPS);
-    return device->shader_manager->getTimestamp(
-        first.key, first.subgroupSize, first.spd.build(), first.pcs.build(), first.read, first.write, first.groupX, first.groupY, first.groupZ, 1
-    ) / share;
+    return device->shader_manager->getTimestamp(first.key, first.subgroupSize, first.spd, first.pcs, first.groupX, first.groupY, first.groupZ, 1) / share;
 }
 
-TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDispatch(const TuneConfig&)>& build)
+TuneConfig Autotuner::fastest(const TuneSpace& space, BuildDispatch build)
 {
     const std::vector<TuneConfig> configs = space.configs();
     if (configs.empty()) return {};
@@ -266,9 +317,7 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDi
     std::exception_ptr first_error;
 
     auto span_of = [&](const TuneDispatch& d, uint32_t runs) {
-        return device->shader_manager->getTimestamp(
-            d.key, d.subgroupSize, d.spd.build(), d.pcs.build(), d.read, d.write, d.groupX, d.groupY, d.groupZ, runs
-        );
+        return device->shader_manager->getTimestamp(d.key, d.subgroupSize, d.spd, d.pcs, d.groupX, d.groupY, d.groupZ, runs);
     };
 
     auto time_of = [&](const TuneConfig& c, bool probe) {
@@ -362,7 +411,7 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDi
             for (const TuneConfig& c : batch) consider(c);
             if (hopeless() || over_budget()) return std::pair{best, best_own};
         }
-        if (own.size() <= EXHAUSTIVE_LIMIT) return std::pair{best, best_own};
+        if (own.size() <= EXHAUSTIVE_LIMIT || best_own > DESCENT_FACTOR * best_time) return std::pair{best, best_own};
 
         // coordinate descent: try every option of one param at a time, keep the fastest, until a pass finds nothing faster
         bool improved = !best.empty();
@@ -376,7 +425,7 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDi
                 {
                     TuneConfig candidate = best;
                     candidate.values[i] = option;
-                    if (!considered.count(candidate.values) && in_space(part, candidate)) candidates.push_back(candidate);
+                    if (!considered.count(candidate.values) && part.admits(candidate)) candidates.push_back(candidate);
                 }
                 compile_new(candidates);
                 for (const TuneConfig& c : candidates) if (consider(c)) improved = true;
@@ -388,11 +437,12 @@ TuneConfig Autotuner::fastest(const TuneSpace& space, const std::function<TuneDi
     // kernels' params don't connect, so a descent can't cross kernels: search each separately
     struct Part { TuneSpace space; uint32_t kernel; double probe; };
     std::vector<Part> parts;
-    if (!space.kernel_param) parts.push_back({space, 0, 0.0});
+    std::optional<size_t> kernel_param = space.kernel_param();
+    if (!kernel_param) parts.push_back({space, 0, 0.0});
     else {
-        for (uint32_t kernel : space.params[*space.kernel_param].options) {
+        for (uint32_t kernel : space.params[*kernel_param].options) {
             TuneSpace part = space;
-            part.params[*space.kernel_param].options = {kernel};
+            part.params[*kernel_param].options = {kernel};
             if (!part.configs().empty()) parts.push_back({part, kernel, 0.0});
         }
     }

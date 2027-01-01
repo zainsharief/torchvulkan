@@ -86,8 +86,9 @@ happens on certain hardware, say which. If CI can't run that hardware, explain h
 
 CI builds and tests on Ubuntu and Windows (Mesa lavapipe, a CPU Vulkan driver) and on macOS (Apple GPU through
 MoltenVK), across three Python versions. It also runs with every dtype emulated, under the validation layers
-with synchronization checks, and under ASan and UBSan. Every job must pass. CI from first-time contributors
-waits for a maintainer to approve it.
+with synchronization checks, and under ASan and UBSan. The C++ builds with `-Wall -Wextra -Werror`, and the lines
+a change touches must follow `.clang-format` (`git clang-format main` formats them). Every job must pass. CI from
+first-time contributors waits for a maintainer to approve it.
 
 lavapipe is strict about what it executes. A kernel that passes on your GPU and fails there usually has a real
 bug, such as a barrier that only some subgroups reach, or a load that runs past a buffer in a branch that's never
@@ -100,10 +101,17 @@ Match the code around your change. In particular:
 
 **Host code (C++20, `src/`)**
 
-- Ops live in `src/api/ops/<area>.cpp` as plain functions that call `dispatch_<op>_shader` helpers. No C++
-  templates or code generation for kernels. Shared helpers go in `src/api/ops/helpers.h`.
-- Write outputs through the existing helpers (`get_output_address`, `OutputTarget`, `resize_output`) so
-  copy-on-write, in-place and `out=` behave correctly.
+- Ops live in `src/api/ops/<area>.cpp` as plain functions. No C++ templates or code generation for kernels. Shared
+  helpers go in `src/api/ops/helpers.h`.
+- Dispatch a kernel by filling its generated `kernels::<Kernel>::Spec` and `kernels::<Kernel>::Push` structs. Leaving
+  out a constant the kernel reads doesn't compile.
+- Bind tensors through `Bindings` (`io.read(t)`, `io.write(t)`), which tracks what the dispatch reads and writes and
+  handles copy-on-write. Never push a raw address.
+- Elementwise ops register `Structured<at::native::structured_<op>_out>` and a `DispatchStub` kernel that calls
+  `run_elementwise` (see `binary.cpp`). Other structured ops register `StructuredKernel` (see `upsample.cpp`). Both run
+  PyTorch's own argument checks, so don't repeat them. An op that isn't structured writes its `out=` with `fill_out`.
+- If PyTorch's composite for an op already works on the device, don't register the op.
+- Name tuning params and read them by name (`config["bk"]`). List the kernels that read a param if not all do.
 - Don't register a `CompositeImplicitAutograd` op at `PrivateUse1`: it breaks autograd.
 - torchvulkan builds against one PyTorch minor version (see `pyproject.toml`). Don't widen the pin.
 
@@ -114,8 +122,8 @@ Match the code around your change. In particular:
 - Write a kernel once over `ITorchVulkan`. No preprocessor defines and no per-dtype copies.
 - Pass buffers as plain `uint64_t` addresses. Pointer-typed push constants don't compile on every driver.
 - Put 8-byte push-constant members before 4-byte ones.
-- Op-specific specialization constants start at ID 24 (`SpecializationBuilder::at`). Check that the IDs don't
-  collide with those of the helpers your kernel imports.
+- Op-specific specialization constants start at ID 24. Check that the IDs don't collide with those of the helpers
+  your kernel imports.
 - Every subgroup in a workgroup must reach the same barriers. Don't size `groupshared` arrays with a
   specialization constant.
 - Avoid names reserved in Metal Shading Language (for example `thread`): they break pipeline creation on macOS.

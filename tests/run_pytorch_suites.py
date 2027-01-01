@@ -10,7 +10,7 @@ torch's commit.
     python tests/run_pytorch_suites.py fetch
     python tests/run_pytorch_suites.py list [FILE ...]
     python tests/run_pytorch_suites.py run [FILE ...] [--no-strict] [--timeout S] [-- PYTEST_ARGS]
-    python tests/run_pytorch_suites.py summary
+    python tests/run_pytorch_suites.py summary [--check]
 
 PyTorch's tests need pytest, expecttest, hypothesis, pyyaml and numpy.
 
@@ -24,7 +24,9 @@ Failures are then rerun on the CPU: those that fail there too are counted as
 "fails on CPU too", not as vulkan bugs. CPU fallbacks in a dtype the device
 can't compute in (probed into <out>/device.json) are "unsupported dtype", and
 failures in EXPECTED are "expected". `summary` writes <out>/summary.md and
-<out>/failures.txt.
+<out>/failures.txt; with --check it exits 1 when a test failed, crashed or timed
+out, a file failed before running a test, or no test passed (CPU fallbacks don't
+count).
 """
 
 import argparse
@@ -585,6 +587,7 @@ def summary(args):
         if errors:
             lines += ["## Files that failed before running a test", ""]
             lines += [f"- {f} (pytest exit {c}; see its .log)" for f, c in sorted(errors.items())] + [""]
+            failures += [f"{f}  [collection error] pytest exit {c}" for f, c in sorted(errors.items())]
     if expected:
         lines += ["## Expected failures (tests)", ""] + [f"- {n} {r}" for r, n in expected.most_common()] + [""]
     if fallbacks:
@@ -597,6 +600,10 @@ def summary(args):
     (args.out / "failures.txt").write_text("\n".join(sorted(failures)) + "\n", encoding="utf-8")
     print("\n".join(lines[:len(rows) + 9]))
     print(f"\n{args.out / 'summary.md'}, {args.out / 'failures.txt'}")
+    if args.check and not total["passed"]:
+        sys.exit("no test passed: did `run` select any?")
+    if args.check and failures:
+        sys.exit(f"{len(failures)} vulkan failures:\n" + "\n".join(sorted(failures)[:50]))
 
 
 def list_files(args):
@@ -630,6 +637,7 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("pytorch-test-results"), help="results directory")
     parser.add_argument("--timeout", type=float, default=600, help="seconds before a test counts as hung")
     parser.add_argument("--no-strict", dest="strict", action="store_false", help="allow CPU fallbacks")
+    parser.add_argument("--check", action="store_true", help="summary: exit 1 on any vulkan failure, or if no test passed")
     args = parser.parse_args(argv)
     args.pytest_args = pytest_args
     args.out = args.out.resolve()

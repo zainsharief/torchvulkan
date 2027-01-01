@@ -76,7 +76,8 @@ def main(args):
 
         for name, source, function, spec_args, aten in kernel_variants(kernel, args.src):
             coop_dims = ['COOP_DIMS', *map(str, kernel.coop_dims)] if kernel.coop_dims is not None else []
-            cmake.append('torchvulkan_add_shader(' + ' '.join([name, cmake_quote(source), function, *coop_dims, 'SPECIALIZE', *spec_args]) + ')')
+            capabilities = ['CAPABILITIES', kernel.capabilities] if kernel.capabilities is not None else []
+            cmake.append('torchvulkan_add_shader(' + ' '.join([name, cmake_quote(source), function, *coop_dims, *capabilities, 'SPECIALIZE', *spec_args]) + ')')
             variants.append({'name': name, 'kernel': kernel.name, 'aten': aten})
 
     write_if_changed(args.out / 'variants.cmake', '\n'.join(cmake) + '\n')

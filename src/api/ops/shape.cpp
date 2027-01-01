@@ -1,4 +1,14 @@
 #include <torch/extension.h>
+#include <ATen/ops/replication_pad1d_backward_meta.h>
+#include <ATen/ops/reflection_pad3d_backward_meta.h>
+#include <ATen/ops/reflection_pad1d_backward_meta.h>
+#include <ATen/ops/replication_pad3d_meta.h>
+#include <ATen/ops/replication_pad2d_meta.h>
+#include <ATen/ops/replication_pad1d_meta.h>
+#include <ATen/ops/reflection_pad3d_meta.h>
+#include <ATen/ops/reflection_pad1d_meta.h>
+#include <ATen/ops/tril_meta.h>
+#include <ATen/ops/triu_meta.h>
 #include <ATen/WrapDimUtils.h>
 #include <algorithm>
 #include <vector>
@@ -34,7 +44,6 @@ at::Tensor flip_vulkan(const at::Tensor& self, at::IntArrayRef dims)
 
 at::Tensor triangle(const at::Tensor& self, int64_t diagonal, bool lower)
 {
-    TORCH_CHECK(self.dim() >= 2, lower ? "tril" : "triu", ": input tensor must have at least 2 dimensions");
     int64_t rows = self.size(-2), cols = self.size(-1);
     at::Tensor r = at::arange(rows, self.options().dtype(at::kLong)).view({rows, 1});
     at::Tensor c = at::arange(cols, self.options().dtype(at::kLong)).view({1, cols});
@@ -43,15 +52,9 @@ at::Tensor triangle(const at::Tensor& self, int64_t diagonal, bool lower)
     return at::where(keep, self, at::zeros({}, self.options()));
 }
 
-at::Tensor& tril_out_vulkan(const at::Tensor& self, int64_t diagonal, at::Tensor& out)
-{
-    return fill_out(out, triangle(self, diagonal, true));
-}
+at::Tensor tril_vulkan(const at::Tensor& self, int64_t diagonal) { return triangle(self, diagonal, true); }
 
-at::Tensor& triu_out_vulkan(const at::Tensor& self, int64_t diagonal, at::Tensor& out)
-{
-    return fill_out(out, triangle(self, diagonal, false));
-}
+at::Tensor triu_vulkan(const at::Tensor& self, int64_t diagonal) { return triangle(self, diagonal, false); }
 
 std::vector<int64_t> pad_source(int64_t input, int64_t before, int64_t after, bool reflect)
 {
@@ -70,31 +73,8 @@ std::vector<int64_t> pad_source(int64_t input, int64_t before, int64_t after, bo
     return source;
 }
 
-void check_pad(const at::Tensor& self, at::IntArrayRef padding, int64_t dims, bool reflect, const char* name)
+at::Tensor pad_forward(const at::Tensor& self, at::IntArrayRef padding, int64_t dims, bool reflect)
 {
-    TORCH_CHECK(static_cast<int64_t>(padding.size()) == 2 * dims, name, ": padding size is expected to be ", 2 * dims, ", but got: ", padding.size());
-    // only the batch dimension (of a batched input) may be empty
-    bool nonzero_rest = true;
-    for (int64_t d = self.dim() == dims + 2 ? 1 : 0; d < self.dim(); d++) nonzero_rest = nonzero_rest && self.size(d) != 0;
-    TORCH_CHECK((self.dim() == dims + 1 || self.dim() == dims + 2) && nonzero_rest, "Expected ", dims + 1, "D or ", dims + 2,
-        "D (batch mode) tensor with possibly 0 batch size and other non-zero dimensions for input, but got: ", self.sizes()
-    );
-    for (int64_t k = 0; k < dims; k++) {
-        int64_t d = self.dim() - 1 - k;
-        int64_t input = self.size(d);
-        int64_t before = padding[2 * k], after = padding[2 * k + 1];
-        if (reflect) {
-            TORCH_CHECK(before < input && after < input, "Argument #4: Padding size should be less than the corresponding input dimension, but got: padding (",
-                before, ", ", after, ") at dimension ", d, " of input ", self.sizes()
-            );
-        }
-        TORCH_CHECK(input + before + after >= 1, name, ": input (", self.sizes(), ") is too small. Calculated output size ", input + before + after, " is too small");
-    }
-}
-
-at::Tensor pad_forward(const at::Tensor& self, at::IntArrayRef padding, int64_t dims, bool reflect, const char* name)
-{
-    check_pad(self, padding, dims, reflect, name);
     at::Tensor result = self;
     for (int64_t k = 0; k < dims; k++) {
         int64_t d = self.dim() - 1 - k;
@@ -120,20 +100,27 @@ at::Tensor pad_backward(const at::Tensor& grad_output, const at::Tensor& self, a
 }
 
 // functional variants, so the result keeps the input's memory format (torch's wrapper allocates a contiguous out)
-at::Tensor reflection_pad1d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 1, true, "reflection_pad1d"); }
-at::Tensor reflection_pad3d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 3, true, "reflection_pad3d"); }
-at::Tensor replication_pad1d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 1, false, "replication_pad1d"); }
-at::Tensor replication_pad2d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 2, false, "replication_pad2d"); }
-at::Tensor replication_pad3d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 3, false, "replication_pad3d"); }
+at::Tensor reflection_pad1d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 1, true); }
+at::Tensor reflection_pad3d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 3, true); }
+at::Tensor replication_pad1d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 1, false); }
+at::Tensor replication_pad2d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 2, false); }
+at::Tensor replication_pad3d_vulkan(const at::Tensor& self, at::IntArrayRef padding) { return pad_forward(self, padding, 3, false); }
 
-at::Tensor& reflection_pad1d_out_vulkan(const at::Tensor& self, at::IntArrayRef padding, at::Tensor& out)
-{
-    return fill_out(out, pad_forward(self, padding, 1, true, "reflection_pad1d"));
-}
-
+// torch's isn't structured, so its checks are made here
 at::Tensor reflection_pad2d_vulkan(const at::Tensor& self, at::IntArrayRef padding)
 {
-    return pad_forward(self, padding, 2, true, "reflection_pad2d");
+    TORCH_CHECK(padding.size() == 4, "padding size is expected to be 4, but got: ", padding.size());
+    // only the batch dimension of a batched input may be empty
+    bool valid = self.dim() == 3 || self.dim() == 4;
+    for (int64_t d = self.dim() == 4 ? 1 : 0; d < self.dim(); d++) valid = valid && self.size(d) != 0;
+    TORCH_CHECK(valid, "Expected 3D or 4D (batch mode) tensor with possibly 0 batch size and other non-zero dimensions for input, but got: ", self.sizes());
+    for (int64_t k = 0; k < 2; k++) {
+        int64_t input = self.size(-1 - k), before = padding[2 * k], after = padding[2 * k + 1];
+        TORCH_CHECK(before < input && after < input, "Padding size should be less than the corresponding input dimension, but got: padding (", before, ", ",
+            after, ") at dimension ", self.dim() - 1 - k, " of input ", self.sizes());
+        TORCH_CHECK(input + before + after >= 1, "input ", self.sizes(), " is too small. Calculated output size ", input + before + after, " is too small");
+    }
+    return pad_forward(self, padding, 2, true);
 }
 
 at::Tensor& reflection_pad2d_out_vulkan(const at::Tensor& self, at::IntArrayRef padding, at::Tensor& out)
@@ -141,34 +128,9 @@ at::Tensor& reflection_pad2d_out_vulkan(const at::Tensor& self, at::IntArrayRef 
     return fill_out(out, reflection_pad2d_vulkan(self, padding));
 }
 
-at::Tensor& reflection_pad3d_out_vulkan(const at::Tensor& self, at::IntArrayRef padding, at::Tensor& out)
-{
-    return fill_out(out, pad_forward(self, padding, 3, true, "reflection_pad3d"));
-}
-
-at::Tensor& replication_pad1d_out_vulkan(const at::Tensor& self, at::IntArrayRef padding, at::Tensor& out)
-{
-    return fill_out(out, pad_forward(self, padding, 1, false, "replication_pad1d"));
-}
-
-at::Tensor& replication_pad2d_out_vulkan(const at::Tensor& self, at::IntArrayRef padding, at::Tensor& out)
-{
-    return fill_out(out, pad_forward(self, padding, 2, false, "replication_pad2d"));
-}
-
-at::Tensor& replication_pad3d_out_vulkan(const at::Tensor& self, at::IntArrayRef padding, at::Tensor& out)
-{
-    return fill_out(out, pad_forward(self, padding, 3, false, "replication_pad3d"));
-}
-
 at::Tensor reflection_pad1d_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef padding) { return pad_backward(grad_output, self, padding, 1, true); }
 at::Tensor reflection_pad3d_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef padding) { return pad_backward(grad_output, self, padding, 3, true); }
 at::Tensor replication_pad1d_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef padding) { return pad_backward(grad_output, self, padding, 1, false); }
-
-at::Tensor& reflection_pad1d_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef padding, at::Tensor& grad_input)
-{
-    return fill_out(grad_input, pad_backward(grad_output, self, padding, 1, true));
-}
 
 at::Tensor reflection_pad2d_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef padding)
 {
@@ -178,16 +140,6 @@ at::Tensor reflection_pad2d_backward_vulkan(const at::Tensor& grad_output, const
 at::Tensor& reflection_pad2d_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef padding, at::Tensor& grad_input)
 {
     return fill_out(grad_input, reflection_pad2d_backward_vulkan(grad_output, self, padding));
-}
-
-at::Tensor& reflection_pad3d_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef padding, at::Tensor& grad_input)
-{
-    return fill_out(grad_input, pad_backward(grad_output, self, padding, 3, true));
-}
-
-at::Tensor& replication_pad1d_backward_out_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef padding, at::Tensor& grad_input)
-{
-    return fill_out(grad_input, pad_backward(grad_output, self, padding, 1, false));
 }
 
 at::Tensor replication_pad2d_backward_vulkan(const at::Tensor& grad_output, const at::Tensor& self, at::IntArrayRef padding)
@@ -262,32 +214,41 @@ at::Tensor& embedding_renorm_vulkan_(at::Tensor& self, const at::Tensor& indices
     return self;
 }
 
+using ReflectionPad1dOp = StructuredKernel<&reflection_pad1d_vulkan, at::meta::structured_reflection_pad1d>;
+using ReflectionPad3dOp = StructuredKernel<&reflection_pad3d_vulkan, at::meta::structured_reflection_pad3d>;
+using ReplicationPad1dOp = StructuredKernel<&replication_pad1d_vulkan, at::meta::structured_replication_pad1d>;
+using ReplicationPad2dOp = StructuredKernel<&replication_pad2d_vulkan, at::meta::structured_replication_pad2d>;
+using ReplicationPad3dOp = StructuredKernel<&replication_pad3d_vulkan, at::meta::structured_replication_pad3d>;
+using ReflectionPad1dBackwardOp = StructuredKernel<&reflection_pad1d_backward_vulkan, at::meta::structured_reflection_pad1d_backward>;
+using ReflectionPad3dBackwardOp = StructuredKernel<&reflection_pad3d_backward_vulkan, at::meta::structured_reflection_pad3d_backward>;
+using ReplicationPad1dBackwardOp = StructuredKernel<&replication_pad1d_backward_vulkan, at::meta::structured_replication_pad1d_backward>;
+
 } // namespace
 
 TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("flip", &flip_vulkan);
-    m.impl("tril.out", &tril_out_vulkan);
-    m.impl("triu.out", &triu_out_vulkan);
-    m.impl("reflection_pad1d.out", &reflection_pad1d_out_vulkan);
-    m.impl("reflection_pad1d", &reflection_pad1d_vulkan);
-    m.impl("reflection_pad3d", &reflection_pad3d_vulkan);
-    m.impl("replication_pad1d", &replication_pad1d_vulkan);
-    m.impl("replication_pad2d", &replication_pad2d_vulkan);
-    m.impl("replication_pad3d", &replication_pad3d_vulkan);
+    m.impl("tril.out", &StructuredKernel<&tril_vulkan, at::meta::structured_tril>::out);
+    m.impl("triu.out", &StructuredKernel<&triu_vulkan, at::meta::structured_triu>::out);
+    m.impl("reflection_pad1d.out", &ReflectionPad1dOp::out);
+    m.impl("reflection_pad1d", &ReflectionPad1dOp::functional);
+    m.impl("reflection_pad3d", &ReflectionPad3dOp::functional);
+    m.impl("replication_pad1d", &ReplicationPad1dOp::functional);
+    m.impl("replication_pad2d", &ReplicationPad2dOp::functional);
+    m.impl("replication_pad3d", &ReplicationPad3dOp::functional);
     m.impl("reflection_pad2d", &reflection_pad2d_vulkan);
     m.impl("reflection_pad2d.out", &reflection_pad2d_out_vulkan);
-    m.impl("reflection_pad3d.out", &reflection_pad3d_out_vulkan);
-    m.impl("replication_pad1d.out", &replication_pad1d_out_vulkan);
-    m.impl("replication_pad2d.out", &replication_pad2d_out_vulkan);
-    m.impl("replication_pad3d.out", &replication_pad3d_out_vulkan);
-    m.impl("reflection_pad1d_backward", &reflection_pad1d_backward_vulkan);
-    m.impl("reflection_pad1d_backward.grad_input", &reflection_pad1d_backward_out_vulkan);
-    m.impl("reflection_pad3d_backward", &reflection_pad3d_backward_vulkan);
-    m.impl("replication_pad1d_backward", &replication_pad1d_backward_vulkan);
+    m.impl("reflection_pad3d.out", &ReflectionPad3dOp::out);
+    m.impl("replication_pad1d.out", &ReplicationPad1dOp::out);
+    m.impl("replication_pad2d.out", &ReplicationPad2dOp::out);
+    m.impl("replication_pad3d.out", &ReplicationPad3dOp::out);
+    m.impl("reflection_pad1d_backward", &ReflectionPad1dBackwardOp::functional);
+    m.impl("reflection_pad1d_backward.grad_input", &ReflectionPad1dBackwardOp::out);
+    m.impl("reflection_pad3d_backward", &ReflectionPad3dBackwardOp::functional);
+    m.impl("replication_pad1d_backward", &ReplicationPad1dBackwardOp::functional);
     m.impl("reflection_pad2d_backward", &reflection_pad2d_backward_vulkan);
     m.impl("reflection_pad2d_backward.grad_input", &reflection_pad2d_backward_out_vulkan);
-    m.impl("reflection_pad3d_backward.grad_input", &reflection_pad3d_backward_out_vulkan);
-    m.impl("replication_pad1d_backward.grad_input", &replication_pad1d_backward_out_vulkan);
+    m.impl("reflection_pad3d_backward.grad_input", &ReflectionPad3dBackwardOp::out);
+    m.impl("replication_pad1d_backward.grad_input", &ReplicationPad1dBackwardOp::out);
     m.impl("replication_pad2d_backward", &replication_pad2d_backward_vulkan);
     m.impl("replication_pad2d_backward.grad_input", &replication_pad2d_backward_out_vulkan);
     m.impl("replication_pad3d_backward", &replication_pad3d_backward_vulkan);
