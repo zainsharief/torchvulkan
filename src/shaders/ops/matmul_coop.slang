@@ -7,6 +7,16 @@ import helpers.gemm_coop;
 // scripts/splice_coop_dims.py swaps this placeholder for BLOCK_K, as COOP_DIM for BLOCK_SIZE
 static const uint COOP_DIM_K = 1013;
 
+// 1 when no staged tile reaches past the operands, so the kernel compiles without its edge handling, whose registers
+// slow the main loop down
+[[vk::constant_id(24)]] const uint STAGES_IN_BOUNDS = 0;
+
+// 1 when the grid's x walks M and its y walks N. Workgroups start in x order, so the operand x walks is read again for every
+// step of y: it should be the smaller one, which the cache can hold
+[[vk::constant_id(25)]] const uint GRID_M_FIRST = 0;
+
+uint3 tileOf(uint3 group) { return GRID_M_FIRST == 1 ? group.yxz : group; }
+
 typealias FragmentAK<T : ICoopElement> =
     linalg::CoopMat<T, MemoryScope.Subgroup, COOP_DIM, COOP_DIM_K, linalg::CoopMatMatrixUse.MatrixA>;
 typealias FragmentBK<T : ICoopElement> =
@@ -61,183 +71,186 @@ CoopTile makeTile<Acc : ITorchVulkan>(uint3 wg, uint ti, CoopPushConstants<Acc> 
     return tile;
 }
 
-// slangc 2026.10.2 crashes on the splat constructor vector<BFloat16, N>(x)
-vector<T, VEC> zeroVector<T : ITorchVulkan, let VEC : int>()
+// Both operands are staged as 16-byte words of WORD elements, whatever T is: a thread moves 16 bytes per load and per shared-memory
+// store, and the fragments load their elements straight from the words.
+struct StagedWords<let WORD : int>
 {
-    vector<T, VEC> v;
-    [unroll] for (uint e = 0; e < VEC; ++e) v[e] = T.ext_zero();
-    return v;
+    static groupshared uint4 a[(USE_SHARED_MEMORY == 1 ? 2 : 1) * (A_TRANSPOSED == 1 ? BK * (SMEM_ROWS_A + PAD) : SMEM_ROWS_A * (BK + PAD)) / WORD];
+    static groupshared uint4 b[(USE_SHARED_MEMORY == 1 ? 2 : 1) * (B_TRANSPOSED == 1 ? SMEM_COLS_B * (BK + PAD) : BK * (SMEM_COLS_B + PAD)) / WORD];
 }
 
-// AMD's Windows compiler misreads loads through a T* bitcast to a wider pointer when T is 16-bit (#69), so the word
-// pointer comes straight from the address. idx must be a multiple of VEC.
-vector<T, VEC> loadWords<T : ITorchVulkan, let VEC : int>(uint64_t address, uint idx)
+// words in one shared-memory row without and with its padding, and in a whole tile
+uint rowWordsA<let WORD : int>() { return (A_TRANSPOSED == 1 ? SMEM_ROWS_A : BK) / WORD; }
+uint rowWordsB<let WORD : int>() { return (B_TRANSPOSED == 1 ? BK : SMEM_COLS_B) / WORD; }
+uint strideWordsA<let WORD : int>() { return ((A_TRANSPOSED == 1 ? SMEM_ROWS_A : BK) + PAD) / WORD; }
+uint strideWordsB<let WORD : int>() { return ((B_TRANSPOSED == 1 ? BK : SMEM_COLS_B) + PAD) / WORD; }
+uint wordsA<let WORD : int>() { return SMEM_ROWS_A * BK / WORD; }
+uint wordsB<let WORD : int>() { return SMEM_COLS_B * BK / WORD; }
+
+// 16 bytes from element idx on, in pieces of the operand's alignment (16, 8 or 4 bytes). AMD's Windows compiler misreads loads through a T* bitcast to a
+// wider pointer when T is 16-bit (#69), so the word pointer comes straight from the address. A plain load through it would
+// only promise 4-byte alignment, which NVIDIA's driver splits into four.
+uint4 loadWord<let WORD : int>(uint64_t address, uint idx, uint alignment)
 {
-    if (VEC * sizeof(T) == 16) return bit_cast<vector<T, VEC>>(((uint4*)address)[idx / VEC]);
-    if (VEC * sizeof(T) == 8) return bit_cast<vector<T, VEC>>(((uint2*)address)[idx / VEC]);
-    return bit_cast<vector<T, VEC>>(((uint*)address)[idx / VEC]);
+    if (alignment == 16) return loadAligned<16>((uint4*)address + idx / WORD);
+    if (alignment == 8)
+    {
+        uint2* p = (uint2*)address + idx / max(WORD / 2, 1);
+        return uint4(loadAligned<8>(p), loadAligned<8>(p + 1));
+    }
+    uint* p = (uint*)address + idx / max(WORD / 4, 1);
+    return uint4(p[0], p[1], p[2], p[3]);
 }
 
-vector<T, VEC> loadVectorA<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, let VEC : int>(CoopTile tile, CoopPushConstants<TAcc> pcs, uint i, uint k)
+// a word gathered element by element, with zeros past the end of K and the last row or column repeated past M or N
+uint4 gatherWord<T, let WORD : int>(uint64_t address, uint base, uint along, uint stride, uint dim, bool along_k)
 {
-    T* tensor_a = (T*)pcs.tensor_a;
-    vector<T, VEC> v = zeroVector<T, VEC>();
+    uint4 w = uint4(0);
+    [ForceUnroll] for (uint e = 0; e < WORD; ++e)
+    {
+        uint i = base + min(along + e, dim - 1) * stride;
+        if (along_k && along + e >= dim) {}
+        else if (sizeof(T) == 1) w[e / 4] |= uint(((uint8_t*)address)[i]) << (8 * (e % 4));
+        else if (sizeof(T) == 2) w[e / 2] |= uint(((uint16_t*)address)[i]) << (16 * (e % 2));
+        else if (sizeof(T) == 4) w[e] = ((uint*)address)[i];
+        else
+        {
+            uint2 v = ((uint2*)address)[i];
+            w[(2 * e) % 4] = v.x;
+            w[(2 * e + 1) % 4] = v.y;
+        }
+    }
+    return w;
+}
+
+// word i of the operand's tile, whose shared-memory rows run along M for a transposed A and along K otherwise
+uint4 loadWordA<T, TAcc : ITorchVulkan, let WORD : int>(CoopTile tile, CoopPushConstants<TAcc> pcs, uint i, uint k)
+{
+    uint row = i / rowWordsA<WORD>();
+    uint along = (i % rowWordsA<WORD>()) * WORD;
     if (A_TRANSPOSED == 1)
     {
-        uint kk = k + i / (SMEM_ROWS_A / VEC);
-        uint m = tile.tile_m + (i % (SMEM_ROWS_A / VEC)) * VEC;
-        if (kk >= pcs.k_dim) return v;
-        uint base = tile.batch_offset_a + kk * pcs.strides_a.col;
-        if (A_VEC_ALIGNED == 1 && (M_ALIGNED == 1 || m + VEC <= pcs.m_dim)) return loadWords<T, VEC>(pcs.tensor_a, base + m);
-        [unroll] for (uint e = 0; e < VEC; ++e) v[e] = tensor_a[base + min(m + e, pcs.m_dim - 1) * pcs.strides_a.row];
-        return v;
+        if (k + row >= pcs.k_dim) return uint4(0);
+        uint m = tile.tile_m + along;
+        uint base = tile.batch_offset_a + (k + row) * pcs.strides_a.col;
+        if (A_VEC_ALIGNED != 0 && (M_ALIGNED == 1 || m + WORD <= pcs.m_dim)) return loadWord<WORD>(pcs.tensor_a, base + m, A_VEC_ALIGNED);
+        return gatherWord<T, WORD>(pcs.tensor_a, base, m, pcs.strides_a.row, pcs.m_dim, false);
     }
-
-    uint m = tile.tile_m + i / (BK / VEC);
-    uint kk = k + (i % (BK / VEC)) * VEC;
+    uint m = tile.tile_m + row;
     if (M_ALIGNED == 0) m = min(m, pcs.m_dim - 1);
     uint base = tile.batch_offset_a + m * pcs.strides_a.row;
-    if (A_VEC_ALIGNED == 1 && kk + VEC <= pcs.k_dim) return loadWords<T, VEC>(pcs.tensor_a, base + kk);
-    [unroll] for (uint e = 0; e < VEC; ++e)
-    {
-        if (kk + e < pcs.k_dim) v[e] = tensor_a[base + (kk + e) * pcs.strides_a.col];
-    }
-    return v;
+    if (A_VEC_ALIGNED != 0 && k + along + WORD <= pcs.k_dim) return loadWord<WORD>(pcs.tensor_a, base + k + along, A_VEC_ALIGNED);
+    return gatherWord<T, WORD>(pcs.tensor_a, base, k + along, pcs.strides_a.col, pcs.k_dim, true);
 }
 
-vector<T, VEC> loadVectorB<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, let VEC : int>(CoopTile tile, CoopPushConstants<TAcc> pcs, uint i, uint k)
+uint4 loadWordB<T, TAcc : ITorchVulkan, let WORD : int>(CoopTile tile, CoopPushConstants<TAcc> pcs, uint i, uint k)
 {
-    T* tensor_b = (T*)pcs.tensor_b;
-    vector<T, VEC> v = zeroVector<T, VEC>();
+    uint row = i / rowWordsB<WORD>();
+    uint along = (i % rowWordsB<WORD>()) * WORD;
     if (B_TRANSPOSED == 1)
     {
-        uint n = tile.tile_n + i / (BK / VEC);
-        uint kk = k + (i % (BK / VEC)) * VEC;
+        uint n = tile.tile_n + row;
         if (N_ALIGNED == 0) n = min(n, pcs.n_dim - 1);
         uint base = tile.batch_offset_b + n * pcs.strides_b.col;
-        if (B_VEC_ALIGNED == 1 && kk + VEC <= pcs.k_dim) return loadWords<T, VEC>(pcs.tensor_b, base + kk);
-        [unroll] for (uint e = 0; e < VEC; ++e)
-        {
-            if (kk + e < pcs.k_dim) v[e] = tensor_b[base + (kk + e) * pcs.strides_b.row];
-        }
-        return v;
+        if (B_VEC_ALIGNED != 0 && k + along + WORD <= pcs.k_dim) return loadWord<WORD>(pcs.tensor_b, base + k + along, B_VEC_ALIGNED);
+        return gatherWord<T, WORD>(pcs.tensor_b, base, k + along, pcs.strides_b.row, pcs.k_dim, true);
     }
-
-    uint kk = k + i / (SMEM_COLS_B / VEC);
-    uint n = tile.tile_n + (i % (SMEM_COLS_B / VEC)) * VEC;
-    if (kk >= pcs.k_dim) return v;
-    uint base = tile.batch_offset_b + kk * pcs.strides_b.row;
-    if (B_VEC_ALIGNED == 1 && (N_ALIGNED == 1 || n + VEC <= pcs.n_dim)) return loadWords<T, VEC>(pcs.tensor_b, base + n);
-    [unroll] for (uint e = 0; e < VEC; ++e) v[e] = tensor_b[base + min(n + e, pcs.n_dim - 1) * pcs.strides_b.col];
-    return v;
+    if (k + row >= pcs.k_dim) return uint4(0);
+    uint n = tile.tile_n + along;
+    uint base = tile.batch_offset_b + (k + row) * pcs.strides_b.row;
+    if (B_VEC_ALIGNED != 0 && (N_ALIGNED == 1 || n + WORD <= pcs.n_dim)) return loadWord<WORD>(pcs.tensor_b, base + n, B_VEC_ALIGNED);
+    return gatherWord<T, WORD>(pcs.tensor_b, base, n, pcs.strides_b.col, pcs.n_dim, false);
 }
 
-void loadTile<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, let VEC : int>(
-    uint ti, CoopTile tile, CoopPushConstants<TAcc> pcs, uint k, inout vector<T, VEC> regA[LOADS_A], inout vector<T, VEC> regB[LOADS_B])
+void loadTile<T, TAcc : ITorchVulkan, let WORD : int>(
+    uint ti, CoopTile tile, CoopPushConstants<TAcc> pcs, uint k, inout uint4 regA[LOADS_A], inout uint4 regB[LOADS_B])
 {
     [unroll] for (uint j = 0; j < LOADS_A; ++j)
     {
         uint i = ti + j * WORKGROUP_SIZE;
-        if (i < SMEM_ROWS_A * BK / VEC) regA[j] = loadVectorA<T, TAcc, VEC>(tile, pcs, i, k);
+        if (i < wordsA<WORD>()) regA[j] = loadWordA<T, TAcc, WORD>(tile, pcs, i, k);
     }
     [unroll] for (uint j = 0; j < LOADS_B; ++j)
     {
         uint i = ti + j * WORKGROUP_SIZE;
-        if (i < BK * SMEM_COLS_B / VEC) regB[j] = loadVectorB<T, TAcc, VEC>(tile, pcs, i, k);
+        if (i < wordsB<WORD>()) regB[j] = loadWordB<T, TAcc, WORD>(tile, pcs, i, k);
     }
 }
 
 // whether this workgroup's full K tiles can use loadTileFast
 bool tileInBounds<A : ITorchVulkan>(CoopTile tile, CoopPushConstants<A> pcs)
 {
-    return A_VEC_ALIGNED == 1 && B_VEC_ALIGNED == 1
+    return A_VEC_ALIGNED != 0 && B_VEC_ALIGNED != 0
         && (A_TRANSPOSED == 0 || M_ALIGNED == 1 || tile.tile_m + SMEM_ROWS_A <= pcs.m_dim)
         && (B_TRANSPOSED == 1 || N_ALIGNED == 1 || tile.tile_n + SMEM_COLS_B <= pcs.n_dim);
 }
 
 // no bounds checks, so the prefetch isn't waited on before the current tile's MMAs
-void loadTileFast<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, let VEC : int>(
-    uint ti, CoopTile tile, CoopPushConstants<TAcc> pcs, uint k, inout vector<T, VEC> regA[LOADS_A], inout vector<T, VEC> regB[LOADS_B])
+void loadTileFast<T, TAcc : ITorchVulkan, let WORD : int>(
+    uint ti, CoopTile tile, CoopPushConstants<TAcc> pcs, uint k, inout uint4 regA[LOADS_A], inout uint4 regB[LOADS_B])
 {
     [unroll] for (uint j = 0; j < LOADS_A; ++j)
     {
         uint i = ti + j * WORKGROUP_SIZE;
-        if (i < SMEM_ROWS_A * BK / VEC)
+        if (i < wordsA<WORD>())
         {
+            uint row = i / rowWordsA<WORD>();
+            uint along = (i % rowWordsA<WORD>()) * WORD;
             uint idx;
-            if (A_TRANSPOSED == 1)
-            {
-                uint kk = k + i / (SMEM_ROWS_A / VEC);
-                uint m = tile.tile_m + (i % (SMEM_ROWS_A / VEC)) * VEC;
-                idx = kk * pcs.strides_a.col + m;
-            }
+            if (A_TRANSPOSED == 1) idx = (k + row) * pcs.strides_a.col + tile.tile_m + along;
             else
             {
-                uint m = tile.tile_m + i / (BK / VEC);
+                uint m = tile.tile_m + row;
                 if (M_ALIGNED == 0) m = min(m, pcs.m_dim - 1);
-                uint kk = k + (i % (BK / VEC)) * VEC;
-                idx = m * pcs.strides_a.row + kk;
+                idx = m * pcs.strides_a.row + k + along;
             }
-            regA[j] = loadWords<T, VEC>(pcs.tensor_a, tile.batch_offset_a + idx);
+            regA[j] = loadWord<WORD>(pcs.tensor_a, tile.batch_offset_a + idx, A_VEC_ALIGNED);
         }
     }
     [unroll] for (uint j = 0; j < LOADS_B; ++j)
     {
         uint i = ti + j * WORKGROUP_SIZE;
-        if (i < BK * SMEM_COLS_B / VEC)
+        if (i < wordsB<WORD>())
         {
+            uint row = i / rowWordsB<WORD>();
+            uint along = (i % rowWordsB<WORD>()) * WORD;
             uint idx;
             if (B_TRANSPOSED == 1)
             {
-                uint n = tile.tile_n + i / (BK / VEC);
+                uint n = tile.tile_n + row;
                 if (N_ALIGNED == 0) n = min(n, pcs.n_dim - 1);
-                uint kk = k + (i % (BK / VEC)) * VEC;
-                idx = n * pcs.strides_b.col + kk;
+                idx = n * pcs.strides_b.col + k + along;
             }
-            else
-            {
-                uint kk = k + i / (SMEM_COLS_B / VEC);
-                uint n = tile.tile_n + (i % (SMEM_COLS_B / VEC)) * VEC;
-                idx = kk * pcs.strides_b.row + n;
-            }
-            regB[j] = loadWords<T, VEC>(pcs.tensor_b, tile.batch_offset_b + idx);
+            else idx = (k + row) * pcs.strides_b.row + tile.tile_n + along;
+            regB[j] = loadWord<WORD>(pcs.tensor_b, tile.batch_offset_b + idx, B_VEC_ALIGNED);
         }
     }
 }
 
-void storeTile<T : ITorchVulkan & ICoopElement, let VEC : int>(
-    uint ti, uint stage, vector<T, VEC> regA[LOADS_A], vector<T, VEC> regB[LOADS_B])
+void storeTile<let WORD : int>(uint ti, uint stage, uint4 regA[LOADS_A], uint4 regB[LOADS_B])
 {
+    uint base_a = stage * stageA() / WORD;
+    uint base_b = stage * stageB() / WORD;
     [unroll] for (uint j = 0; j < LOADS_A; ++j)
     {
         uint i = ti + j * WORKGROUP_SIZE;
-        if (i < SMEM_ROWS_A * BK / VEC)
-        {
-            uint off = A_TRANSPOSED == 1
-                ? (i / (SMEM_ROWS_A / VEC)) * (SMEM_ROWS_A + PAD) + (i % (SMEM_ROWS_A / VEC)) * VEC
-                : (i / (BK / VEC)) * (BK + PAD) + (i % (BK / VEC)) * VEC;
-            [unroll] for (uint e = 0; e < VEC; ++e) Shared<T>.smemA[stage * stageA() + off + e] = regA[j][e];
-        }
+        if (i < wordsA<WORD>()) StagedWords<WORD>.a[base_a + (i / rowWordsA<WORD>()) * strideWordsA<WORD>() + i % rowWordsA<WORD>()] = regA[j];
     }
     [unroll] for (uint j = 0; j < LOADS_B; ++j)
     {
         uint i = ti + j * WORKGROUP_SIZE;
-        if (i < BK * SMEM_COLS_B / VEC)
-        {
-            uint off = B_TRANSPOSED == 1
-                ? (i / (BK / VEC)) * (BK + PAD) + (i % (BK / VEC)) * VEC
-                : (i / (SMEM_COLS_B / VEC)) * (SMEM_COLS_B + PAD) + (i % (SMEM_COLS_B / VEC)) * VEC;
-            [unroll] for (uint e = 0; e < VEC; ++e) Shared<T>.smemB[stage * stageB() + off + e] = regB[j][e];
-        }
+        if (i < wordsB<WORD>()) StagedWords<WORD>.b[base_b + (i / rowWordsB<WORD>()) * strideWordsB<WORD>() + i % rowWordsB<WORD>()] = regB[j];
     }
 }
 
-void multiplyStage<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan>(
+void multiplyStage<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, let WORD : int>(
     CoopTile tile, uint stage, inout Accumulator<TAcc> acc[WARP_FRAGS_M * WARP_FRAGS_N])
 {
-    uint base_a = stage * stageA();
-    uint base_b = stage * stageB();
-    for (uint step = 0; step < BK; step += BLOCK_K)
+    uint base_a = stage * stageA() / WORD;
+    uint base_b = stage * stageB() / WORD;
+    uint stride_a = strideWordsA<WORD>();
+    uint stride_b = strideWordsB<WORD>();
+    [unroll] for (uint step = 0; step < BK; step += BLOCK_K)
     {
         FragmentAK<T> matA[WARP_FRAGS_M];
         [unroll] for (uint mi = 0; mi < WARP_FRAGS_M; ++mi)
@@ -245,11 +258,11 @@ void multiplyStage<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticTy
             uint row = tile.warp_row_base + mi * BLOCK_SIZE;
             if (A_TRANSPOSED == 1)
             {
-                matA[mi] = matA[mi].Load<linalg::CoopMatMatrixLayout.ColumnMajor>(Shared<T>.smemA, base_a + step * (SMEM_ROWS_A + PAD) + row, SMEM_ROWS_A + PAD);
+                matA[mi] = matA[mi].Load<linalg::CoopMatMatrixLayout.ColumnMajor>(StagedWords<WORD>.a, base_a + step * stride_a + row / WORD, stride_a);
             }
             else
             {
-                matA[mi] = matA[mi].Load<linalg::CoopMatMatrixLayout.RowMajor>(Shared<T>.smemA, base_a + row * (BK + PAD) + step, BK + PAD);
+                matA[mi] = matA[mi].Load<linalg::CoopMatMatrixLayout.RowMajor>(StagedWords<WORD>.a, base_a + row * stride_a + step / WORD, stride_a);
             }
         }
 
@@ -259,11 +272,11 @@ void multiplyStage<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticTy
             uint col = tile.warp_col_base + nj * BLOCK_SIZE;
             if (B_TRANSPOSED == 1)
             {
-                matB[nj] = matB[nj].Load<linalg::CoopMatMatrixLayout.ColumnMajor>(Shared<T>.smemB, base_b + col * (BK + PAD) + step, BK + PAD);
+                matB[nj] = matB[nj].Load<linalg::CoopMatMatrixLayout.ColumnMajor>(StagedWords<WORD>.b, base_b + col * stride_b + step / WORD, stride_b);
             }
             else
             {
-                matB[nj] = matB[nj].Load<linalg::CoopMatMatrixLayout.RowMajor>(Shared<T>.smemB, base_b + step * (SMEM_COLS_B + PAD) + col, SMEM_COLS_B + PAD);
+                matB[nj] = matB[nj].Load<linalg::CoopMatMatrixLayout.RowMajor>(StagedWords<WORD>.b, base_b + step * stride_b + col / WORD, stride_b);
             }
         }
 
@@ -278,17 +291,38 @@ void multiplyStage<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticTy
     }
 }
 
-void accumulateStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, let VEC : int>(
+void accumulateInBounds<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, let WORD : int>(
     uint ti, CoopTile tile, CoopPushConstants<TAcc> pcs, inout Accumulator<TAcc> acc[WARP_FRAGS_M * WARP_FRAGS_N])
 {
-    vector<T, VEC> regA[LOADS_A];
-    vector<T, VEC> regB[LOADS_B];
+    uint4 regA[LOADS_A];
+    uint4 regB[LOADS_B];
+
+    uint stage = 0;
+    loadTileFast<T, TAcc, WORD>(ti, tile, pcs, 0, regA, regB);
+    storeTile<WORD>(ti, 0, regA, regB);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint k = BK; k < pcs.k_dim; k += BK)
+    {
+        loadTileFast<T, TAcc, WORD>(ti, tile, pcs, k, regA, regB);
+        multiplyStage<T, TAcc, WORD>(tile, stage, acc);
+        storeTile<WORD>(ti, stage ^ 1, regA, regB);
+        GroupMemoryBarrierWithGroupSync();
+        stage ^= 1;
+    }
+    multiplyStage<T, TAcc, WORD>(tile, stage, acc);
+}
+
+void accumulateStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, let WORD : int>(
+    uint ti, CoopTile tile, CoopPushConstants<TAcc> pcs, inout Accumulator<TAcc> acc[WARP_FRAGS_M * WARP_FRAGS_N])
+{
+    uint4 regA[LOADS_A];
+    uint4 regB[LOADS_B];
 
     uint stage = 0;
     if (pcs.k_dim > 0)
     {
-        loadTile<T, TAcc, VEC>(ti, tile, pcs, 0, regA, regB);
-        storeTile<T, VEC>(ti, 0, regA, regB);
+        loadTile<T, TAcc, WORD>(ti, tile, pcs, 0, regA, regB);
+        storeTile<WORD>(ti, 0, regA, regB);
         GroupMemoryBarrierWithGroupSync();
     }
 
@@ -298,9 +332,9 @@ void accumulateStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeti
     {
         for (; k + 2 * BK <= pcs.k_dim; k += BK)
         {
-            loadTileFast<T, TAcc, VEC>(ti, tile, pcs, k + BK, regA, regB);
-            multiplyStage<T, TAcc>(tile, stage, acc);
-            storeTile<T, VEC>(ti, stage ^ 1, regA, regB);
+            loadTileFast<T, TAcc, WORD>(ti, tile, pcs, k + BK, regA, regB);
+            multiplyStage<T, TAcc, WORD>(tile, stage, acc);
+            storeTile<WORD>(ti, stage ^ 1, regA, regB);
             GroupMemoryBarrierWithGroupSync();
             stage ^= 1;
         }
@@ -309,9 +343,9 @@ void accumulateStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeti
     for (; k < pcs.k_dim; k += BK)
     {
         bool has_next = k + BK < pcs.k_dim;
-        if (has_next) loadTile<T, TAcc, VEC>(ti, tile, pcs, k + BK, regA, regB);
-        multiplyStage<T, TAcc>(tile, stage, acc);
-        if (has_next) storeTile<T, VEC>(ti, stage ^ 1, regA, regB);
+        if (has_next) loadTile<T, TAcc, WORD>(ti, tile, pcs, k + BK, regA, regB);
+        multiplyStage<T, TAcc, WORD>(tile, stage, acc);
+        if (has_next) storeTile<WORD>(ti, stage ^ 1, regA, regB);
         GroupMemoryBarrierWithGroupSync();
         stage ^= 1;
     }
@@ -367,12 +401,9 @@ void accumulateSteps<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmetic
     }
 }
 
-void accumulateDirect<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan>(
+void accumulateDirect<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, let WORD : int>(
     uint ti, CoopTile tile, CoopPushConstants<TAcc> pcs, inout Accumulator<TAcc> acc[WARP_FRAGS_M * WARP_FRAGS_N])
 {
-    T* tensor_a = (T*)pcs.tensor_a;
-    T* tensor_b = (T*)pcs.tensor_b;
-
     uint a_rows[WARP_FRAGS_M];
     [unroll] for (uint mi = 0; mi < WARP_FRAGS_M; ++mi)
     {
@@ -397,63 +428,12 @@ void accumulateDirect<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeti
     if (k >= pcs.k_dim) return;
 
     // the K tail: staged through shared memory and zero padded to a whole BK tile
-    uint smem_b_cols = WARPS_N * WARP_FRAGS_N * BLOCK_SIZE;
-
-    for (uint i = ti; i < (WARPS_M * WARP_FRAGS_M * BLOCK_SIZE) * BK; i += tile.total_threads)
-    {
-        uint r = i / BK;
-        uint c = i % BK;
-        uint a_row = (M_ALIGNED == 1 ? (tile.tile_m + r) : min(tile.tile_m + r, pcs.m_dim - 1));
-        T val = T.ext_zero();
-        if ((k + c) < pcs.k_dim)
-        {
-            uint global_idx = tile.batch_offset_a + a_row * pcs.strides_a.row + (k + c) * pcs.strides_a.col;
-            val = tensor_a[global_idx];
-        }
-        Shared<T>.smemA[r * BK + c] = val;
-    }
-
-    for (uint i = ti; i < BK * smem_b_cols; i += tile.total_threads)
-    {
-        uint r = i / smem_b_cols;
-        uint c = i % smem_b_cols;
-        uint b_col = (N_ALIGNED == 1 ? (tile.tile_n + c) : min(tile.tile_n + c, pcs.n_dim - 1));
-        T val = T.ext_zero();
-        if ((k + r) < pcs.k_dim)
-        {
-            uint global_idx = tile.batch_offset_b + (k + r) * pcs.strides_b.row + b_col * pcs.strides_b.col;
-            val = tensor_b[global_idx];
-        }
-        Shared<T>.smemB[r * smem_b_cols + c] = val;
-    }
-
+    uint4 regA[LOADS_A];
+    uint4 regB[LOADS_B];
+    loadTile<T, TAcc, WORD>(ti, tile, pcs, k, regA, regB);
+    storeTile<WORD>(ti, 0, regA, regB);
     GroupMemoryBarrierWithGroupSync();
-
-    for (uint step = 0; step < BK; step += BLOCK_K)
-    {
-        FragmentAK<T> matA[WARP_FRAGS_M];
-        [unroll] for (uint mi = 0; mi < WARP_FRAGS_M; ++mi)
-        {
-            uint off = (tile.warp_row_base + mi * BLOCK_SIZE) * BK + step;
-            matA[mi] = matA[mi].Load<linalg::CoopMatMatrixLayout.RowMajor>(Shared<T>.smemA, off, BK);
-        }
-
-        FragmentBK<T> matB[WARP_FRAGS_N];
-        [unroll] for (uint nj = 0; nj < WARP_FRAGS_N; ++nj)
-        {
-            uint off = step * smem_b_cols + (tile.warp_col_base + nj * BLOCK_SIZE);
-            matB[nj] = matB[nj].Load<linalg::CoopMatMatrixLayout.RowMajor>(Shared<T>.smemB, off, smem_b_cols);
-        }
-
-        [unroll] for (uint mi = 0; mi < WARP_FRAGS_M; ++mi)
-        {
-            [unroll] for (uint nj = 0; nj < WARP_FRAGS_N; ++nj)
-            {
-                uint flat_idx = mi * WARP_FRAGS_N + nj;
-                acc[flat_idx] = linalg::coopMatMulAdd<TAcc, false>(matA[mi], matB[nj], acc[flat_idx]);
-            }
-        }
-    }
+    multiplyStage<T, TAcc, WORD>(tile, 0, acc);
 }
 
 void finishTile<TAcc : __BuiltinArithmeticType & ITorchVulkan, TOut : ITorchVulkan & ICoopElement>(
@@ -510,7 +490,7 @@ void finishTile<TAcc : __BuiltinArithmeticType & ITorchVulkan, TOut : ITorchVulk
     }
 }
 
-void coopMatmulStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, TOut : ITorchVulkan & ICoopElement, let VEC : int>(
+void coopMatmulStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, TOut : ITorchVulkan & ICoopElement, let WORD : int>(
     uint3 wg, uint ti, CoopPushConstants<TAcc> pcs)
 {
     CoopTile tile = makeTile<TAcc>(wg, ti, pcs);
@@ -519,11 +499,12 @@ void coopMatmulStaged<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeti
     [unroll] for (uint i = 0; i < WARP_FRAGS_M * WARP_FRAGS_N; ++i) acc[i] = Accumulator<TAcc>(TAcc.ext_zero());
     GroupMemoryBarrierWithGroupSync();
 
-    accumulateStaged<T, TAcc, VEC>(ti, tile, pcs, acc);
+    if (STAGES_IN_BOUNDS == 1) accumulateInBounds<T, TAcc, WORD>(ti, tile, pcs, acc);
+    else accumulateStaged<T, TAcc, WORD>(ti, tile, pcs, acc);
     finishTile<TAcc, TOut>(wg, ti, tile, pcs, acc);
 }
 
-void coopMatmulDirect<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, TOut : ITorchVulkan & ICoopElement>(
+void coopMatmulDirect<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeticType & ITorchVulkan, TOut : ITorchVulkan & ICoopElement, let WORD : int>(
     uint3 wg, uint ti, CoopPushConstants<TAcc> pcs)
 {
     CoopTile tile = makeTile<TAcc>(wg, ti, pcs);
@@ -532,29 +513,31 @@ void coopMatmulDirect<T : ITorchVulkan & ICoopElement, TAcc : __BuiltinArithmeti
     [unroll] for (uint i = 0; i < WARP_FRAGS_M * WARP_FRAGS_N; ++i) acc[i] = Accumulator<TAcc>(TAcc.ext_zero());
     GroupMemoryBarrierWithGroupSync();
 
-    accumulateDirect<T, TAcc>(ti, tile, pcs, acc);
+    accumulateDirect<T, TAcc, WORD>(ti, tile, pcs, acc);
     finishTile<TAcc, TOut>(wg, ti, tile, pcs, acc);
 }
 
 [shader("compute")]
 [numthreads(WORKGROUP_SIZE, 1, 1)]
-void matmul_coop_main<T : ITorchVulkan & ICoopElement, let VEC : int>(
-    uint3 wg : SV_GroupID,
+void matmul_coop_main<T : ITorchVulkan & ICoopElement, let WORD : int>(
+    uint3 group : SV_GroupID,
     uint ti : SV_GroupIndex,
     uniform CoopPushConstants<T.Accum> pcs) where T.Accum : __BuiltinArithmeticType
 {
-    if (USE_SHARED_MEMORY == 1) coopMatmulStaged<T, T.Accum, T, VEC>(wg, ti, pcs);
-    else coopMatmulDirect<T, T.Accum, T>(wg, ti, pcs);
+    uint3 wg = tileOf(group);
+    if (USE_SHARED_MEMORY == 1) coopMatmulStaged<T, T.Accum, T, WORD>(wg, ti, pcs);
+    else coopMatmulDirect<T, T.Accum, T, WORD>(wg, ti, pcs);
 }
 
 // torch._int_mm: int8 operands, int32 accumulation and output
 [shader("compute")]
 [numthreads(WORKGROUP_SIZE, 1, 1)]
-void int_mm_coop_main<T : ITorchVulkan & ICoopElement, let VEC : int>(
-    uint3 wg : SV_GroupID,
+void int_mm_coop_main<T : ITorchVulkan & ICoopElement, let WORD : int>(
+    uint3 group : SV_GroupID,
     uint ti : SV_GroupIndex,
     uniform CoopPushConstants<int32_t> pcs)
 {
-    if (USE_SHARED_MEMORY == 1) coopMatmulStaged<T, int32_t, int32_t, VEC>(wg, ti, pcs);
-    else coopMatmulDirect<T, int32_t, int32_t>(wg, ti, pcs);
+    uint3 wg = tileOf(group);
+    if (USE_SHARED_MEMORY == 1) coopMatmulStaged<T, int32_t, int32_t, WORD>(wg, ti, pcs);
+    else coopMatmulDirect<T, int32_t, int32_t, WORD>(wg, ti, pcs);
 }
