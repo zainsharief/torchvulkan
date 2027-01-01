@@ -380,6 +380,11 @@ class TestVulkanOps(TestCase):
                 self.assertEqual(actual, expected, atol=1e-3, rtol=5e-3)
                 continue
 
+            # float32 atomics add a long segment in any order; the same tolerance as torch's MPS tests
+            elif dtype == torch.float32 and op.name == "_segment_reduce":
+                self.assertEqual(actual, expected, atol=5e-3, rtol=1.3e-6)
+                continue
+
             # exp/log and the other transcendentals are evaluated in float32 on the GPU
             # even for float64 inputs, so their float64 results can't beat ~float32 precision
             elif dtype == torch.float64 and op.name in (
