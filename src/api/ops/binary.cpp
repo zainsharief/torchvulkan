@@ -27,7 +27,12 @@
 #include <ATen/ops/fmod_native.h>
 #include <ATen/ops/frexp_native.h>
 #include <ATen/ops/gelu_backward_native.h>
+#include <ATen/ops/hardsigmoid_backward_native.h>
+#include <ATen/ops/hardswish_backward_native.h>
+#include <ATen/ops/hardtanh_backward_native.h>
 #include <ATen/ops/hypot_native.h>
+#include <ATen/ops/leaky_relu_backward_native.h>
+#include <ATen/ops/leaky_relu_native.h>
 #include <ATen/ops/lerp_native.h>
 #include <ATen/ops/logaddexp2_native.h>
 #include <ATen/ops/logaddexp_native.h>
@@ -39,8 +44,11 @@
 #include <ATen/ops/remainder_native.h>
 #include <ATen/ops/round_native.h>
 #include <ATen/ops/rsub_native.h>
+#include <ATen/ops/sigmoid_backward_native.h>
 #include <ATen/ops/signbit_native.h>
+#include <ATen/ops/silu_backward_native.h>
 #include <ATen/ops/sub_native.h>
+#include <ATen/ops/tanh_backward_native.h>
 #include <ATen/ops/threshold_backward_native.h>
 #include <ATen/ops/xlogy_native.h>
 #include <cmath>
@@ -78,6 +86,14 @@ enum class BinaryOp : uint32_t {
     ADD_CLAMP = 21,
     LERP = 22,
     ROUND_DECIMALS = 23,
+    TANH_BACKWARD = 24,
+    SIGMOID_BACKWARD = 25,
+    SILU_BACKWARD = 26,
+    LEAKY_RELU_BACKWARD = 27,
+    HARDTANH_BACKWARD = 28,
+    HARDSIGMOID_BACKWARD = 29,
+    HARDSWISH_BACKWARD = 30,
+    LEAKY_RELU = 31,
 };
 
 // OP in ternary.slang
@@ -104,6 +120,14 @@ bool is_integer_division(BinaryOp op, at::ScalarType dtype)
 // an integer divided by zero gives all bits set, as on CUDA (its int64 only the low 32 for a non-negative dividend)
 BinaryParams division_by_zero(at::ScalarType dtype) { return {dtype == at::kLong ? at::Scalar(int64_t(4294967295LL)) : at::Scalar(-1), -1, 0}; }
 
+// whether each thread can take `vec` elements along the innermost dimension; -1 for an operand not read element by element
+bool fits_inner_vec(const at::TensorIteratorBase& iter, std::initializer_list<int> inputs, uint32_t vec)
+{
+    if (vec == 1 || iter.ndim() == 0 || iter.shape()[0] % vec != 0 || iter.strides(0)[0] != iter.element_size(0)) return false;
+    return std::all_of(
+        inputs.begin(), inputs.end(), [&](int arg) { return arg < 0 || iter.strides(arg)[0] == 0 || iter.strides(arg)[0] == iter.element_size(arg); });
+}
+
 void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std::optional<at::Scalar>& scalar, const BinaryParams& params)
 {
     at::ScalarType dtype = iter.common_dtype();
@@ -116,7 +140,9 @@ void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std
     int b_arg = b_source == OperandSource::TENSOR ? 2 : -1;
     bool int_div = is_integer_division(op, dtype);
 
-    IterLayout layout(iter, {a_arg, b_arg, 0}, dtype, get_dtype_vec_size(dtype));
+    uint32_t vec = get_dtype_vec_size(dtype);
+    IterLayout layout(iter, {a_arg, b_arg, 0}, dtype, vec);
+    bool inner_vec = !layout.contiguous && fits_inner_vec(iter, {a_arg, b_arg}, vec);
 
     kernels::Binary::Spec spec{
         .OP = op,
@@ -127,6 +153,7 @@ void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std
         .B_SOURCE = b_source,
         .IS_BOOL = dtype == at::kBool,
         .INT_DIV = int_div,
+        .INNER_VEC = inner_vec,
     };
 
     at::Scalar a_scalar = a_source == OperandSource::SCALAR ? iter.tensor(1).item() : at::Scalar(0);
@@ -147,7 +174,8 @@ void dispatch_binary_shader(at::TensorIteratorBase& iter, BinaryOp op, const std
         .p2 = PushScalar{p.p2, accum},
     };
 
-    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::BINARY, dtype}, device->default_subgroup_size, spec, push, io, layout.groups);
+    uint32_t groups = inner_vec ? get_group_count(layout.numel / vec, layout.workgroup_size) : layout.groups;
+    dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::BINARY, dtype}, device->default_subgroup_size, spec, push, io, groups);
 }
 
 void dispatch_ternary_shader(at::TensorIteratorBase& iter, TernaryOp op, const at::Scalar& value)
@@ -223,7 +251,8 @@ torchvulkan::ComplexParts complex_operand(const at::TensorIteratorBase& iter, in
 
 bool has_complex(BinaryOp op)
 {
-    return op == BinaryOp::ADD || op == BinaryOp::MUL || op == BinaryOp::DIV || op == BinaryOp::POW || op == BinaryOp::LOGADDEXP || op == BinaryOp::LERP;
+    return op == BinaryOp::ADD || op == BinaryOp::MUL || op == BinaryOp::DIV || op == BinaryOp::POW || op == BinaryOp::LOGADDEXP || op == BinaryOp::LERP ||
+        op == BinaryOp::TANH_BACKWARD || op == BinaryOp::SIGMOID_BACKWARD;
 }
 
 void complex_binary(at::TensorIteratorBase& iter, BinaryOp op, const std::optional<at::Scalar>& scalar, const at::Scalar& p0)
@@ -236,6 +265,14 @@ void complex_binary(at::TensorIteratorBase& iter, BinaryOp op, const std::option
         at::Tensor diff = at::sub(end, start);
         c10::complex<double> w = p0.toComplexDouble();
         iter_output(iter).copy_(std::abs(w) < 0.5 ? at::add(start, diff, p0) : at::sub(end, diff, c10::complex<double>(1.0) - w));
+        return;
+    }
+
+    // grad * conj(derivative), as the CPU
+    if (op == BinaryOp::TANH_BACKWARD || op == BinaryOp::SIGMOID_BACKWARD) {
+        const at::Tensor& y = iter.tensor(2);
+        at::Tensor derivative = op == BinaryOp::TANH_BACKWARD ? at::rsub(at::mul(y, y), 1) : at::mul(at::rsub(y, 1), y);
+        iter_output(iter).copy_(at::mul(iter.tensor(1), derivative.conj().resolve_conj()));
         return;
     }
 
@@ -357,6 +394,46 @@ void gelu_backward_kernel(at::TensorIteratorBase& iter, at::native::GeluType app
 {
     BinaryOp op = approximate == at::native::GeluType::Tanh ? BinaryOp::GELU_TANH_BACKWARD : BinaryOp::GELU_BACKWARD;
     binary_kernel(iter, op, Dtypes::FLOATING, std::nullopt, {}, at::native::GeluBackwardKernel, approximate);
+}
+
+void tanh_backward_kernel(at::TensorIteratorBase& iter)
+{
+    binary_kernel(iter, BinaryOp::TANH_BACKWARD, Dtypes::FLOATING, std::nullopt, {}, at::native::tanh_backward_stub);
+}
+
+void sigmoid_backward_kernel(at::TensorIteratorBase& iter)
+{
+    binary_kernel(iter, BinaryOp::SIGMOID_BACKWARD, Dtypes::FLOATING, std::nullopt, {}, at::native::sigmoid_backward_stub);
+}
+
+void silu_backward_kernel(at::TensorIteratorBase& iter)
+{
+    binary_kernel(iter, BinaryOp::SILU_BACKWARD, Dtypes::FLOATING, std::nullopt, {}, at::native::silu_backward_stub);
+}
+
+void leaky_relu_kernel(at::TensorIteratorBase& iter, const at::Scalar& slope)
+{
+    binary_kernel(iter, BinaryOp::LEAKY_RELU, Dtypes::FLOATING, at::Scalar(0), {slope}, at::native::leaky_relu_stub, slope);
+}
+
+void leaky_relu_backward_kernel(at::TensorIteratorBase& iter, const at::Scalar& slope)
+{
+    binary_kernel(iter, BinaryOp::LEAKY_RELU_BACKWARD, Dtypes::FLOATING, std::nullopt, {slope}, at::native::leaky_relu_backward_stub, slope);
+}
+
+void hardtanh_backward_kernel(at::TensorIterator& iter, const at::Scalar& min, const at::Scalar& max)
+{
+    binary_kernel(iter, BinaryOp::HARDTANH_BACKWARD, Dtypes::FLOATING, std::nullopt, {min, max}, at::native::hardtanh_backward_stub, min, max);
+}
+
+void hardsigmoid_backward_kernel(at::TensorIteratorBase& iter)
+{
+    binary_kernel(iter, BinaryOp::HARDSIGMOID_BACKWARD, Dtypes::FLOATING, std::nullopt, {}, at::native::hardsigmoid_backward_stub);
+}
+
+void hardswish_backward_kernel(at::TensorIterator& iter)
+{
+    binary_kernel(iter, BinaryOp::HARDSWISH_BACKWARD, Dtypes::FLOATING, std::nullopt, {}, at::native::hardswish_backward_stub);
 }
 
 void clamp_scalar_kernel(at::TensorIteratorBase& iter, const at::Scalar& min, const at::Scalar& max)
@@ -593,6 +670,12 @@ using LogaddexpOp = Structured<at::native::structured_logaddexp_out>;
 using Logaddexp2Op = Structured<at::native::structured_logaddexp2_out>;
 using ThresholdBackwardOp = Structured<at::native::structured_threshold_backward_out>;
 using GeluBackwardOp = Structured<GeluBackwardOut>;
+using TanhBackwardOp = Structured<at::native::structured_tanh_backward_out>;
+using SigmoidBackwardOp = Structured<at::native::structured_sigmoid_backward_out>;
+using SiluBackwardOp = Structured<at::native::structured_silu_backward_out>;
+using LeakyReluOp = Structured<at::native::structured_leaky_relu_out>;
+using LeakyReluBackwardOp = Structured<at::native::structured_leaky_relu_backward_out>;
+using HardsigmoidBackwardOp = Structured<at::native::structured_hardsigmoid_backward_out>;
 using ClampOp = Structured<at::native::structured_clamp_out>;
 using ClampTensorOp = Structured<at::native::structured_clamp_Tensor_out>;
 using ClampMinOp = Structured<at::native::structured_clamp_min_out>;
@@ -632,6 +715,14 @@ REGISTER_PRIVATEUSE1_DISPATCH(logaddexp_stub, &::logaddexp_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(logaddexp2_stub, &::logaddexp2_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(threshold_stub, &::threshold_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(GeluBackwardKernel, &::gelu_backward_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(tanh_backward_stub, &::tanh_backward_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(sigmoid_backward_stub, &::sigmoid_backward_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(silu_backward_stub, &::silu_backward_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(leaky_relu_stub, &::leaky_relu_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(leaky_relu_backward_stub, &::leaky_relu_backward_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(hardtanh_backward_stub, &::hardtanh_backward_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(hardsigmoid_backward_stub, &::hardsigmoid_backward_kernel)
+REGISTER_PRIVATEUSE1_DISPATCH(hardswish_backward_stub, &::hardswish_backward_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(clamp_scalar_stub, &::clamp_scalar_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(clamp_min_scalar_stub, &::clamp_min_scalar_kernel)
 REGISTER_PRIVATEUSE1_DISPATCH(clamp_max_scalar_stub, &::clamp_max_scalar_kernel)
@@ -713,6 +804,22 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
     m.impl("threshold_backward.grad_input", &ThresholdBackwardOp::out);
     m.impl("gelu_backward", &GeluBackwardOp::functional);
     m.impl("gelu_backward.grad_input", &GeluBackwardOp::out);
+    m.impl("tanh_backward", &TanhBackwardOp::functional);
+    m.impl("tanh_backward.grad_input", &TanhBackwardOp::out);
+    m.impl("sigmoid_backward", &SigmoidBackwardOp::functional);
+    m.impl("sigmoid_backward.grad_input", &SigmoidBackwardOp::out);
+    m.impl("silu_backward", &SiluBackwardOp::functional);
+    m.impl("silu_backward.grad_input", &SiluBackwardOp::out);
+    m.impl("leaky_relu", &LeakyReluOp::functional);
+    m.impl("leaky_relu.out", &LeakyReluOp::out);
+    m.impl("leaky_relu_", &LeakyReluOp::inplace);
+    m.impl("leaky_relu_backward", &LeakyReluBackwardOp::functional);
+    m.impl("leaky_relu_backward.grad_input", &LeakyReluBackwardOp::out);
+    m.impl("hardtanh_backward", &at::native::hardtanh_backward);
+    m.impl("hardtanh_backward.grad_input", &at::native::hardtanh_backward_out);
+    m.impl("hardsigmoid_backward", &HardsigmoidBackwardOp::functional);
+    m.impl("hardsigmoid_backward.grad_input", &HardsigmoidBackwardOp::out);
+    m.impl("hardswish_backward", &at::native::hardswish_backward);
     m.impl("_add_relu.Tensor", static_cast<at::Tensor (*)(const at::Tensor&, const at::Tensor&, const at::Scalar&)>(&at::native::add_relu));
     m.impl("_add_relu.Scalar", static_cast<at::Tensor (*)(const at::Tensor&, const at::Scalar&, const at::Scalar&)>(&at::native::add_relu));
     m.impl("_add_relu.out", &at::native::add_relu_out);

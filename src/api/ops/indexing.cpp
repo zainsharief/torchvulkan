@@ -318,9 +318,8 @@ at::Tensor embedding_dense_backward_vulkan(
 
     at::Tensor flat_idx = indices.reshape({-1}).to(at::kLong);
     int64_t n = flat_idx.numel();
-    at::Tensor grad_weight = at::empty({num_weights_, dim}, grad_output.options());
-    if (grad_weight.numel() == 0) return grad_weight;
-    if (n == 0) return grad_weight.zero_();
+    at::Tensor grad_weight = at::zeros({num_weights_, dim}, grad_output.options());
+    if (grad_weight.numel() == 0 || n == 0) return grad_weight;
 
     at::Tensor flat_grad = grad_output.reshape({n, dim}).contiguous();
     DeviceContext* device = get_device_context(grad_output);
@@ -331,12 +330,11 @@ at::Tensor embedding_dense_backward_vulkan(
         return at::embedding_dense_backward(grad_output.cpu(), indices.cpu(), num_weights_, padding_idx_, scale_grad_by_freq).to(grad_output.device());
     }
 
-    // sorting groups each row's occurrences, so each output sums its own run without atomics
+    // sorting groups each row's occurrences, so one thread sums a row's run without atomics
     auto [sorted, permutation] = at::sort(flat_idx, /*stable=*/true, /*dim=*/0, /*descending=*/false);
     sorted = sorted.contiguous();
     permutation = permutation.contiguous();
 
-    uint64_t numel_out = grad_weight.numel();
     uint32_t workgroupSizeX = get_dtype_workgroup_size(grad_output.scalar_type(), 1, device);
 
     kernels::EmbeddingBackward::Spec spec{
@@ -350,14 +348,14 @@ at::Tensor embedding_dense_backward_vulkan(
         .permutation = io.read(permutation),
         .grad_weight = io.write(grad_weight),
         .padding_idx = padding_idx_,
-        .numel_out = numel_out,
+        .rows = num_weights_,
         .n = static_cast<uint32_t>(n),
         .d = static_cast<uint32_t>(dim),
         .scale_by_frequency = static_cast<uint32_t>(scale_grad_by_freq),
     };
 
     dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::EMBEDDING_BACKWARD, grad_output.scalar_type()}, device->default_subgroup_size, spec, push, io,
-        get_group_count(numel_out, workgroupSizeX), 1, 1);
+        get_group_count(n * dim, workgroupSizeX));
     return grad_weight;
 }
 

@@ -65,6 +65,14 @@ public T[N] loadVec<T : ITorchVulkan, let N : int>(uint64_t address, uint64_t in
     return values;
 }
 
+// element e of 16 bytes; a word at a time, as AMD's Windows driver miscompiles a uint2 cast to 4 halves
+public T pieceElement<T : ITorchVulkan>(uint4 w, uint e)
+{
+    if (sizeof(T) == 2) return bit_cast<vector<T, 2>>(w[e / 2])[e % 2];
+    if (sizeof(T) == 4) return bit_cast<T>(w[e]);
+    return bit_cast<T>(e == 0 ? w.xy : w.zw);
+}
+
 public interface IDtypeOps
 {
     static This ext_pow(This a, This b);

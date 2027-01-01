@@ -13,10 +13,7 @@
 
 namespace {
 
-enum class SortMode : uint32_t {
-    LOAD = 0,
-    STEP = 1
-};
+const int64_t SORT_BLOCK = 1024; // must match SORT_BLOCK in sort.slang
 
 std::optional<std::tuple<at::Tensor, at::Tensor>> dispatch_sort_shader(const at::Tensor& lines, bool descending)
 {
@@ -32,43 +29,64 @@ std::optional<std::tuple<at::Tensor, at::Tensor>> dispatch_sort_shader(const at:
     at::Tensor keys[2] = {at::empty({L, padded}, lines.options()), at::empty({L, padded}, lines.options())};
     at::Tensor positions[2] = {at::empty({L, padded}, lines.options().dtype(at::kLong)), at::empty({L, padded}, lines.options().dtype(at::kLong))};
     int current = 0;
-    uint32_t workgroupSizeX = get_dtype_workgroup_size(lines.scalar_type(), 1, device);
+    const uint64_t numel = static_cast<uint64_t>(L * padded);
 
-    auto dispatch = [&](SortMode mode, uint64_t threads, uint32_t block, uint32_t distance) {
-        int next = mode == SortMode::LOAD ? current : 1 - current;
-
+    auto step = [&](int64_t block, int64_t distance) {
+        int next = 1 - current;
+        uint32_t workgroupSizeX = get_dtype_workgroup_size(lines.scalar_type(), 1, device);
         kernels::Sort::Spec spec{
-            .MODE = mode,
-            .DESCENDING = descending,
             .WG_x = workgroupSizeX,
+            .DESCENDING = descending,
         };
 
-        bool load = mode == SortMode::LOAD;
-        const at::Tensor none;
         Bindings io;
         kernels::Sort::Push push{
-            .keys_in = io.read(load ? none : keys[current]),
-            .positions_in = io.read(load ? none : positions[current]),
+            .keys_in = io.read(keys[current]),
+            .positions_in = io.read(positions[current]),
             .keys_out = io.write(keys[next]),
             .positions_out = io.write(positions[next]),
-            .input = io.read(load ? lines : none),
-            .threads = threads,
+            .threads = numel / 2,
             .n = static_cast<uint32_t>(n),
             .padded = static_cast<uint32_t>(padded),
-            .block = block,
-            .distance = distance,
+            .block = static_cast<uint32_t>(block),
+            .distance = static_cast<uint32_t>(distance),
         };
 
         dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::SORT, lines.scalar_type()}, device->default_subgroup_size, spec, push, io,
-            get_group_count(threads, workgroupSizeX), 1, 1);
+            get_group_count(numel / 2, workgroupSizeX));
         current = next;
     };
 
-    dispatch(SortMode::LOAD, static_cast<uint64_t>(L * padded), 0, 0);
-    for (int64_t block = 2; block <= padded; block <<= 1) {
-        for (int64_t distance = block >> 1; distance > 0; distance >>= 1) {
-            dispatch(SortMode::STEP, static_cast<uint64_t>(L * padded / 2), static_cast<uint32_t>(block), static_cast<uint32_t>(distance));
-        }
+    // every step under SORT_BLOCK, a workgroup per SORT_BLOCK keys; load starts from the input
+    auto sort_blocks = [&](int64_t block, bool load) {
+        int next = load ? current : 1 - current;
+        kernels::SortBlocks::Spec spec{
+            .WG_x = std::min(256u, device->properties.limits.maxComputeWorkGroupInvocations),
+            .DESCENDING = descending,
+            .LOAD = load,
+        };
+
+        Bindings io;
+        kernels::SortBlocks::Push push{
+            .keys_in = io.read(load ? lines : keys[current]),
+            .positions_in = load ? 0 : io.read(positions[current]),
+            .keys_out = io.write(keys[next]),
+            .positions_out = io.write(positions[next]),
+            .numel = numel,
+            .n = static_cast<uint32_t>(n),
+            .padded = static_cast<uint32_t>(padded),
+            .block = static_cast<uint32_t>(block),
+        };
+
+        dispatch_kernel(device, ShaderKey{torchvulkan::Kernel::SORT_BLOCKS, lines.scalar_type()}, device->default_subgroup_size, spec, push, io,
+            get_group_count(numel, static_cast<uint32_t>(SORT_BLOCK)));
+        current = next;
+    };
+
+    sort_blocks(std::min(padded, SORT_BLOCK), /*load=*/true);
+    for (int64_t block = 2 * SORT_BLOCK; block <= padded; block <<= 1) {
+        for (int64_t distance = block >> 1; distance >= SORT_BLOCK; distance >>= 1) step(block, distance);
+        sort_blocks(block, /*load=*/false);
     }
 
     return std::make_tuple(keys[current].narrow(1, 0, n), positions[current].narrow(1, 0, n));
