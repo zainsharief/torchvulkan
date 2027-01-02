@@ -21,31 +21,37 @@ namespace {
 // bump it when a stored config's values change meaning
 constexpr uint64_t TUNE_SCHEMA_VERSION = 2;
 
-// spaces up to this size try every config; larger ones descend from a spread of samples
-constexpr size_t EXHAUSTIVE_LIMIT = 32;
-constexpr size_t SEARCH_SAMPLES = 16;
-static_assert((SEARCH_SAMPLES & (SEARCH_SAMPLES - 1)) == 0, "samples are taken in bit-reversed order");
+// a search starts from the configs this shader's earlier searches settled on, for any shape, or from a spread of samples
+constexpr size_t MAX_KNOWN_STARTS = 8;
+constexpr size_t SAMPLES = 16;
+constexpr size_t SAMPLES_WITH_KNOWN = 2;
+static_assert((SAMPLES & (SAMPLES - 1)) == 0, "samples are taken in bit-reversed order");
+// a kernel is searched if one of its first KERNEL_TRIAL starts comes within KERNEL_FACTOR of the best, and dropped if it's
+// still LOSING_FACTOR behind after one round. One with FAMILIAR_KNOWN earlier picks that didn't win the last search is
+// dropped at LOSING_FACTOR before its first round
+constexpr size_t KERNEL_TRIAL = 8;
+constexpr double KERNEL_FACTOR = 3.0;
+constexpr double LOSING_FACTOR = 1.15;
+constexpr size_t FAMILIAR_KNOWN = 2;
+// each round times the neighbours of one config; a search ends after this many in a row without a config MIN_GAIN faster
+constexpr int PATIENCE = 2;
+constexpr double MIN_GAIN = 0.01;
+// recording a dispatch this short costs more than a faster config would save
+constexpr double SHORT_DISPATCH_NS = 10e3;
 
 // a full timing is the median of up to MAX_TIMING_SPANS spans, sized to about FULL_TIMING_TARGET_NS of GPU time
 constexpr size_t MAX_TIMING_SPANS = 5;
-constexpr double FULL_TIMING_TARGET_NS = 250e6;
-
-// only configs probing within this factor of the best full timing are timed in full
-constexpr double FULL_TIMING_FACTOR = 4.0;
-// a kernel still over HOPELESS_FACTOR after this many configs is abandoned; also the compile batch size
-constexpr size_t HOPELESS_AFTER = 4;
-constexpr double HOPELESS_FACTOR = 8.0;
-// a kernel whose samples all stay over this far behind another kernel's best isn't searched further
-constexpr double DESCENT_FACTOR = 3.0;
-// a kernel whose first config probes this far over the best is skipped
-constexpr double KERNEL_DROP_FACTOR = 20.0;
-// enough workgroups to fill a large GPU, few enough that an emulated kernel can't run for seconds
-constexpr uint64_t PROBE_MAX_WORKGROUPS = 512;
-// timed before each probe, so a probe whose workgroups each run long can't trip a GPU watchdog
+constexpr double FULL_TIMING_TARGET_NS = 100e6;
+// only configs estimated within this factor of the best are timed in full
+constexpr double FULL_TIMING_FACTOR = 1.5;
+// timed before all else, so a config whose workgroups each run long can't trip a GPU watchdog. So few leave most of a GPU
+// idle and read several times too slow, but a config past HOPELESS_FACTOR even so is out
 constexpr uint64_t FIRST_LOOK_WORKGROUPS = 64;
+constexpr double HOPELESS_FACTOR = 8.0;
+constexpr double MAX_PROBE_NS = 50e6;
 
-// cuts the grid to at most max_groups (keeping z, then y, whole) and returns the fraction kept;
-double shrink_to_probe(TuneDispatch& d, uint64_t max_groups = PROBE_MAX_WORKGROUPS)
+// cuts the grid to at most max_groups (keeping z, then y, whole) and returns the fraction kept
+double shrink(TuneDispatch& d, uint64_t max_groups)
 {
     const uint64_t full = uint64_t(d.groupX) * d.groupY * d.groupZ;
     if (full <= max_groups) return 1.0;
@@ -77,6 +83,35 @@ uint64_t fnv(uint64_t hash, const void* data, size_t size)
 {
     for (size_t i = 0; i < size; i++) hash = (hash ^ static_cast<const uint8_t*>(data)[i]) * 0x100000001b3ull;
     return hash;
+}
+
+// every config one param away under the same kernel, as params mean nothing to another one
+std::vector<TuneConfig> neighbours(const TuneSpace& space, const TuneConfig& config)
+{
+    std::optional<size_t> kernel = space.kernel_param();
+    std::vector<TuneConfig> result;
+    for (size_t i = 0; i < space.params.size(); i++) {
+        if (i == kernel) continue;
+        for (uint32_t option : space.params[i].options) {
+            TuneConfig changed = config;
+            changed.values[i] = option;
+            if (option != config.values[i] && space.admits(changed)) result.push_back(changed);
+        }
+    }
+    return result;
+}
+
+// count configs spread over all of them, in bit-reversed order, so any first few are spread out too
+std::vector<TuneConfig> spread(const std::vector<TuneConfig>& configs, size_t count)
+{
+    std::vector<TuneConfig> result;
+    for (size_t k = 0; k < count; k++) {
+        size_t reversed = 0;
+        for (size_t b = 1; b < count; b <<= 1) reversed = (reversed << 1) | ((k & b) ? 1 : 0);
+        const TuneConfig& config = configs[reversed * configs.size() / count];
+        if (result.empty() || result.back().values != config.values) result.push_back(config);
+    }
+    return result;
 }
 
 } // namespace
@@ -180,6 +215,7 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
 
     const uint64_t hash = torchvulkan::SHADER_BINARIES[binary].hash;
     TuneConfig cached;
+    std::vector<TuneConfig> known;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!loaded_) load();
@@ -192,6 +228,10 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
                 cached = std::move(config);
             }
         }
+        for (TuneConfig config : known_[hash]) {
+            config.names = space.names();
+            if (space.admits(config)) known.push_back(std::move(config));
+        }
     }
 
     TuningScratch scratch(device);
@@ -200,7 +240,7 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
     if (!cached.empty()) {
         try {
             TuneDispatch d = build(cached);
-            cached.ns = first_look(d) + d.extra_ns;
+            cached.ns = estimate(d, FIRST_LOOK_WORKGROUPS) + d.extra_ns;
         } catch (const c10::Error&) {
             // left unknown
         }
@@ -210,15 +250,19 @@ const TuneConfig& Autotuner::select(ShaderKey shader, const TuneKey& tuned, Make
         return it->second;
     }
 
-    TuneConfig best = fastest(space, build);
-    if (!best.empty() && best.ns > 0) {
-        TuneDispatch winner = build(best);
+    const std::vector<TuneConfig> found = fastest(space, known, build);
+    if (!found.empty() && found.front().ns > 0) {
+        TuneDispatch winner = build(found.front());
         device->shader_manager->prepare(winner.key, winner.subgroupSize, winner.spd, /* tuning = */ false);
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    auto [it, inserted] = results_.emplace(key, std::move(best));
-    if (inserted && !it->second.empty()) save(hash, tuned_id, it->second);
+    auto [it, inserted] = results_.emplace(key, found.empty() ? TuneConfig{} : found.front());
+    // the fastest last, as a later line wins and the newest pick is the next search's first start
+    for (size_t i = found.size(); inserted && i-- > 0;) {
+        remember(hash, found[i]);
+        save(hash, tuned_id, found[i]);
+    }
     return it->second;
 }
 
@@ -258,7 +302,14 @@ size_t Autotuner::choose(const TuneKey& key, const std::vector<std::function<boo
     for (size_t round = 0; round < MAX_TIMING_SPANS && (round == 0 || total < FULL_TIMING_TARGET_NS); round++) {
         for (size_t i = 0; i < routes.size(); i++) {
             if (!runs[i]) continue;
-            spans[i].push_back(device->shader_manager->timeSpan([&]() { routes[i](); }));
+            // a route of many small kernels can take longer to record than to run
+            double recorded = 0;
+            const double ran = device->shader_manager->timeSpan([&]() {
+                const auto begin = std::chrono::steady_clock::now();
+                routes[i]();
+                recorded = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - begin).count();
+            });
+            spans[i].push_back(std::max(ran, recorded));
             total += spans[i].back();
         }
     }
@@ -301,8 +352,17 @@ void Autotuner::load()
         fields.clear();
         std::string ns;
         if (fields >> ns && ns.rfind("ns=", 0) == 0) config.ns = std::strtod(ns.c_str() + 3, nullptr);
+        remember(hash, config);
         stored_[{hash, tuned_id}] = std::move(config);
     }
+}
+
+void Autotuner::remember(uint64_t hash, const TuneConfig& config)
+{
+    // assume active mutex
+    std::vector<TuneConfig>& known = known_[hash];
+    std::erase_if(known, [&](const TuneConfig& c) { return c.values == config.values; });
+    known.insert(known.begin(), config);
 }
 
 void Autotuner::save(uint64_t hash, uint64_t tuned_id, const TuneConfig& config)
@@ -341,6 +401,7 @@ void Autotuner::compile(const std::vector<TuneConfig>& configs, BuildDispatch bu
         }
     }
 
+    const auto start = std::chrono::steady_clock::now();
     std::atomic<size_t> next{0};
     auto work = [&]() {
         for (size_t i; (i = next++) < pipelines.size();) {
@@ -355,191 +416,155 @@ void Autotuner::compile(const std::vector<TuneConfig>& configs, BuildDispatch bu
     for (size_t t = 1; t < std::min(pipelines.size(), threads_); t++) pool.emplace_back(work);
     work();
     for (std::thread& t : pool) t.join();
+    if (log_)
+        std::cerr << "torchvulkan tune: compiled " << pipelines.size() << " pipelines in "
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s\n";
 }
 
-// times a slice of the grid and scales it to the whole, so a config whose workgroups each run long can't trip a GPU watchdog
-double Autotuner::first_look(const TuneDispatch& d)
+double Autotuner::span(const TuneDispatch& d, uint32_t runs)
 {
-    TuneDispatch first = d;
-    double share = shrink_to_probe(first, FIRST_LOOK_WORKGROUPS);
-    return device->shader_manager->getTimestamp(first.key, first.subgroupSize, first.spd, first.pcs, first.groupX, first.groupY, first.groupZ, 1) / share;
+    return device->shader_manager->getTimestamp(d.key, d.subgroupSize, d.spd, d.pcs, d.groupX, d.groupY, d.groupZ, runs);
 }
 
-TuneConfig Autotuner::fastest(const TuneSpace& space, BuildDispatch build)
+double Autotuner::estimate(const TuneDispatch& d, uint64_t max_groups)
+{
+    TuneDispatch part = d;
+    const double share = shrink(part, max_groups);
+    span(part, 1); // the first run also loads the pipeline and touches new memory
+    return span(part, 1) / share;
+}
+
+double Autotuner::time(const TuneDispatch& d, double best)
+{
+    double ns = estimate(d, FIRST_LOOK_WORKGROUPS);
+    if (ns + d.extra_ns > HOPELESS_FACTOR * best) return ns + d.extra_ns;
+
+    const uint64_t groups = uint64_t(d.groupX) * d.groupY * d.groupZ;
+    ns = estimate(d, std::max(FIRST_LOOK_WORKGROUPS, static_cast<uint64_t>(groups * std::min(1.0, MAX_PROBE_NS / ns))));
+    // too long to run whole, the estimate stands; the caller splits the dispatch
+    if (ns + d.extra_ns > FULL_TIMING_FACTOR * best || ns > MAX_DISPATCH_NS) return ns + d.extra_ns;
+
+    // short kernels get 3 runs per span against noise; long ones fewer spans
+    ns = std::clamp(ns, 1.0, FULL_TIMING_TARGET_NS);
+    const uint32_t runs = ns * 3 * MAX_TIMING_SPANS <= FULL_TIMING_TARGET_NS ? 3 : 1;
+    std::vector<double> spans(std::clamp<size_t>(static_cast<size_t>(FULL_TIMING_TARGET_NS / (ns * runs)), 1, MAX_TIMING_SPANS));
+    for (double& s : spans) s = span(d, runs);
+    std::nth_element(spans.begin(), spans.begin() + spans.size() / 2, spans.end());
+    return spans[spans.size() / 2] + d.extra_ns;
+}
+
+// every kernel's fastest config, the fastest kernel first: a best-first search that times the neighbours of the fastest
+// config not expanded yet, over and over. Compiling is most of its cost, so configs are timed in groups compiled together
+std::vector<TuneConfig> Autotuner::fastest(const TuneSpace& space, const std::vector<TuneConfig>& known, BuildDispatch build)
 {
     const std::vector<TuneConfig> configs = space.configs();
     if (configs.empty()) return {};
-    if (configs.size() == 1 || !device->shader_manager->supportsTimestamps()) return configs.front();
+    if (configs.size() == 1 || !device->shader_manager->supportsTimestamps()) return {configs.front()};
+
+    // not a TORCH_WARN, as Python holds those back until the op, and so its tuning, is over
+    static std::atomic_flag warned;
+    if (!warned.test_and_set())
+        std::cerr << "torchvulkan [WARNING]: Tuning kernels for this device, so this run may be slower. Later runs reuse the results.\n";
 
     const auto start = std::chrono::steady_clock::now();
     auto elapsed = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); };
 
-    // every config timed so far (probe or full), and the best full timing over all kernels
-    struct Timing { double time; bool full; };
-    std::map<std::vector<uint32_t>, Timing> timed;
-    double best_time = std::numeric_limits<double>::infinity();
-    auto over_budget = [&]() { return budget_seconds_ > 0 && !std::isinf(best_time) && elapsed() > budget_seconds_; };
-
+    using Values = std::vector<uint32_t>;
+    constexpr double NEVER = std::numeric_limits<double>::infinity();
+    std::map<Values, double> times;
+    TuneConfig best{.values = {}, .ns = NEVER, .names = space.names()};
     std::exception_ptr first_error;
+    auto over_budget = [&]() { return budget_seconds_ > 0 && !best.empty() && elapsed() > budget_seconds_; };
 
-    auto span_of = [&](const TuneDispatch& d, uint32_t runs) {
-        return device->shader_manager->getTimestamp(d.key, d.subgroupSize, d.spd, d.pcs, d.groupX, d.groupY, d.groupZ, runs);
-    };
-
-    auto time_of = [&](const TuneConfig& c, bool probe) {
-        double time = std::numeric_limits<double>::infinity();
-        auto known = timed.find(c.values);
-        if (known != timed.end() && (known->second.full || known->second.time > FULL_TIMING_FACTOR * best_time)) return known->second.time;
-        try {
-            TuneDispatch d = build(c);
-            if (known != timed.end()) {
-                time = known->second.time;
-            } else {
-                TuneDispatch part = d;
-                double share = shrink_to_probe(part);
-                double estimate = first_look(d);
-                if (2 * estimate * share > MAX_DISPATCH_NS) {
-                    time = estimate + d.extra_ns;
-                } else {
-                    span_of(part, 1);
-                    time = span_of(part, 2) / share + d.extra_ns;
-                }
-                timed[c.values] = {time, false};
+    auto time_all = [&](std::vector<TuneConfig> candidates) {
+        if (over_budget()) return;
+        std::erase_if(candidates, [&](const TuneConfig& c) { return times.count(c.values) > 0; });
+        compile(candidates, build);
+        for (const TuneConfig& c : candidates) {
+            if (over_budget()) return;
+            auto [entry, added] = times.emplace(c.values, NEVER);
+            if (!added) continue;
+            try {
+                entry->second = time(build(c), best.ns);
+            } catch (const c10::Error&) {
+                if (!first_error) first_error = std::current_exception();
             }
-            if (!probe && time <= FULL_TIMING_FACTOR * best_time && time - d.extra_ns > MAX_DISPATCH_NS) {
-                // too long to run whole, so the probe's estimate stands; the caller splits the dispatch
-                timed[c.values] = {time, true};
-                best_time = std::min(best_time, time);
-            } else if (!probe && time <= FULL_TIMING_FACTOR * best_time) {
-                // short kernels get 3 runs per span against noise; long ones fewer spans
-                const double estimate = std::clamp(time - d.extra_ns, 1.0, FULL_TIMING_TARGET_NS);
-                const uint32_t runs = estimate * 3 * MAX_TIMING_SPANS <= FULL_TIMING_TARGET_NS ? 3 : 1;
-                const size_t span_count = std::clamp<size_t>(static_cast<size_t>(FULL_TIMING_TARGET_NS / (estimate * runs)), 1, MAX_TIMING_SPANS);
-                std::vector<double> spans(span_count);
-                for (double& span : spans) span = span_of(d, runs);
-                std::nth_element(spans.begin(), spans.begin() + spans.size() / 2, spans.end());
-                time = spans[spans.size() / 2] + d.extra_ns;
-                timed[c.values] = {time, true};
-                best_time = std::min(best_time, time);
-            }
-        } catch (const c10::Error&) {
-            // a config the driver cannot build is skipped
-            if (!first_error) first_error = std::current_exception();
-            timed[c.values] = {time, true};
-        }
-        if (log_) std::cerr << "torchvulkan tune: " << describe(space, c) << (probe ? " probe " : " ") << time / 1e6 << " ms\n";
-        return time;
-    };
-
-    auto compile_new = [&](const std::vector<TuneConfig>& batch) {
-        std::vector<TuneConfig> todo;
-        for (const TuneConfig& c : batch) if (!timed.count(c.values)) todo.push_back(c);
-        if (todo.empty()) return;
-        const double t0 = elapsed();
-        compile(todo, build);
-        if (log_) std::cerr << "torchvulkan tune: compiled " << todo.size() << " pipelines in " << elapsed() - t0 << " s\n";
-    };
-
-    auto search = [&](const TuneSpace& part) {
-        const std::vector<TuneConfig> own = part.configs();
-        TuneConfig best;
-        double best_own = std::numeric_limits<double>::infinity();
-        std::set<std::vector<uint32_t>> considered;
-
-        // times a config once; returns whether it is this kernel's fastest so far
-        auto consider = [&](const TuneConfig& c)
-        {
-            if (!considered.insert(c.values).second) return false;
-            double time = time_of(c, false);
-            if (time >= best_own) return false;
-            best_own = time;
-            best = c;
-            return true;
-        };
-        auto hopeless = [&]() { return considered.size() >= HOPELESS_AFTER && best_own > HOPELESS_FACTOR * best_time; };
-
-        // samples in bit-reversed order, so each batch spreads over the whole space rather than covering one stretch of
-        // it (configs() varies the last param fastest, so a stretch mostly differs in the last params)
-        std::vector<TuneConfig> samples;
-        if (own.size() <= EXHAUSTIVE_LIMIT) samples = own;
-        else for (size_t k = 0; k < SEARCH_SAMPLES; k++)
-        {
-            size_t reversed = 0;
-            for (size_t b = 1; b < SEARCH_SAMPLES; b <<= 1) reversed = (reversed << 1) | ((k & b) ? 1 : 0);
-            samples.push_back(own[reversed * own.size() / SEARCH_SAMPLES]);
-        }
-
-        // in batches, so a hopeless kernel stops before compiling everything
-        for (size_t i = 0; i < samples.size(); i += HOPELESS_AFTER)
-        {
-            std::vector<TuneConfig> batch(samples.begin() + i, samples.begin() + std::min(i + HOPELESS_AFTER, samples.size()));
-            compile_new(batch);
-            for (const TuneConfig& c : batch) consider(c);
-            if (hopeless() || over_budget()) return std::pair{best, best_own};
-        }
-        if (own.size() <= EXHAUSTIVE_LIMIT || best_own > DESCENT_FACTOR * best_time) return std::pair{best, best_own};
-
-        // coordinate descent: try every option of one param at a time, keep the fastest, until a pass finds nothing faster
-        bool improved = !best.empty();
-        while (improved && !over_budget())
-        {
-            improved = false;
-            for (size_t i = 0; i < part.params.size() && !over_budget(); i++)
-            {
-                std::vector<TuneConfig> candidates;
-                for (uint32_t option : part.params[i].options)
-                {
-                    TuneConfig candidate = best;
-                    candidate.values[i] = option;
-                    if (!considered.count(candidate.values) && part.admits(candidate)) candidates.push_back(candidate);
-                }
-                compile_new(candidates);
-                for (const TuneConfig& c : candidates) if (consider(c)) improved = true;
+            if (log_) std::cerr << "torchvulkan tune: " << describe(space, c) << " " << entry->second / 1e6 << " ms\n";
+            if (entry->second < best.ns) {
+                best.values = c.values;
+                best.ns = entry->second;
             }
         }
-        return std::pair{best, best_own};
     };
 
-    // kernels' params don't connect, so a descent can't cross kernels: search each separately
-    struct Part { TuneSpace space; uint32_t kernel; double probe; };
-    std::vector<Part> parts;
+    // each kernel is searched apart, as no change of one param leads from one to another
     std::optional<size_t> kernel_param = space.kernel_param();
-    if (!kernel_param) parts.push_back({space, 0, 0.0});
-    else {
-        for (uint32_t kernel : space.params[*kernel_param].options) {
-            TuneSpace part = space;
-            part.params[*kernel_param].options = {kernel};
-            if (!part.configs().empty()) parts.push_back({part, kernel, 0.0});
+    auto kernel_of = [&](const Values& values) { return kernel_param ? values[*kernel_param] : 0; };
+    auto fastest_of = [&](uint32_t kernel, const std::set<Values>& except) {
+        TuneConfig fastest{.values = {}, .ns = NEVER, .names = best.names};
+        for (const auto& [values, ns] : times) {
+            if (ns >= fastest.ns || kernel_of(values) != kernel || except.count(values)) continue;
+            fastest.values = values;
+            fastest.ns = ns;
         }
+        return fastest;
+    };
+
+    std::map<uint32_t, std::vector<TuneConfig>> by_kernel;
+    for (const TuneConfig& c : configs) by_kernel[kernel_of(c.values)].push_back(c);
+
+    struct Kernel {
+        uint32_t id;
+        std::vector<TuneConfig> starts;
+        size_t known = 0;
+        double ns = 0;
+    };
+    std::vector<Kernel> kernels;
+    for (const auto& [id, own] : by_kernel) {
+        Kernel kernel{id, {}};
+        for (const TuneConfig& c : known) {
+            if (kernel_of(c.values) == id && kernel.starts.size() < MAX_KNOWN_STARTS) kernel.starts.push_back(c);
+        }
+        kernel.known = kernel.starts.size();
+        for (const TuneConfig& c : spread(own, kernel.known ? SAMPLES_WITH_KNOWN : SAMPLES)) kernel.starts.push_back(c);
+        kernels.push_back(std::move(kernel));
     }
 
-    // probe each kernel's first config and search the fastest kernel first, so it sets the bar for the rest
-    if (parts.size() > 1) {
-        std::vector<TuneConfig> probes;
-        for (const Part& p : parts) probes.push_back(p.space.configs().front());
-        compile_new(probes);
-        for (size_t i = 0; i < parts.size(); i++) parts[i].probe = time_of(probes[i], true);
-        std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.probe < b.probe; });
+    // a few of every kernel's starts say which are worth searching; one is enough to show a short dispatch
+    for (size_t trial : {size_t(1), KERNEL_TRIAL}) {
+        if (best.ns < SHORT_DISPATCH_NS) break;
+        std::vector<TuneConfig> starts;
+        for (const Kernel& k : kernels) starts.insert(starts.end(), k.starts.begin(), k.starts.begin() + std::min(trial, k.starts.size()));
+        time_all(starts);
     }
+    for (Kernel& k : kernels) k.ns = fastest_of(k.id, {}).ns;
+    std::stable_sort(kernels.begin(), kernels.end(), [](const Kernel& a, const Kernel& b) { return a.ns < b.ns; });
 
-    TuneConfig best;
-    double best_overall = std::numeric_limits<double>::infinity();
-    for (const Part& part : parts)
-    {
-        if (&part != &parts.front() && part.probe > KERNEL_DROP_FACTOR * best_time) {
-            if (log_) std::cerr << "torchvulkan tune: dropping kernel " << part.kernel << " (probe " << part.probe / best_time << "x the best)\n";
-            continue;
-        }
-        auto [config, time] = search(part.space);
-        if (time < best_overall) {
-            best = config;
-            best_overall = time;
+    for (const Kernel& kernel : kernels) {
+        if (best.ns < SHORT_DISPATCH_NS) break;
+        const bool keeps_losing = kernel.known >= FAMILIAR_KNOWN && kernel_of(known.front().values) != kernel.id;
+        if (kernel.ns > (keeps_losing ? LOSING_FACTOR : KERNEL_FACTOR) * best.ns) continue;
+        time_all(kernel.starts);
+
+        std::set<Values> expanded;
+        for (int stale = 0; stale < PATIENCE && best.ns >= SHORT_DISPATCH_NS && !over_budget();) {
+            const double before = fastest_of(kernel.id, {}).ns;
+            const TuneConfig next = fastest_of(kernel.id, expanded);
+            if (next.empty() || (!expanded.empty() && before > LOSING_FACTOR * best.ns)) break;
+            expanded.insert(next.values);
+            time_all(neighbours(space, next));
+            stale = fastest_of(kernel.id, {}).ns < (1 - MIN_GAIN) * before ? 0 : stale + 1;
         }
     }
-
-    if (log_) std::cerr << "torchvulkan tune: chose " << describe(space, best) << " " << best_overall / 1e6 << " ms after " << elapsed() << " s, "
-                              << timed.size() << " configs\n";
     if (best.empty() && first_error) std::rethrow_exception(first_error);
-    best.ns = best_overall;
-    return best;
+
+    std::vector<TuneConfig> found;
+    for (const Kernel& kernel : kernels) found.push_back(fastest_of(kernel.id, {}));
+    std::erase_if(found, [](const TuneConfig& c) { return c.empty(); });
+    std::sort(found.begin(), found.end(), [](const TuneConfig& a, const TuneConfig& b) { return a.ns < b.ns; });
+
+    if (log_)
+        std::cerr << "torchvulkan tune: chose " << describe(space, best) << " " << best.ns / 1e6 << " ms after " << elapsed() << " s, " << times.size()
+                  << " configs\n";
+    return found;
 }

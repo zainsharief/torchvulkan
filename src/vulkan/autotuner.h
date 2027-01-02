@@ -91,6 +91,7 @@ private:
     std::mutex mutex_;
     std::map<std::pair<uint32_t, uint64_t>, TuneConfig> results_; // (shader binary, TuneKey id)
     std::map<std::pair<uint64_t, uint64_t>, TuneConfig> stored_; // (binary hash, TuneKey id and param names)
+    std::map<uint64_t, std::vector<TuneConfig>> known_; // a binary's distinct picks over all shapes, newest first
     std::map<uint64_t, size_t> chosen_;
     uint64_t routes_hash_; // of every binary, as a route can run any kernel
     std::string path_;
@@ -102,8 +103,11 @@ private:
 
     void load();
     void save(uint64_t hash, uint64_t tuned_id, const TuneConfig& config);
+    void remember(uint64_t hash, const TuneConfig& config);
 
-    double first_look(const TuneDispatch& d);
-    TuneConfig fastest(const TuneSpace& space, BuildDispatch build);
+    double span(const TuneDispatch& d, uint32_t runs);
+    double estimate(const TuneDispatch& d, uint64_t max_groups);
+    double time(const TuneDispatch& d, double best);
+    std::vector<TuneConfig> fastest(const TuneSpace& space, const std::vector<TuneConfig>& known, BuildDispatch build);
     void compile(const std::vector<TuneConfig>& configs, BuildDispatch build);
 };
