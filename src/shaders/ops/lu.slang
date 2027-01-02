@@ -8,6 +8,8 @@ public struct LuPushConstants
     public uint64_t pivots;
     public uint m;
     public uint n;
+    public uint first;
+    public uint last;
 }
 
 // LAPACK's dgetf2
@@ -20,7 +22,7 @@ void luKernel<T : __BuiltinFloatingPointType>(uint b, uint lane, LuPushConstants
     T* a = (T*)pcs.a + int64_t(b) * m * n;
     int* pivots = (int*)pcs.pivots + int64_t(b) * steps;
 
-    for (int j = 0; j < steps; j++)
+    for (int j = int(pcs.first); j < int(pcs.last); j++)
     {
         if (lane == 0)
         {

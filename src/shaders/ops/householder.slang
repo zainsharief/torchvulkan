@@ -15,6 +15,8 @@ public struct HouseholderPushConstants
     public uint k;
     public uint cm;
     public uint cn;
+    public uint first;
+    public uint last;
 }
 
 // LAPACK's dgeqr2
@@ -26,7 +28,7 @@ void geqrf<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushCon
     T* a = (T*)pcs.a + int64_t(b) * m * n;
     T* tau = (T*)pcs.tau + int64_t(b) * k;
 
-    for (int j = 0; j < k; j++)
+    for (int j = int(pcs.first); j < int(pcs.last); j++)
     {
         if (lane == 0)
         {
@@ -79,16 +81,20 @@ void orgqr<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushCon
     T* a = (T*)pcs.a + int64_t(b) * m * n;
     T* tau = (T*)pcs.tau + int64_t(b) * k;
 
-    for (int idx = int(lane); idx < m * (n - k); idx += int(WG_x))
+    if (pcs.first == 0)
     {
-        int i = idx / (n - k);
-        int c = k + idx % (n - k);
-        a[i * n + c] = (i == c) ? T(1) : T(0);
+        for (int idx = int(lane); idx < m * (n - k); idx += int(WG_x))
+        {
+            int i = idx / (n - k);
+            int c = k + idx % (n - k);
+            a[i * n + c] = (i == c) ? T(1) : T(0);
+        }
     }
     AllMemoryBarrierWithGroupSync();
 
-    for (int j = k - 1; j >= 0; j--)
+    for (int step = int(pcs.first); step < int(pcs.last); step++)
     {
+        int j = k - 1 - step;
         // lavapipe loads tau[-1] after the last iteration
         T t = tau[max(j, 0)];
         if (j < n - 1)
@@ -128,7 +134,7 @@ void ormqr<T : __BuiltinFloatingPointType>(uint b, uint lane, HouseholderPushCon
 
     // Q C applies H(k) first and Q^T C applies H(1) first; from the right the order flips
     bool forward = (LEFT != 0) == (TRANSPOSE != 0);
-    for (int step = 0; step < k; step++)
+    for (int step = int(pcs.first); step < int(pcs.last); step++)
     {
         int j = forward ? step : k - 1 - step;
         T t = tau[j];
