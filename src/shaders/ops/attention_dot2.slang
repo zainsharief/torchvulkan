@@ -21,6 +21,7 @@ import helpers.dot2;
 [[vk::constant_id(0)]] const uint GROUP = 1;
 [[vk::constant_id(1)]] const uint HEAD = 128;
 [[vk::constant_id(2)]] const uint CAUSAL = 0;
+[[vk::constant_id(3)]] const uint MODE = 0; // backward: 1 for dK and dV, 2 for dQ
 
 static const uint D_MAX = 128;
 static const uint D = HEAD;
@@ -49,9 +50,14 @@ static groupshared uint4 sQ[(D_MAX / 2) * ROWQ / 4];
 static groupshared uint4 sKV[KV_WORDS / 4]; // K, then V
 static groupshared uint4 sP[KP * ROWP / 4];
 
+// AMD truncates to float16: with the significand already rounded to 11 bits, its conversion is exact down to float16's
+// subnormals, for less than halfFromFloat
+half roundedHalf(float x) { return half(asfloat((asuint(x) + 0x1000) & 0xffffe000)); }
+
+// two halves rounded to nearest, as every float16 store is (the conversion's own rounding is the driver's)
 uint packHalf2(float a, float b)
 {
-    return bit_cast<uint>(half2(half(a), half(b)));
+    return halfBitsFromFloat(a) | (halfBitsFromFloat(b) << 16);
 }
 
 uint4 packPairs(uint2 r0, uint2 r1)
@@ -136,8 +142,8 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
     uint h = wg.y;
     uint b = wg.z;
     uint kvh = h / GROUP;
-    uint row0 = wg.x * BR;
     uint L = pcs.L;
+    uint row0 = firstRow(wg.x, BR, L, CAUSAL == 1);
     uint S = pcs.S;
     uint64_t q_base = pcs.q + uint64_t(b * pcs.q_batch + h * pcs.q_head) * 2;
     uint64_t k_base = pcs.k + uint64_t(b * pcs.k_batch + kvh * pcs.k_head) * 2;
@@ -237,12 +243,11 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             float pv[SC];
             // a masked key's -1e30 times a tiny scale is not far below the scores: its weight is 0 outright
             [ForceUnroll] for (uint j = 0; j < SC; j++) pv[j] = s[i][j] == -1.0e30 ? 0.0 : exp2(s[i][j] * scale_log2 - m_new);
-            // the row sum adds P as rounded for P V: AMD's conversion rounds toward zero, and dividing by the sum of
-            // the same rounded weights keeps that from biasing the output low
+            // the row sum adds P as rounded for P V
             float sum = 0.0;
             [ForceUnroll] for (uint q = 0; q < SC / 2; q++)
             {
-                pw[i][q] = packHalf2(pv[2 * q], pv[2 * q + 1]);
+                pw[i][q] = bit_cast<uint>(half2(roundedHalf(pv[2 * q]), roundedHalf(pv[2 * q + 1])));
                 float2 r = float2(bit_cast<half2>(pw[i][q]));
                 sum += r.x + r.y;
             }
@@ -329,13 +334,345 @@ void attentionDot2<P : IDot2>(uint3 li, uint3 wg, AttentionPushConstants pcs)
             {
                 if (jj >= D / 32) continue;
                 uint col = tx * 4 + 32 * jj;
-                // rounded to nearest, as every float16 store is (the conversion's own rounding is the driver's)
-                uint2 w = uint2(halfBitsFromFloat(o[i][4 * jj] * inv) | (halfBitsFromFloat(o[i][4 * jj + 1] * inv) << 16),
-                                halfBitsFromFloat(o[i][4 * jj + 2] * inv) | (halfBitsFromFloat(o[i][4 * jj + 3] * inv) << 16));
-                *(uint2*)(out + uint64_t(col) * 2) = w;
+                *(uint2*)(out + uint64_t(col) * 2) = uint2(
+                    packHalf2(o[i][4 * jj] * inv, o[i][4 * jj + 1] * inv), packHalf2(o[i][4 * jj + 2] * inv, o[i][4 * jj + 3] * inv));
             }
             // natural-log logsumexp of the scaled scores, as the other attention kernels write it
             if (tx == 0) ((float*)pcs.lse)[(b * pcs.heads + h) * L + row] = (m[i] + log2(total)) * LN2;
+        }
+    }
+}
+
+// float16 attention backward on packed dot products (v_dot2_f32_f16 on AMD), head size 64 or 128, no bias, optionally
+// causal, from the forward's logsumexp and delta = rowsum(dO O). MODE 1 (dK, dV): a workgroup owns 32 keys of a key head
+// and streams the rows of its query heads 16 at a time. MODE 2 (dQ): a workgroup owns 32 query rows and streams the keys
+// 16 at a time. For each streamed block: S = own . stream and dP = own' . stream' over D pairs (KV: K Qᵀ and V dOᵀ;
+// Q: Q Kᵀ and dO Vᵀ), P = exp(S scale - lse), dS = P (dP - delta), then P and dS, rounded to float16 pairs along the
+// streamed axis, times the streamed block in pairs along it: dV += Pᵀ dO, dK += dSᵀ Q (KV) or dQ += dS K (Q).
+//
+// Thread t = 8 ty + tx owns items 2 ty, 2 ty + 1 of the 32 and streamed items 2 tx, 2 tx + 1 of a block's scores, and
+// output columns tx * 4 + 32 (j / 4) + j % 4 (j < D / 8). Shared memory: the own items as rows of D pairs (fixed), the
+// streamed block as rows of D pairs for the scores, so a thread reads 4 D pairs of an item at once, and then, in the
+// same space, as [item pair][D] for the products; P and dS as [item pair][own item]. Rows past the end read the last row
+// and get no weight. Arrays and loops are sized for D_MAX with the head size as a guard (see the forward).
+
+static const uint OWN = 32;
+static const uint BLK = 16; // streamed items per block
+static const uint OWN_ITEMS_MAX = OWN * (D_MAX / 8) / WGT; // 8-half runs per thread
+static const uint OWN_ITEMS = OWN * (D / 8) / WGT;
+static const uint RUNS = D / 8; // 8-half runs per row
+// rows padded by 4 words: 16-byte aligned, and rows read together land on different banks
+static const uint ROW_DP = DP + 4;
+static const uint ROW_OWN = OWN + 4;
+static const uint ROW_D = D + 4;
+static const uint OWN_WORDS = OWN * (D_MAX / 2 + 4);
+static const uint BLK_WORDS = BLK * (D_MAX / 2 + 4) > (BLK / 2) * (D_MAX + 4) ? BLK * (D_MAX / 2 + 4) : (BLK / 2) * (D_MAX + 4);
+static const uint PS_WORDS = (BLK / 2) * ROW_OWN;
+
+static groupshared uint4 sOwnA[OWN_WORDS / 4]; // KV: K, Q: Q
+static groupshared uint4 sOwnB[OWN_WORDS / 4]; // KV: V, Q: dO
+static groupshared uint4 sBlkA[BLK_WORDS / 4]; // KV: Q, Q: K (rows, then item pairs)
+static groupshared uint4 sBlkB[BLK_WORDS / 4]; // KV: dO, Q: V (rows; KV: then item pairs)
+static groupshared uint4 sBlkP[PS_WORDS / 4];
+static groupshared uint4 sBlkDS[PS_WORDS / 4];
+
+// a run of 4 D pairs into its row
+void stashRow(bool own, bool a, uint item, uint run, uint4 x)
+{
+    uint i = item * (ROW_DP / 4) + run;
+    if (own) { if (a) sOwnA[i] = x; else sOwnB[i] = x; }
+    else { if (a) sBlkA[i] = x; else sBlkB[i] = x; }
+}
+
+uint2 readPS(bool ds, uint index)
+{
+    uint4 x = ds ? sBlkDS[index / 4] : sBlkP[index / 4];
+    return (index % 4) == 0 ? x.xy : x.zw;
+}
+
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void attention_dot2_backward_main<T : ITorchVulkan>( // built for float16 only
+    uint3 li : SV_GroupThreadID,
+    uint3 wg : SV_GroupID,
+    uniform AttentionBackwardPushConstants pcs)
+{
+    attentionDot2Backward<Dot2Valve>(li, wg, pcs);
+}
+
+// without VK_VALVE_shader_mixed_float_dot_product: the same kernel, its pair products in plain float math
+[shader("compute")]
+[numthreads(128, 1, 1)]
+void attention_dot2_plain_backward_main<T : ITorchVulkan>(
+    uint3 li : SV_GroupThreadID,
+    uint3 wg : SV_GroupID,
+    uniform AttentionBackwardPushConstants pcs)
+{
+    attentionDot2Backward<Dot2Plain>(li, wg, pcs);
+}
+
+void attentionDot2Backward<P : IDot2>(uint3 li, uint3 wg, AttentionBackwardPushConstants pcs)
+{
+    const bool KV = MODE == 1;
+    uint t = li.x;
+    uint tx = t % 8;
+    uint ty = t / 8;
+    uint b = wg.z;
+    uint L = pcs.L;
+    uint S = pcs.S;
+    uint hq = pcs.heads;
+    BackwardStrides st = backwardStrides(pcs.metadata);
+    // KV: wg.y is the key head and the query heads kvh * GROUP .. + GROUP - 1 are streamed; Q: wg.y is the query head
+    uint head = wg.y;
+    uint own0 = wg.x * OWN;
+    uint own_len = KV ? S : L;
+    uint blk_len = KV ? L : S;
+    const float LOG2E = 1.4426950408889634;
+    float scale_log2 = pcs.scale * LOG2E;
+
+    uint kvh = KV ? head : head / GROUP;
+    uint64_t k_base = pcs.k + uint64_t(b * st.k.x + kvh * st.k.y) * 2;
+    uint64_t v_base = pcs.v + uint64_t(b * st.v.x + kvh * st.v.y) * 2;
+
+    // the own items, fixed: KV K and V, Q Q and dO
+    {
+        uint64_t a_base = KV ? k_base : pcs.q + uint64_t(b * st.q.x + head * st.q.y) * 2;
+        uint64_t b_base = KV ? v_base : pcs.grad_out + uint64_t(b * st.grad_out.x + head * st.grad_out.y) * 2;
+        [ForceUnroll] for (uint p = 0; p < OWN_ITEMS_MAX; p++)
+        {
+            uint item = t + p * WGT;
+            if (p < OWN_ITEMS)
+            {
+                uint row = min(own0 + item % OWN, own_len - 1);
+                stashRow(true, true, item % OWN, item / OWN, loadRun(a_base, KV ? st.k.z : st.q.z, row, item / OWN));
+                stashRow(true, false, item % OWN, item / OWN, loadRun(b_base, KV ? st.v.z : st.grad_out.z, row, item / OWN));
+            }
+        }
+    }
+
+    float acc1[2][OC_MAX]; // KV: dV, Q: dQ
+    float acc2[2][OC_MAX]; // KV: dK
+    [ForceUnroll] for (uint o = 0; o < 2; o++)
+    {
+        [ForceUnroll] for (uint j = 0; j < OC_MAX; j++) { acc1[o][j] = 0.0; acc2[o][j] = 0.0; }
+    }
+
+    // Q mode: lse and delta of the own rows, fixed
+    float own_lse[2], own_delta[2];
+    if (!KV)
+    {
+        [ForceUnroll] for (uint o = 0; o < 2; o++)
+        {
+            uint row = min(own0 + 2 * ty + o, L - 1);
+            own_lse[o] = ((float*)pcs.lse)[(b * hq + head) * L + row] * LOG2E;
+            own_delta[o] = ((float*)pcs.delta)[(b * hq + head) * L + row];
+        }
+    }
+
+    // a block's loads: item i < BLK / 2 * RUNS covers item pair i / RUNS, run i % RUNS, as its two rows
+    bool loader = t < (BLK / 2) * RUNS;
+    uint lp = t / RUNS;
+    uint lrun = t % RUNS;
+    // with CAUSAL, rows before the first own key see none of them (KV), and keys past the last own row are seen by none
+    // of them (Q)
+    uint first_blk = (CAUSAL == 1 && KV) ? own0 / BLK : 0;
+    uint stream_end = (CAUSAL == 1 && !KV) ? min(blk_len, own0 + OWN) : blk_len;
+    uint blocks = (stream_end + BLK - 1) / BLK;
+    uint passes = KV ? GROUP : 1;
+    for (uint g = 0; g < passes; g++)
+    {
+        uint qh = KV ? head * GROUP + g : head;
+        uint64_t q_base = pcs.q + uint64_t(b * st.q.x + qh * st.q.y) * 2;
+        uint64_t o_base = pcs.grad_out + uint64_t(b * st.grad_out.x + qh * st.grad_out.y) * 2;
+        uint64_t blk_a = KV ? q_base : k_base;
+        uint64_t blk_b = KV ? o_base : v_base;
+        uint stride_a = KV ? st.q.z : st.k.z;
+        uint stride_b = KV ? st.grad_out.z : st.v.z;
+        uint stats = (b * hq + qh) * L;
+
+        uint4 ra0 = uint4(0), ra1 = uint4(0), rb0 = uint4(0), rb1 = uint4(0);
+        if (loader)
+        {
+            uint f0 = first_blk * BLK;
+            ra0 = loadRun(blk_a, stride_a, min(f0 + 2 * lp, blk_len - 1), lrun);
+            ra1 = loadRun(blk_a, stride_a, min(f0 + 2 * lp + 1, blk_len - 1), lrun);
+            rb0 = loadRun(blk_b, stride_b, min(f0 + 2 * lp, blk_len - 1), lrun);
+            rb1 = loadRun(blk_b, stride_b, min(f0 + 2 * lp + 1, blk_len - 1), lrun);
+        }
+
+        for (uint blk = first_blk; blk < blocks; blk++)
+        {
+            uint c0 = blk * BLK;
+            GroupMemoryBarrierWithGroupSync(); // the previous block's item pairs are no longer read
+            if (loader)
+            {
+                stashRow(false, true, 2 * lp, lrun, ra0);
+                stashRow(false, true, 2 * lp + 1, lrun, ra1);
+                stashRow(false, false, 2 * lp, lrun, rb0);
+                stashRow(false, false, 2 * lp + 1, lrun, rb1);
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            // S and dP for own items 2 ty + o and streamed items 2 tx + e
+            float s[2][2], dp[2][2];
+            [ForceUnroll] for (uint o = 0; o < 2; o++)
+            {
+                [ForceUnroll] for (uint e = 0; e < 2; e++) { s[o][e] = 0.0; dp[o][e] = 0.0; }
+            }
+            // 4 D pairs of each item per read; as indices a base plus a run, so one running address per row
+            uint own_row = (2 * ty) * (ROW_DP / 4);
+            uint blk_row = (2 * tx) * (ROW_DP / 4);
+            [loop] for (uint r = 0; r < DP / 4; r++)
+            {
+                uint4 oa[2], ob[2], ba[2], bb[2];
+                [ForceUnroll] for (uint u = 0; u < 2; u++)
+                {
+                    oa[u] = sOwnA[own_row + u * (ROW_DP / 4) + r];
+                    ob[u] = sOwnB[own_row + u * (ROW_DP / 4) + r];
+                    ba[u] = sBlkA[blk_row + u * (ROW_DP / 4) + r];
+                    bb[u] = sBlkB[blk_row + u * (ROW_DP / 4) + r];
+                }
+                [ForceUnroll] for (uint q = 0; q < 4; q++)
+                {
+                    [ForceUnroll] for (uint o = 0; o < 2; o++)
+                    {
+                        [ForceUnroll] for (uint e = 0; e < 2; e++)
+                        {
+                            s[o][e] = P.acc(oa[o][q], ba[e][q], s[o][e]);
+                            dp[o][e] = P.acc(ob[o][q], bb[e][q], dp[o][e]);
+                        }
+                    }
+                }
+            }
+
+            // P and dS; the row's lse and delta are the streamed item's (KV) or the own item's (Q)
+            float blk_lse[2], blk_delta[2];
+            if (KV)
+            {
+                [ForceUnroll] for (uint e = 0; e < 2; e++)
+                {
+                    uint row = min(c0 + 2 * tx + e, L - 1);
+                    blk_lse[e] = ((float*)pcs.lse)[stats + row] * LOG2E;
+                    blk_delta[e] = ((float*)pcs.delta)[stats + row];
+                }
+            }
+            uint pw[2], dsw[2];
+            [ForceUnroll] for (uint o = 0; o < 2; o++)
+            {
+                float pv[2], dv[2];
+                [ForceUnroll] for (uint e = 0; e < 2; e++)
+                {
+                    uint item = c0 + 2 * tx + e;
+                    float lse = KV ? blk_lse[e] : own_lse[o];
+                    float delta = KV ? blk_delta[e] : own_delta[o];
+                    uint key = KV ? own0 + 2 * ty + o : item;
+                    uint row = KV ? item : own0 + 2 * ty + o;
+                    bool seen = item < blk_len && (CAUSAL == 0 || key <= row);
+                    pv[e] = seen ? exp2(s[o][e] * scale_log2 - lse) : 0.0;
+                    dv[e] = pv[e] * (dp[o][e] - delta);
+                }
+                pw[o] = packHalf2(pv[0], pv[1]);
+                dsw[o] = packHalf2(dv[0], dv[1]);
+            }
+            GroupMemoryBarrierWithGroupSync(); // the D-pair block is no longer read
+
+            // P and dS as [streamed pair][own item]; the block as [item pair][D]
+            {
+                uint word = tx * ROW_OWN + 2 * ty;
+                sBlkP[word / 4][word % 4] = pw[0];
+                sBlkP[(word + 1) / 4][(word + 1) % 4] = pw[1];
+                sBlkDS[word / 4][word % 4] = dsw[0];
+                sBlkDS[(word + 1) / 4][(word + 1) % 4] = dsw[1];
+            }
+            if (loader)
+            {
+                uint base = (lp * ROW_D + lrun * 8) / 4;
+                // KV: Q (for dK) and dO (for dV); Q: K (for dQ)
+                sBlkA[base] = packPairs(ra0.xy, ra1.xy);
+                sBlkA[base + 1] = packPairs(ra0.zw, ra1.zw);
+                if (KV)
+                {
+                    sBlkB[base] = packPairs(rb0.xy, rb1.xy);
+                    sBlkB[base + 1] = packPairs(rb0.zw, rb1.zw);
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            // the next block into registers while this one is multiplied
+            if (loader && blk + 1 < blocks)
+            {
+                uint n0 = c0 + BLK;
+                ra0 = loadRun(blk_a, stride_a, min(n0 + 2 * lp, blk_len - 1), lrun);
+                ra1 = loadRun(blk_a, stride_a, min(n0 + 2 * lp + 1, blk_len - 1), lrun);
+                rb0 = loadRun(blk_b, stride_b, min(n0 + 2 * lp, blk_len - 1), lrun);
+                rb1 = loadRun(blk_b, stride_b, min(n0 + 2 * lp + 1, blk_len - 1), lrun);
+            }
+
+            [loop] for (uint sp = 0; sp < BLK / 2; sp++)
+            {
+                uint2 p2 = readPS(false, sp * ROW_OWN + 2 * ty);
+                uint2 d2 = readPS(true, sp * ROW_OWN + 2 * ty);
+                uint ya[OC_MAX], yb[OC_MAX];
+                [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
+                {
+                    if (jj < D / 32)
+                    {
+                        uint4 xa = sBlkA[sp * (ROW_D / 4) + tx + 8 * jj];
+                        ya[4 * jj] = xa.x; ya[4 * jj + 1] = xa.y; ya[4 * jj + 2] = xa.z; ya[4 * jj + 3] = xa.w;
+                        if (KV)
+                        {
+                            uint4 xb = sBlkB[sp * (ROW_D / 4) + tx + 8 * jj];
+                            yb[4 * jj] = xb.x; yb[4 * jj + 1] = xb.y; yb[4 * jj + 2] = xb.z; yb[4 * jj + 3] = xb.w;
+                        }
+                    }
+                }
+                [ForceUnroll] for (uint o = 0; o < 2; o++)
+                {
+                    [ForceUnroll] for (uint j = 0; j < OC_MAX; j++)
+                    {
+                        if (j < D / 8)
+                        {
+                            if (KV)
+                            {
+                                acc1[o][j] = P.acc(p2[o], yb[j], acc1[o][j]); // dV += Pᵀ dO
+                                acc2[o][j] = P.acc(d2[o], ya[j], acc2[o][j]); // dK += dSᵀ Q
+                            }
+                            else
+                            {
+                                acc1[o][j] = P.acc(d2[o], ya[j], acc1[o][j]); // dQ += dS K
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // KV: grad_a = dK (scaled), grad_b = dV; Q: grad_a = dQ (scaled)
+    uint64_t grad_a = pcs.grad_a + uint64_t(b * st.grad_a.x + head * st.grad_a.y) * 2;
+    uint64_t grad_b = pcs.grad_b + uint64_t(b * st.grad_b.x + head * st.grad_b.y) * 2;
+    [ForceUnroll] for (uint o = 0; o < 2; o++)
+    {
+        uint row = own0 + 2 * ty + o;
+        if (row >= own_len) continue;
+        [ForceUnroll] for (uint jj = 0; jj < OC_MAX / 4; jj++)
+        {
+            if (jj >= D / 32) continue;
+            uint64_t col = uint64_t(tx * 4 + 32 * jj) * 2;
+            if (KV)
+            {
+                *(uint2*)(grad_a + uint64_t(row) * st.grad_a.z * 2 + col) = uint2(
+                    packHalf2(acc2[o][4 * jj] * pcs.scale, acc2[o][4 * jj + 1] * pcs.scale),
+                    packHalf2(acc2[o][4 * jj + 2] * pcs.scale, acc2[o][4 * jj + 3] * pcs.scale));
+                *(uint2*)(grad_b + uint64_t(row) * st.grad_b.z * 2 + col) = uint2(
+                    packHalf2(acc1[o][4 * jj], acc1[o][4 * jj + 1]), packHalf2(acc1[o][4 * jj + 2], acc1[o][4 * jj + 3]));
+            }
+            else
+            {
+                *(uint2*)(grad_a + uint64_t(row) * st.grad_a.z * 2 + col) = uint2(
+                    packHalf2(acc1[o][4 * jj] * pcs.scale, acc1[o][4 * jj + 1] * pcs.scale),
+                    packHalf2(acc1[o][4 * jj + 2] * pcs.scale, acc1[o][4 * jj + 3] * pcs.scale));
+            }
         }
     }
 }

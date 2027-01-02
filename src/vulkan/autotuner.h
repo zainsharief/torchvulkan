@@ -4,6 +4,7 @@
 #include <bit>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include "builders.h"
@@ -54,6 +55,11 @@ private:
     uint64_t id_ = 0xcbf29ce484222325ull;
 };
 
+struct TuneMetadata {
+    MetadataBuilder builder;
+    Metadata block{};
+};
+
 struct TuneDispatch
 {
     ShaderKey key{};
@@ -63,6 +69,7 @@ struct TuneDispatch
     uint32_t groupX = 1, groupY = 1, groupZ = 1;
     uint32_t baseX = 0; // first workgroup along x, for a slice of a larger grid
     double extra_ns = 0; // work the config adds outside this dispatch, added to its time
+    std::shared_ptr<TuneMetadata> metadata; // shared, so copies of the dispatch keep pcs' pointer valid
 };
 
 class Autotuner

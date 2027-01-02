@@ -26,6 +26,7 @@ import helpers.attention;
 [[vk::constant_id(20)]] public const uint O_COLS = 1;
 [[vk::constant_id(21)]] public const uint SMEM_T = 1;
 [[vk::constant_id(22)]] public const uint SMEM_P = 1;
+[[vk::constant_id(23)]] public const uint DROPOUT = 0;
 
 public struct Shared<A>
 {
@@ -50,6 +51,26 @@ bool isMasked(uint row, uint key, uint L, uint S)
     return key >= S || row >= L || (CAUSAL == 1 && key > row);
 }
 
+// left where P goes: keep_scale where a score is kept, 0 where it's dropped. With key_rows, P's rows are the keys
+void drawDropout<A : ITorchVulkan>(
+    uint t, bool key_rows, uint pitch, uint64_t seed, uint64_t offset, uint stream, uint r0, uint L, uint k0, uint keep, float keep_scale)
+{
+    if (DROPOUT == 0) return;
+    A scale = A.castFromF32(keep_scale);
+    for (uint i = t; i < BR * BC / 8; i += WG)
+    {
+        uint r = i / (BC / 8);
+        uint c = (i % (BC / 8)) * 8;
+        uint kept = keptKeys(seed, offset, stream + min(r0 + r, L - 1), k0 + c, keep);
+        [unroll] for (uint e = 0; e < 8; e++)
+        {
+            A value = isKept(kept, e) ? scale : A.ext_zero();
+            if (key_rows) SharedP<A>.smem[(c + e) * pitch + r / 4][r % 4] = value;
+            else SharedP<A>.smem[r * pitch + (c + e) / 4][(c + e) % 4] = value;
+        }
+    }
+}
+
 void attentionForward<T : ITorchVulkan>(uint3 wg, uint t, AttentionPushConstants pcs)
 {
     typealias A = T.Accum;
@@ -58,7 +79,8 @@ void attentionForward<T : ITorchVulkan>(uint3 wg, uint t, AttentionPushConstants
     T* k = (T*)pcs.k;
     T* v = (T*)pcs.v;
 
-    uint row0 = wg.x * BR;
+    ForwardExtras extras = forwardExtras(pcs.metadata, HAS_BIAS == 1 || DROPOUT == 1);
+    uint row0 = firstRow(wg.x, BR, pcs.L, CAUSAL == 1);
     uint h = wg.y;
     uint z = wg.z;
     uint b = z / SPLITS;
@@ -66,7 +88,6 @@ void attentionForward<T : ITorchVulkan>(uint3 wg, uint t, AttentionPushConstants
     uint q_base = b * pcs.q_batch + h * pcs.q_head;
     uint k_base = b * pcs.k_batch + kvh * pcs.k_head;
     uint v_base = b * pcs.v_batch + kvh * pcs.v_head;
-    uint4 bias_strides = uint4(pcs.bias_batch, pcs.bias_head, pcs.bias_row, pcs.bias_col);
 
     // shared, in groups of 4: T q[BR][DP / 4 + PAD], kv[BC][max(DP / 4, DV4) + PAD]; Accum p[BR][BC / 4 + PAD]
     // shared Accum: red[BR][LANES], stat[BR]
@@ -138,6 +159,7 @@ void attentionForward<T : ITorchVulkan>(uint3 wg, uint t, AttentionPushConstants
             }
             SharedT<T>.smem[kv_off + c * KVW + i % DP4] = value;
         }
+        drawDropout<A>(t, false, PW, extras.seed, extras.offset, (b * pcs.heads + h) * pcs.L, row0, pcs.L, c0, extras.keep, extras.keep_scale);
         GroupMemoryBarrierWithGroupSync();
 
         A s[S_ROWS * S_COLS];
@@ -170,7 +192,7 @@ void attentionForward<T : ITorchVulkan>(uint3 wg, uint t, AttentionPushConstants
             {
                 uint key = c0 + sc + j * LANES;
                 A bias = A.ext_zero();
-                if (HAS_BIAS == 1) bias = biasAt<T>(pcs.bias, b, h, row, key, pcs.L, pcs.S, bias_strides);
+                if (HAS_BIAS == 1) bias = biasAt<T>(pcs.bias, b, h, row, key, pcs.L, pcs.S, extras.bias_strides);
                 A value = score<T>(s[i * S_COLS + j], scale, HAS_BIAS == 1, bias);
                 s[i * S_COLS + j] = isMasked(row, key, pcs.L, pcs.S) ? lowest : value;
                 local_max = A.ext_max(local_max, s[i * S_COLS + j]);
@@ -193,8 +215,9 @@ void attentionForward<T : ITorchVulkan>(uint3 wg, uint t, AttentionPushConstants
                 A sv = s[i * S_COLS + j];
                 A p = (empty || A.ext_eq(sv, lowest)) ? A.ext_zero() : A.ext_exp(sv - m_new);
                 uint c = sc + j * LANES;
-                SharedP<A>.smem[r * PW + c / 4][c % 4] = p;
                 sum = sum + p;
+                if (DROPOUT == 1) p = p * SharedP<A>.smem[r * PW + c / 4][c % 4];
+                SharedP<A>.smem[r * PW + c / 4][c % 4] = p;
             }
             l[i] = l[i] * alpha + sum;
             m[i] = m_new;
@@ -282,200 +305,206 @@ void attentionForward<T : ITorchVulkan>(uint3 wg, uint t, AttentionPushConstants
     }
 }
 
-void loadRows<T : ITorchVulkan>(uint t, T* src, uint base, uint r0, uint rows, uint width, uint off, uint count)
+// rows first .. first + count of a matrix as groups of 4, zero past its end
+void loadRows<T : ITorchVulkan>(uint t, uint64_t src, uint base, uint row_stride, uint first, uint count, uint rows, uint width, uint off, uint pitch)
 {
-    typealias A = T.Accum;
-    for (uint i = t; i < count * width; i += WG)
+    typealias T4 = vector<T, 4>;
+    T* from = (T*)src;
+    uint groups = (width + 3) / 4;
+    for (uint i = t; i < count * groups; i += WG)
     {
-        uint r = i / width;
-        uint d = i % width;
-        uint row = min(r0 + r, rows - 1);
-        A value = src[base + row * width + d].toAccum();
-        Shared<A>.smem[off + r * (width + 1) + d] = r0 + r < rows ? value : A.ext_zero();
+        uint r = i / groups;
+        uint g = i % groups;
+        uint at = base + min(first + r, rows - 1) * row_stride;
+        T4 value;
+        [unroll] for (uint e = 0; e < 4; e++)
+        {
+            T x = from[at + min(g * 4 + e, width - 1)];
+            value[e] = (g * 4 + e < width && first + r < rows) ? x : T.ext_zero();
+        }
+        SharedT<T>.smem[off + r * pitch + g] = value;
     }
 }
 
-void probabilityGradients<T : ITorchVulkan>(
-    uint t, uint b, uint h, uint r0, uint c0, AttentionBackwardPushConstants pcs,
-    uint q_off, uint do_off, uint k_off, uint v_off, uint lse_off, uint delta_off, uint p_off, uint ds_off, bool keep_p)
+// a workgroup owns keys for dK and dV (MODE 1), or query rows for dQ (MODE 2), and streams the other side's rows past them
+static const uint OWN = MODE == 1 ? BC : BR;
+static const uint STREAM = MODE == 1 ? BR : BC;
+
+void attentionBackward<T : ITorchVulkan>(uint3 wg, uint t, AttentionBackwardPushConstants pcs)
 {
     typealias A = T.Accum;
-    uint sc = t % BC;
-    A scale = A.castFromF32(pcs.scale);
+    typealias T4 = vector<T, 4>;
+    const bool KV = MODE == 1;
+    uint b = wg.z;
+    BackwardStrides st = backwardStrides(pcs.metadata);
+    uint3 own_a_st = KV ? st.k : st.q;
+    uint3 own_b_st = KV ? st.v : st.grad_out;
+    uint3 a_st = KV ? st.q : st.k;
+    uint3 b_st = KV ? st.grad_out : st.v;
+    uint own0 = KV ? wg.x * OWN : firstRow(wg.x, OWN, pcs.L, CAUSAL == 1);
+    uint own_rows = KV ? pcs.S : pcs.L;
+    uint stream_rows = KV ? pcs.L : pcs.S;
+
+    // shared, in groups of 4: T own_a[OWN][AW], own_b[OWN][BW], a[STREAM][AW], b[STREAM][BW], where a is K or Q and b is
+    // V or dO; Accum p[OWN][PW], ds[OWN][PW]
+    const uint DP4 = (D + 3) / 4;
+    const uint DV4 = (DV + 3) / 4;
+    const uint AW = DP4 + PAD;
+    const uint BW = DV4 + PAD;
+    const uint PW = STREAM / 4 + PAD;
+    uint own_b = OWN * AW;
+    uint stream_a = own_b + OWN * BW;
+    uint stream_b = stream_a + STREAM * AW;
+    uint ds_off = OWN * PW;
+
+    loadRows<T>(t, KV ? pcs.k : pcs.q, b * own_a_st.x + wg.y * own_a_st.y, own_a_st.z, own0, OWN, own_rows, D, 0, AW);
+    loadRows<T>(t, KV ? pcs.v : pcs.grad_out, b * own_b_st.x + wg.y * own_b_st.y, own_b_st.z, own0, OWN, own_rows, DV, own_b, BW);
+
+    const uint SRG = WG / LANES;
+    uint sc = t % LANES;
+    uint sr = t / LANES;
+    const uint ORG = WG / O_THREADS;
+    uint oc = t % O_THREADS;
+    uint orow = t / O_THREADS;
+
+    A grad_a[O_ROWS * ACC_A * 4];
+    A grad_b[O_ROWS * ACC_B * 4];
+    [unroll] for (uint e = 0; e < O_ROWS * ACC_A * 4; e++) grad_a[e] = A.ext_zero();
+    [unroll] for (uint e = 0; e < O_ROWS * ACC_B * 4; e++) grad_b[e] = A.ext_zero();
     A lowest = maskedScore<A>();
-    uint4 bias_strides = uint4(pcs.bias_batch, pcs.bias_head, pcs.bias_row, pcs.bias_col);
+    A scale = A.castFromF32(pcs.scale);
 
-    for (uint r = t / BC; r < BR; r += WG / BC)
+    // with CAUSAL, rows before the first own key attend to none of them, nor do the own rows to keys past the last
+    uint first = CAUSAL == 1 && KV ? (own0 / STREAM) * STREAM : 0;
+    uint end = CAUSAL == 1 && !KV ? min(stream_rows, own0 + OWN) : stream_rows;
+
+    for (uint g = 0; g < (KV ? GROUP : 1); g++)
     {
-        A dot = A.ext_zero();
-        for (uint d = 0; d < D; d++) dot = dot + Shared<A>.smem[q_off + r * (D + 1) + d] * Shared<A>.smem[k_off + sc * (D + 1) + d];
-        A dp = A.ext_zero();
-        for (uint d = 0; d < DV; d++) dp = dp + Shared<A>.smem[do_off + r * (DV + 1) + d] * Shared<A>.smem[v_off + sc * (DV + 1) + d];
-
-        uint row = r0 + r;
-        uint key = c0 + sc;
-        A bias = A.ext_zero();
-        if (HAS_BIAS == 1) bias = biasAt<T>(pcs.bias, b, h, row, key, pcs.L, pcs.S, bias_strides);
-        A s = score<T>(dot, scale, HAS_BIAS == 1, bias);
-        A lse = Shared<A>.smem[lse_off + r];
-        // a row that attends to nothing has every score masked
-        bool masked = isMasked(row, key, pcs.L, pcs.S) || A.ext_eq(s, lowest) || A.ext_eq(lse, positiveInfinity<A>());
-        A p = masked ? A.ext_zero() : A.ext_exp(s - lse);
-        if (keep_p) Shared<A>.smem[p_off + r * (BC + 1) + sc] = p;
-        Shared<A>.smem[ds_off + r * (BC + 1) + sc] = p * (dp - Shared<A>.smem[delta_off + r]);
-    }
-}
-
-void loadRowStats<T : ITorchVulkan>(uint t, uint base, uint r0, AttentionBackwardPushConstants pcs, uint lse_off, uint delta_off)
-{
-    typealias A = T.Accum;
-    if (t < BR)
-    {
-        uint row = min(r0 + t, pcs.L - 1);
-        Shared<A>.smem[lse_off + t] = ((A*)pcs.lse)[base + row];
-        Shared<A>.smem[delta_off + t] = ((A*)pcs.delta)[base + row];
-    }
-}
-
-void attentionBackwardKV<T : ITorchVulkan>(uint3 wg, uint t, AttentionBackwardPushConstants pcs)
-{
-    typealias A = T.Accum;
-    uint c0 = wg.x * BC;
-    uint kvh = wg.y;
-    uint b = wg.z;
-    uint kv_heads = pcs.heads / GROUP;
-
-    // shared: k[BC][D + 1], v[BC][DV + 1], q[BR][D + 1], dO[BR][DV + 1], p[BR][BC + 1], ds[BR][BC + 1], lse[BR], delta[BR]
-    uint k_off = 0;
-    uint v_off = k_off + BC * (D + 1);
-    uint q_off = v_off + BC * (DV + 1);
-    uint do_off = q_off + BR * (D + 1);
-    uint p_off = do_off + BR * (DV + 1);
-    uint ds_off = p_off + BR * (BC + 1);
-    uint lse_off = ds_off + BR * (BC + 1);
-    uint delta_off = lse_off + BR;
-
-    uint kv_row = b * kv_heads + kvh;
-    loadRows<T>(t, (T*)pcs.k, kv_row * pcs.S * D, c0, pcs.S, D, k_off, BC);
-    loadRows<T>(t, (T*)pcs.v, kv_row * pcs.S * DV, c0, pcs.S, DV, v_off, BC);
-
-    A dk[ACC_A];
-    A dv[ACC_B];
-    [unroll] for (uint j = 0; j < ACC_A; j++) dk[j] = A.ext_zero();
-    [unroll] for (uint j = 0; j < ACC_B; j++) dv[j] = A.ext_zero();
-
-    uint r_start = CAUSAL == 1 ? (c0 / BR) * BR : 0;
-
-    for (uint g = 0; g < GROUP; g++)
-    {
-        uint h = kvh * GROUP + g;
-        uint q_row = (b * pcs.heads + h) * pcs.L;
-        for (uint r0 = r_start; r0 < pcs.L; r0 += BR)
+        uint h = KV ? wg.y * GROUP + g : wg.y;
+        uint stream_h = KV ? h : h / GROUP;
+        uint stat_base = (b * pcs.heads + h) * pcs.L;
+        for (uint c0 = first; c0 < end; c0 += STREAM)
         {
             GroupMemoryBarrierWithGroupSync();
-            loadRows<T>(t, (T*)pcs.q, q_row * D, r0, pcs.L, D, q_off, BR);
-            loadRows<T>(t, (T*)pcs.grad_out, q_row * DV, r0, pcs.L, DV, do_off, BR);
-            loadRowStats<T>(t, q_row, r0, pcs, lse_off, delta_off);
+            loadRows<T>(t, KV ? pcs.q : pcs.k, b * a_st.x + stream_h * a_st.y, a_st.z, c0, STREAM, stream_rows, D, stream_a, AW);
+            loadRows<T>(t, KV ? pcs.grad_out : pcs.v, b * b_st.x + stream_h * b_st.y, b_st.z, c0, STREAM, stream_rows, DV, stream_b, BW);
+            drawDropout<A>(t, KV, PW, pcs.seed, pcs.offset, stat_base, KV ? c0 : own0, pcs.L, KV ? own0 : c0, pcs.keep, pcs.keep_scale);
             GroupMemoryBarrierWithGroupSync();
 
-            probabilityGradients<T>(t, b, h, r0, c0, pcs, q_off, do_off, k_off, v_off, lse_off, delta_off, p_off, ds_off, true);
-            GroupMemoryBarrierWithGroupSync();
-
-            [unroll] for (uint j = 0; j < ACC_B; j++)
+            A s[S_ROWS * S_COLS];
+            A dp[S_ROWS * S_COLS];
+            [unroll] for (uint e = 0; e < S_ROWS * S_COLS; e++)
             {
-                uint e = min(t + j * WG, BC * DV - 1);
-                uint c = e / DV;
-                uint d = e % DV;
-                A acc = dv[j];
-                for (uint r = 0; r < BR; r++) acc = acc + Shared<A>.smem[p_off + r * (BC + 1) + c] * Shared<A>.smem[do_off + r * (DV + 1) + d];
-                dv[j] = acc;
+                s[e] = A.ext_zero();
+                dp[e] = A.ext_zero();
             }
-            [unroll] for (uint j = 0; j < ACC_A; j++)
+            for (uint x4 = 0; x4 < DP4; x4++)
             {
-                uint e = min(t + j * WG, BC * D - 1);
-                uint c = e / D;
-                uint d = e % D;
-                A acc = dk[j];
-                for (uint r = 0; r < BR; r++) acc = acc + Shared<A>.smem[ds_off + r * (BC + 1) + c] * Shared<A>.smem[q_off + r * (D + 1) + d];
-                dk[j] = acc;
+                A sd[S_COLS * 4];
+                [unroll] for (uint j = 0; j < S_COLS; j++)
+                {
+                    T4 x = SharedT<T>.smem[stream_a + (sc + j * LANES) * AW + x4];
+                    [unroll] for (uint e = 0; e < 4; e++) sd[j * 4 + e] = x[e].toAccum();
+                }
+                [unroll] for (uint i = 0; i < S_ROWS; i++)
+                {
+                    T4 x = SharedT<T>.smem[(sr + i * SRG) * AW + x4];
+                    [unroll] for (uint e = 0; e < 4; e++)
+                    {
+                        A od = x[e].toAccum();
+                        [unroll] for (uint j = 0; j < S_COLS; j++) s[i * S_COLS + j] = s[i * S_COLS + j] + od * sd[j * 4 + e];
+                    }
+                }
+            }
+            for (uint x4 = 0; x4 < DV4; x4++)
+            {
+                A sd[S_COLS * 4];
+                [unroll] for (uint j = 0; j < S_COLS; j++)
+                {
+                    T4 x = SharedT<T>.smem[stream_b + (sc + j * LANES) * BW + x4];
+                    [unroll] for (uint e = 0; e < 4; e++) sd[j * 4 + e] = x[e].toAccum();
+                }
+                [unroll] for (uint i = 0; i < S_ROWS; i++)
+                {
+                    T4 x = SharedT<T>.smem[own_b + (sr + i * SRG) * BW + x4];
+                    [unroll] for (uint e = 0; e < 4; e++)
+                    {
+                        A od = x[e].toAccum();
+                        [unroll] for (uint j = 0; j < S_COLS; j++) dp[i * S_COLS + j] = dp[i * S_COLS + j] + od * sd[j * 4 + e];
+                    }
+                }
+            }
+
+            [unroll] for (uint i = 0; i < S_ROWS; i++)
+            {
+                uint r = sr + i * SRG;
+                [unroll] for (uint j = 0; j < S_COLS; j++)
+                {
+                    uint c = sc + j * LANES;
+                    uint row = KV ? c0 + c : own0 + r;
+                    uint key = KV ? own0 + r : c0 + c;
+                    uint stat = stat_base + min(row, pcs.L - 1);
+                    A bias = A.ext_zero();
+                    if (HAS_BIAS == 1) bias = biasAt<T>(pcs.bias, b, h, row, key, pcs.L, pcs.S, st.bias);
+                    A sv = score<T>(s[i * S_COLS + j], scale, HAS_BIAS == 1, bias);
+                    A lse = ((A*)pcs.lse)[stat];
+                    // a row that attends to nothing has every score masked
+                    bool masked = isMasked(row, key, pcs.L, pcs.S) || A.ext_eq(sv, lowest) || A.ext_eq(lse, positiveInfinity<A>());
+                    A p = masked ? A.ext_zero() : A.ext_exp(sv - lse);
+                    A drop = A.ext_one();
+                    if (DROPOUT == 1) drop = SharedP<A>.smem[r * PW + c / 4][c % 4];
+                    SharedP<A>.smem[r * PW + c / 4][c % 4] = p * drop;
+                    SharedP<A>.smem[ds_off + r * PW + c / 4][c % 4] = p * (dp[i * S_COLS + j] * drop - ((A*)pcs.delta)[stat]);
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+
+            for (uint c = 0; c < STREAM; c++)
+            {
+                A xa[ACC_A * 4];
+                [unroll] for (uint j = 0; j < ACC_A; j++)
+                {
+                    T4 x = SharedT<T>.smem[stream_a + c * AW + min(oc + j * O_THREADS, DP4 - 1)];
+                    [unroll] for (uint e = 0; e < 4; e++) xa[j * 4 + e] = x[e].toAccum();
+                }
+                [unroll] for (uint i = 0; i < O_ROWS; i++)
+                {
+                    A ds = SharedP<A>.smem[ds_off + (orow + i * ORG) * PW + c / 4][c % 4];
+                    [unroll] for (uint e = 0; e < ACC_A * 4; e++) grad_a[i * ACC_A * 4 + e] = grad_a[i * ACC_A * 4 + e] + ds * xa[e];
+                }
+                if (KV)
+                {
+                    A xb[ACC_B * 4];
+                    [unroll] for (uint j = 0; j < ACC_B; j++)
+                    {
+                        T4 x = SharedT<T>.smem[stream_b + c * BW + min(oc + j * O_THREADS, DV4 - 1)];
+                        [unroll] for (uint e = 0; e < 4; e++) xb[j * 4 + e] = x[e].toAccum();
+                    }
+                    [unroll] for (uint i = 0; i < O_ROWS; i++)
+                    {
+                        A p = SharedP<A>.smem[(orow + i * ORG) * PW + c / 4][c % 4];
+                        [unroll] for (uint e = 0; e < ACC_B * 4; e++) grad_b[i * ACC_B * 4 + e] = grad_b[i * ACC_B * 4 + e] + p * xb[e];
+                    }
+                }
             }
         }
     }
 
-    A scale = A.castFromF32(pcs.scale);
-    T* grad_k = (T*)pcs.grad_a;
-    T* grad_v = (T*)pcs.grad_b;
-    [unroll] for (uint j = 0; j < ACC_A; j++)
+    uint grad_a_base = b * st.grad_a.x + wg.y * st.grad_a.y;
+    uint grad_b_base = b * st.grad_b.x + wg.y * st.grad_b.y;
+    [unroll] for (uint i = 0; i < O_ROWS; i++)
     {
-        uint e = t + j * WG;
-        uint key = c0 + min(e, BC * D - 1) / D;
-        if (e < BC * D && key < pcs.S) grad_k[(kv_row * pcs.S + key) * D + e % D] = T.fromAccum(dk[j] * scale);
-    }
-    [unroll] for (uint j = 0; j < ACC_B; j++)
-    {
-        uint e = t + j * WG;
-        uint key = c0 + min(e, BC * DV - 1) / DV;
-        if (e < BC * DV && key < pcs.S) grad_v[(kv_row * pcs.S + key) * DV + e % DV] = T.fromAccum(dv[j]);
-    }
-}
-
-void attentionBackwardQ<T : ITorchVulkan>(uint3 wg, uint t, AttentionBackwardPushConstants pcs)
-{
-    typealias A = T.Accum;
-    uint r0 = wg.x * BR;
-    uint h = wg.y;
-    uint b = wg.z;
-    uint kv_heads = pcs.heads / GROUP;
-    uint kv_row = b * kv_heads + h / GROUP;
-    uint q_row = (b * pcs.heads + h) * pcs.L;
-
-    // shared: q[BR][D + 1], dO[BR][DV + 1], k[BC][D + 1], v[BC][DV + 1], ds[BR][BC + 1], lse[BR], delta[BR]
-    uint q_off = 0;
-    uint do_off = q_off + BR * (D + 1);
-    uint k_off = do_off + BR * (DV + 1);
-    uint v_off = k_off + BC * (D + 1);
-    uint ds_off = v_off + BC * (DV + 1);
-    uint lse_off = ds_off + BR * (BC + 1);
-    uint delta_off = lse_off + BR;
-
-    loadRows<T>(t, (T*)pcs.q, q_row * D, r0, pcs.L, D, q_off, BR);
-    loadRows<T>(t, (T*)pcs.grad_out, q_row * DV, r0, pcs.L, DV, do_off, BR);
-    loadRowStats<T>(t, q_row, r0, pcs, lse_off, delta_off);
-
-    A dq[ACC_A];
-    [unroll] for (uint j = 0; j < ACC_A; j++) dq[j] = A.ext_zero();
-
-    uint kv_end = pcs.S;
-    if (CAUSAL == 1) kv_end = min(pcs.S, r0 + BR);
-
-    for (uint c0 = 0; c0 < kv_end; c0 += BC)
-    {
-        GroupMemoryBarrierWithGroupSync();
-        loadRows<T>(t, (T*)pcs.k, kv_row * pcs.S * D, c0, pcs.S, D, k_off, BC);
-        loadRows<T>(t, (T*)pcs.v, kv_row * pcs.S * DV, c0, pcs.S, DV, v_off, BC);
-        GroupMemoryBarrierWithGroupSync();
-
-        probabilityGradients<T>(t, b, h, r0, c0, pcs, q_off, do_off, k_off, v_off, lse_off, delta_off, ds_off, ds_off, false);
-        GroupMemoryBarrierWithGroupSync();
-
-        [unroll] for (uint j = 0; j < ACC_A; j++)
+        uint row = own0 + orow + i * ORG;
+        [unroll] for (uint e = 0; e < ACC_A * 4; e++)
         {
-            uint e = min(t + j * WG, BR * D - 1);
-            uint r = e / D;
-            uint d = e % D;
-            A acc = dq[j];
-            for (uint c = 0; c < BC; c++) acc = acc + Shared<A>.smem[ds_off + r * (BC + 1) + c] * Shared<A>.smem[k_off + c * (D + 1) + d];
-            dq[j] = acc;
+            uint d = (oc + (e / 4) * O_THREADS) * 4 + e % 4;
+            if (row < own_rows && d < D) ((T*)pcs.grad_a)[grad_a_base + row * st.grad_a.z + d] = T.fromAccum(grad_a[i * ACC_A * 4 + e] * scale);
         }
-    }
-
-    A scale = A.castFromF32(pcs.scale);
-    T* grad_q = (T*)pcs.grad_a;
-    [unroll] for (uint j = 0; j < ACC_A; j++)
-    {
-        uint e = t + j * WG;
-        uint row = r0 + min(e, BR * D - 1) / D;
-        if (e < BR * D && row < pcs.L) grad_q[(q_row + row) * D + e % D] = T.fromAccum(dq[j] * scale);
+        [unroll] for (uint e = 0; e < ACC_B * 4; e++)
+        {
+            uint d = (oc + (e / 4) * O_THREADS) * 4 + e % 4;
+            if (KV && row < own_rows && d < DV) ((T*)pcs.grad_b)[grad_b_base + row * st.grad_b.z + d] = T.fromAccum(grad_b[i * ACC_B * 4 + e]);
+        }
     }
 }
 
@@ -496,6 +525,5 @@ void attention_simd_backward_main<T : ITorchVulkan>(
     uint t : SV_GroupIndex,
     uniform AttentionBackwardPushConstants pcs)
 {
-    if (MODE == 1) attentionBackwardKV<T>(wg, t, pcs);
-    else attentionBackwardQ<T>(wg, t, pcs);
+    attentionBackward<T>(wg, t, pcs);
 }

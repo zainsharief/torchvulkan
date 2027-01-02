@@ -939,6 +939,7 @@ inline at::Tensor nonzero_mask(const at::Tensor& t)
 constexpr uint32_t SIMD_KERNEL = 0;
 constexpr uint32_t COOP_KERNEL = 1;
 constexpr uint32_t DOT2_KERNEL = 2;
+constexpr uint32_t VECTOR_KERNEL = 3;
 
 // the subgroup sizes a kernel can be pinned to: a tuner axis
 inline std::vector<uint32_t> subgroup_size_options(const DeviceContext* device)
