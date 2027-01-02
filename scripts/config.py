@@ -147,7 +147,7 @@ SPEC_GROUPS = [
         'DILATION_D', 'DILATION_H', 'DILATION_W', 'PADDED', 'UNIT_STRIDE', 'SUBPIXEL')),
     # ops/attention_simd.slang and ops/attention_coop.slang
     SpecGroup('AttentionShape', 'shape', (
-        'WG', 'BR', 'BC', 'D', 'DV', 'GROUP', 'HAS_BIAS', 'CAUSAL', 'SPLITS', 'SPLIT_KEYS')),
+        'WG', 'BR', 'BC', 'D', 'DV', 'GROUP', 'HAS_BIAS', 'CAUSAL')),
 ]
 
 KERNELS = [
@@ -205,16 +205,22 @@ KERNELS = [
     Kernel('attention_simd_backward', 'ops/attention_simd.slang', [
         Entry('attention_simd_backward_main', FLOATS),
     ]),
+    Kernel('attention_vector', 'ops/attention_vector.slang', [
+        Entry('attention_vector_main', FLOATS, ('word',)),
+    ]),
+    Kernel('attention_dropout_mask', 'ops/attention_dropout_mask.slang', [
+        Entry('attention_dropout_mask_main', [F32, F64]),
+    ]),
     Kernel('attention_dot2', 'ops/attention_dot2.slang', [
         Entry('attention_dot2_main', [F16]),
     ]),
     Kernel('attention_dot2_plain', 'ops/attention_dot2.slang', [
         Entry('attention_dot2_plain_main', [F16]),
     ]),
-    Kernel('attention_dot2_backward', 'ops/attention_dot2_backward.slang', [
+    Kernel('attention_dot2_backward', 'ops/attention_dot2.slang', [
         Entry('attention_dot2_backward_main', [F16]),
     ]),
-    Kernel('attention_dot2_plain_backward', 'ops/attention_dot2_backward.slang', [
+    Kernel('attention_dot2_plain_backward', 'ops/attention_dot2.slang', [
         Entry('attention_dot2_plain_backward_main', [F16]),
     ]),
     Kernel('nllloss', 'ops/nllloss.slang', [

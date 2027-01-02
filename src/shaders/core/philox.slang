@@ -28,13 +28,21 @@ public struct Philox
         counter = uint4(0, uint(offset), uint(offset >> 32), thread);
     }
 
+    // starting at a given call, for a kernel that draws a known element's numbers out of order
+    public __init(uint64_t seed, uint64_t offset, uint thread, uint call)
+    {
+        key = uint2(uint(seed), uint(seed >> 32));
+        counter = uint4(call, uint(offset), uint(offset >> 32), thread);
+    }
+
+    // 7 rounds are the fewest that pass BigCrush
     [mutating]
-    public uint4 next()
+    public uint4 next<let ROUNDS : int = 10>()
     {
         uint4 c = counter;
         uint2 k = key;
         [ForceUnroll]
-        for (int i = 0; i < 9; i++)
+        for (int i = 0; i < ROUNDS - 1; i++)
         {
             c = round(c, k);
             k += uint2(0x9E3779B9, 0xBB67AE85);
